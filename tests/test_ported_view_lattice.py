@@ -12,10 +12,10 @@ import onnx
 import onnxruntime as ort
 import pytest
 from onnx import helper, parser
+from test_view_lattice import _random_chain_model
 
 from onnxsim import view_lattice as vl
-from onnxsim.passes import list_passes, run_pass
-from test_view_lattice import _random_chain_model
+from onnxsim.passes import list_passes
 
 
 def _model(body, inits=(), opset=17, ir_version=8):
