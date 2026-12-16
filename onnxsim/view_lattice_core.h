@@ -58,9 +58,9 @@ bool SymEq(const SymExpr& a, const SymExpr& b);
 std::optional<std::int64_t> AsInt(const SymExpr& a);
 // a is the integer constant `v`.
 bool IsLiteral(const SymExpr& a, std::int64_t v);
-// a >= 0 provably, assuming every symbol >= 1: every negative term is covered by
-// positive terms whose monomials it divides (H*D - H >= 0, N + S - 2 >= 0, but
-// N - M and N - 1 are undecidable). Sound, not complete.
+// a >= 0 provably, assuming every symbol >= 1: every negative term is covered
+// by positive terms whose monomials it divides (H*D - H >= 0, N + S - 2 >= 0,
+// but N - M and N - 1 are undecidable). Sound, not complete.
 bool ProvablyNonNegative(const SymExpr& a);
 // -1 if a <= b is provable, +1 if a >= b is provable, 0 if a == b, nullopt if
 // neither is. (Non-strict on purpose: Reshape grouping only needs "advance the
@@ -86,12 +86,14 @@ struct StridedView {
 
   static StridedView Contiguous(const Shape& shape);
 
-  // Strides with the stride of every literal-1 axis zeroed: equal for equal maps.
+  // Strides with the stride of every literal-1 axis zeroed: equal for equal
+  // maps.
   Shape CanonicalStrides() const;
   // Same map (shape, canonical strides, offset all equal).
   bool SameMap(const StridedView& other) const;
 
-  StridedView Transpose(const std::vector<std::int64_t>& perm) const;  // perm must be valid
+  StridedView Transpose(
+      const std::vector<std::int64_t>& perm) const;  // perm must be valid
   std::optional<StridedView> Slice(const std::vector<SliceAxis>& axes) const;
   std::optional<StridedView> Expand(const Shape& new_shape) const;
   std::optional<StridedView> Reshape(const Shape& new_shape) const;
@@ -118,7 +120,8 @@ std::optional<StridedView> ApplyOp(const Op& op, const StridedView& v);
 
 // Composes all ops over a contiguous view of `in_shape`; nullopt as soon as one
 // step is not a view. (Exposed for tests; FoldChain also handles copies.)
-std::optional<StridedView> ComposeView(const std::vector<Op>& ops, const Shape& in_shape);
+std::optional<StridedView> ComposeView(const std::vector<Op>& ops,
+                                       const Shape& in_shape);
 
 enum class Outcome { kIdentity, kReshape, kTranspose, kIrreducible, kSkipped };
 const char* OutcomeName(Outcome o);
@@ -126,18 +129,19 @@ const char* OutcomeName(Outcome o);
 struct FoldResult {
   Outcome outcome = Outcome::kSkipped;
   std::vector<std::int64_t> perm;  // kTranspose
-  Shape out_shape;                 // the composed output shape (empty when kSkipped)
+  Shape out_shape;  // the composed output shape (empty when kSkipped)
 };
 
 // Folds `ops` (applied to a tensor of `in_shape`) and names the single op the
 // chain equals, if any. The output shape is DERIVED from the composition and
 // returned in FoldResult::out_shape; if `expected_out` is non-null the chain is
 // kSkipped when the derived shape differs from it. kSkipped also covers an
-// undecidable symbolic step, an empty slice, and a copying Reshape on a symbolic
-// or > max_elements chain.
-FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape, const Shape* expected_out,
-                     std::int64_t max_elements);
-inline FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape, const Shape& expected_out,
+// undecidable symbolic step, an empty slice, and a copying Reshape on a
+// symbolic or > max_elements chain.
+FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                     const Shape* expected_out, std::int64_t max_elements);
+inline FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                            const Shape& expected_out,
                             std::int64_t max_elements) {
   return FoldChain(ops, in_shape, &expected_out, max_elements);
 }

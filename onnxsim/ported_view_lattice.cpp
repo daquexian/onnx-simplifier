@@ -30,12 +30,15 @@ namespace {
 namespace vl = onnxsim::view_lattice;
 
 const std::set<std::string>& ViewOps() {
-  static const std::set<std::string> ops = {"Transpose", "Reshape", "Squeeze", "Unsqueeze",
-                                            "Flatten",   "Identity", "Slice",   "Expand"};
+  static const std::set<std::string> ops = {"Transpose", "Reshape", "Squeeze",
+                                            "Unsqueeze", "Flatten", "Identity",
+                                            "Slice",     "Expand"};
   return ops;
 }
 
-bool IsDefaultDomain(const onnx::NodeProto& n) { return n.domain().empty() || n.domain() == "ai.onnx"; }
+bool IsDefaultDomain(const onnx::NodeProto& n) {
+  return n.domain().empty() || n.domain() == "ai.onnx";
+}
 
 // ---- ONNX -> Sym* adapter (mirrors partial_shape_eval.cpp's seeding) -------
 
@@ -43,24 +46,29 @@ template <typename T>
 T ReadLE(const char* p) {
   std::make_unsigned_t<T> v = 0;
   for (std::size_t i = 0; i < sizeof(T); ++i)
-    v |= static_cast<std::make_unsigned_t<T>>(static_cast<unsigned char>(p[i])) << (8 * i);
+    v |= static_cast<std::make_unsigned_t<T>>(static_cast<unsigned char>(p[i]))
+         << (8 * i);
   return static_cast<T>(v);
 }
 
 // An INT64/INT32 tensor of any rank as its row-major values.
-std::optional<std::vector<std::int64_t>> IntValues(const onnx::TensorProto& tp) {
+std::optional<std::vector<std::int64_t>> IntValues(
+    const onnx::TensorProto& tp) {
   if (tp.data_location() == onnx::TensorProto::EXTERNAL) return std::nullopt;
   const auto dt = tp.data_type();
-  if (dt != onnx::TensorProto::INT64 && dt != onnx::TensorProto::INT32) return std::nullopt;
+  if (dt != onnx::TensorProto::INT64 && dt != onnx::TensorProto::INT32)
+    return std::nullopt;
   std::vector<std::int64_t> vals;
   if (tp.has_raw_data()) {
     const std::string& raw = tp.raw_data();
     if (dt == onnx::TensorProto::INT64) {
       vals.resize(raw.size() / sizeof(std::int64_t));
-      for (std::size_t i = 0; i < vals.size(); ++i) vals[i] = ReadLE<std::int64_t>(raw.data() + i * 8);
+      for (std::size_t i = 0; i < vals.size(); ++i)
+        vals[i] = ReadLE<std::int64_t>(raw.data() + i * 8);
     } else {
       vals.resize(raw.size() / sizeof(std::int32_t));
-      for (std::size_t i = 0; i < vals.size(); ++i) vals[i] = ReadLE<std::int32_t>(raw.data() + i * 4);
+      for (std::size_t i = 0; i < vals.size(); ++i)
+        vals[i] = ReadLE<std::int32_t>(raw.data() + i * 4);
     }
   } else if (dt == onnx::TensorProto::INT64) {
     vals.assign(tp.int64_data().begin(), tp.int64_data().end());
@@ -112,8 +120,10 @@ SymNode ToSymNode(const onnx::NodeProto& node) {
 // The shape of a type; a dim_value -> literal, a dim_param -> its symbol, an
 // unnamed dim -> `unnamed(i)` (a distinct fresh symbol). nullopt: rank unknown.
 template <typename Fresh>
-std::optional<SymShape> TypeToSymShape(const onnx::TypeProto& type, const Fresh& unnamed) {
-  if (!type.has_tensor_type() || !type.tensor_type().has_shape()) return std::nullopt;
+std::optional<SymShape> TypeToSymShape(const onnx::TypeProto& type,
+                                       const Fresh& unnamed) {
+  if (!type.has_tensor_type() || !type.tensor_type().has_shape())
+    return std::nullopt;
   SymShape shape;
   int i = 0;
   for (const auto& dim : type.tensor_type().shape().dim()) {
@@ -128,8 +138,8 @@ std::optional<SymShape> TypeToSymShape(const onnx::TypeProto& type, const Fresh&
   return shape;
 }
 
-// Constants of the top-level graph: initializers (that no feed can override) and
-// Constant nodes. `ints` holds the values of the integer ones.
+// Constants of the top-level graph: initializers (that no feed can override)
+// and Constant nodes. `ints` holds the values of the integer ones.
 struct Consts {
   std::set<std::string> names;
   std::map<std::string, std::vector<std::int64_t>> ints;
@@ -145,14 +155,17 @@ Consts CollectConsts(const onnx::GraphProto& g) {
     if (auto v = IntValues(t)) c.ints[t.name()] = std::move(*v);
   }
   for (const auto& n : g.node()) {
-    if (n.op_type() != "Constant" || !IsDefaultDomain(n) || n.output_size() != 1) continue;
+    if (n.op_type() != "Constant" || !IsDefaultDomain(n) ||
+        n.output_size() != 1)
+      continue;
     for (const auto& a : n.attribute()) {
       if (a.name() == "value") {
         c.names.insert(n.output(0));
         if (auto v = IntValues(a.t())) c.ints[n.output(0)] = std::move(*v);
       } else if (a.name() == "value_ints") {
         c.names.insert(n.output(0));
-        c.ints[n.output(0)] = std::vector<std::int64_t>(a.ints().begin(), a.ints().end());
+        c.ints[n.output(0)] =
+            std::vector<std::int64_t>(a.ints().begin(), a.ints().end());
       } else if (a.name() == "value_int") {
         c.names.insert(n.output(0));
         c.ints[n.output(0)] = {a.i()};
@@ -162,9 +175,11 @@ Consts CollectConsts(const onnx::GraphProto& g) {
   return c;
 }
 
-// Symbolic shapes of every tensor InferSymbolicShapes can reach, seeded from the
-// ONNX-shape-inferred model's inputs / value_info / outputs and every initializer.
-std::map<std::string, SymShape> InferSymShapes(const onnx::ModelProto& model, const Consts& consts) {
+// Symbolic shapes of every tensor InferSymbolicShapes can reach, seeded from
+// the ONNX-shape-inferred model's inputs / value_info / outputs and every
+// initializer.
+std::map<std::string, SymShape> InferSymShapes(const onnx::ModelProto& model,
+                                               const Consts& consts) {
   onnx::ModelProto inferred = model;
   try {
     onnx::shape_inference::InferShapes(inferred);
@@ -179,13 +194,17 @@ std::map<std::string, SymShape> InferSymShapes(const onnx::ModelProto& model, co
   std::map<std::string, SymTensor> initializers;
   std::map<std::string, SymShape> seed;
   for (const auto& init : g.initializer()) {
-    if (auto t = IntTensorToSymTensor(init)) initializers[init.name()] = std::move(*t);
+    if (auto t = IntTensorToSymTensor(init))
+      initializers[init.name()] = std::move(*t);
     SymShape s;
     for (std::int64_t d : init.dims()) s.emplace_back(d);
     seed[init.name()] = std::move(s);
   }
-  for (const auto& node : nodes) {  // Constant nodes' values, as ShapeGraph::initializer
-    if (node.op_type != "Constant" || node.output.size() != 1 || node.output[0].empty()) continue;
+  for (const auto& node :
+       nodes) {  // Constant nodes' values, as ShapeGraph::initializer
+    if (node.op_type != "Constant" || node.output.size() != 1 ||
+        node.output[0].empty())
+      continue;
     if (initializers.count(node.output[0])) continue;
     if (const SymAttr* a = node.attr("value")) {
       if (a->t) initializers[node.output[0]] = *a->t;
@@ -193,7 +212,8 @@ std::map<std::string, SymShape> InferSymShapes(const onnx::ModelProto& model, co
       std::vector<SymExpr> v(a2->ints.begin(), a2->ints.end());
       initializers[node.output[0]] = SymTensor::Vector(std::move(v));
     } else if (const SymAttr* a3 = node.attr("value_int")) {
-      if (a3->i) initializers[node.output[0]] = SymTensor::Scalar(SymExpr(*a3->i));
+      if (a3->i)
+        initializers[node.output[0]] = SymTensor::Scalar(SymExpr(*a3->i));
     }
   }
   (void)consts;
@@ -203,7 +223,8 @@ std::map<std::string, SymShape> InferSymShapes(const onnx::ModelProto& model, co
     auto s = TypeToSymShape(vi.type(), [&](int i) {
       // A graph input's unnamed dim gets a stable symbol so it can flow through
       // the rules; anywhere else it is a fresh, never-equal one.
-      return is_input ? "__dyn_" + vi.name() + "_" + std::to_string(i) : "__unk_" + std::to_string(fresh++);
+      return is_input ? "__dyn_" + vi.name() + "_" + std::to_string(i)
+                      : "__unk_" + std::to_string(fresh++);
     });
     if (s) seed[vi.name()] = std::move(*s);
   };
@@ -227,7 +248,9 @@ struct ParsedOp {
 class Folder {
  public:
   Folder(const onnx::ModelProto& model, std::int64_t max_elements)
-      : out_(model), max_elements_(max_elements), graph_(*out_.mutable_graph()) {}
+      : out_(model),
+        max_elements_(max_elements),
+        graph_(*out_.mutable_graph()) {}
 
   FoldedModel Run();
 
@@ -237,8 +260,10 @@ class Folder {
     return it == shapes_.end() ? nullptr : &it->second;
   }
   std::optional<ParsedOp> Parse(const onnx::NodeProto& n) const;
-  std::optional<ParsedOp> ParseSlice(const onnx::NodeProto& n, std::size_t rank) const;
-  std::optional<vl::Shape> ExpandTarget(const vl::Shape& in, const std::vector<std::int64_t>& t) const;
+  std::optional<ParsedOp> ParseSlice(const onnx::NodeProto& n,
+                                     std::size_t rank) const;
+  std::optional<vl::Shape> ExpandTarget(
+      const vl::Shape& in, const std::vector<std::int64_t>& t) const;
   std::map<std::string, int> UseCounts() const;
   std::string UniqueName(const std::string& base) const;
 
@@ -246,38 +271,47 @@ class Folder {
   std::int64_t max_elements_;
   onnx::GraphProto& graph_;
   Consts consts_;
-  std::map<std::string, vl::Shape> shapes_;  // usable shapes only (rank known, literal dims > 0)
+  std::map<std::string, vl::Shape>
+      shapes_;  // usable shapes only (rank known, literal dims > 0)
   std::set<std::string> all_names_;
 };
 
-std::optional<std::vector<std::int64_t>> ConstInts(const Consts& c, const std::string& name) {
+std::optional<std::vector<std::int64_t>> ConstInts(const Consts& c,
+                                                   const std::string& name) {
   auto it = c.ints.find(name);
   if (it == c.ints.end()) return std::nullopt;
   return it->second;
 }
 
-std::optional<vl::Shape> Folder::ExpandTarget(const vl::Shape& in, const std::vector<std::int64_t>& t) const {
+std::optional<vl::Shape> Folder::ExpandTarget(
+    const vl::Shape& in, const std::vector<std::int64_t>& t) const {
   const std::size_t rank = std::max(in.size(), t.size());
   vl::Shape out(rank);
   for (std::size_t i = 0; i < rank; ++i) {
     const std::size_t from_end = rank - 1 - i;
     const std::optional<SymExpr> d =
-        from_end < in.size() ? std::optional<SymExpr>(in[in.size() - 1 - from_end]) : std::nullopt;
+        from_end < in.size()
+            ? std::optional<SymExpr>(in[in.size() - 1 - from_end])
+            : std::nullopt;
     const std::optional<std::int64_t> tv =
-        from_end < t.size() ? std::optional<std::int64_t>(t[t.size() - 1 - from_end]) : std::nullopt;
+        from_end < t.size()
+            ? std::optional<std::int64_t>(t[t.size() - 1 - from_end])
+            : std::nullopt;
     if (tv && *tv <= 0) return std::nullopt;
     if (!tv || *tv == 1) {
       out[i] = d ? *d : SymExpr(1);
     } else if (!d || vl::IsLiteral(*d, 1) || vl::SymEq(*d, SymExpr(*tv))) {
       out[i] = SymExpr(*tv);
     } else {
-      return std::nullopt;  // would need the symbolic dim to be 1 or equal to *tv
+      return std::nullopt;  // would need the symbolic dim to be 1 or equal to
+                            // *tv
     }
   }
   return out;
 }
 
-std::optional<ParsedOp> Folder::ParseSlice(const onnx::NodeProto& n, std::size_t rank) const {
+std::optional<ParsedOp> Folder::ParseSlice(const onnx::NodeProto& n,
+                                           std::size_t rank) const {
   std::vector<std::int64_t> starts, ends, axes, steps;
   if (n.input_size() == 1) {  // opset < 10: attributes
     bool have_axes = false;
@@ -290,24 +324,29 @@ std::optional<ParsedOp> Folder::ParseSlice(const onnx::NodeProto& n, std::size_t
       }
     }
     if (!have_axes)
-      for (std::size_t i = 0; i < starts.size(); ++i) axes.push_back(static_cast<std::int64_t>(i));
+      for (std::size_t i = 0; i < starts.size(); ++i)
+        axes.push_back(static_cast<std::int64_t>(i));
     steps.assign(starts.size(), 1);
   } else {
     std::vector<std::string> names(n.input().begin(), n.input().end());
     names.resize(std::max<std::size_t>(5, names.size()));
     for (std::size_t k = 1; k < 5; ++k)
-      if (!names[k].empty() && !consts_.ints.count(names[k])) return std::nullopt;
+      if (!names[k].empty() && !consts_.ints.count(names[k]))
+        return std::nullopt;
     if (names[1].empty() || names[2].empty()) return std::nullopt;
     starts = consts_.ints.at(names[1]);
     ends = consts_.ints.at(names[2]);
     if (!names[3].empty()) {
       axes = consts_.ints.at(names[3]);
     } else {
-      for (std::size_t i = 0; i < starts.size(); ++i) axes.push_back(static_cast<std::int64_t>(i));
+      for (std::size_t i = 0; i < starts.size(); ++i)
+        axes.push_back(static_cast<std::int64_t>(i));
     }
-    steps = names[4].empty() ? std::vector<std::int64_t>(starts.size(), 1) : consts_.ints.at(names[4]);
+    steps = names[4].empty() ? std::vector<std::int64_t>(starts.size(), 1)
+                             : consts_.ints.at(names[4]);
   }
-  if (starts.size() != ends.size() || starts.size() != axes.size() || starts.size() != steps.size())
+  if (starts.size() != ends.size() || starts.size() != axes.size() ||
+      starts.size() != steps.size())
     return std::nullopt;
   std::vector<vl::SliceAxis> spec;
   std::set<std::int64_t> seen;
@@ -315,15 +354,16 @@ std::optional<ParsedOp> Folder::ParseSlice(const onnx::NodeProto& n, std::size_t
     if (steps[i] == 0) return std::nullopt;
     std::int64_t a = axes[i];
     if (a < 0) a += static_cast<std::int64_t>(rank);
-    if (a < 0 || a >= static_cast<std::int64_t>(rank) || !seen.insert(a).second) return std::nullopt;
+    if (a < 0 || a >= static_cast<std::int64_t>(rank) || !seen.insert(a).second)
+      return std::nullopt;
     spec.push_back({a, starts[i], ends[i], steps[i]});
   }
   return ParsedOp{vl::Op::Slice(std::move(spec))};
 }
 
 std::optional<ParsedOp> Folder::Parse(const onnx::NodeProto& n) const {
-  if (!ViewOps().count(n.op_type()) || !IsDefaultDomain(n) || n.input_size() < 1 || n.input(0).empty() ||
-      n.output_size() != 1)
+  if (!ViewOps().count(n.op_type()) || !IsDefaultDomain(n) ||
+      n.input_size() < 1 || n.input(0).empty() || n.output_size() != 1)
     return std::nullopt;
   const vl::Shape* in = ShapeOf(n.input(0));
   const vl::Shape* out = ShapeOf(n.output(0));
@@ -339,20 +379,23 @@ std::optional<ParsedOp> Folder::Parse(const onnx::NodeProto& n) const {
         have = true;
       }
     if (!have)
-      for (std::size_t i = in->size(); i-- > 0;) perm.push_back(static_cast<std::int64_t>(i));
+      for (std::size_t i = in->size(); i-- > 0;)
+        perm.push_back(static_cast<std::int64_t>(i));
     if (perm.size() != in->size()) return std::nullopt;
     return ParsedOp{vl::Op::Transpose(std::move(perm))};
   }
   if (t == "Reshape" || t == "Squeeze" || t == "Unsqueeze" || t == "Flatten") {
     // Row-major flat order is preserved, so the inferred output shape is the
     // whole semantics; the shape/axes operand only has to be a constant.
-    if (t != "Flatten" && n.input_size() > 1 && !consts_.names.count(n.input(1))) return std::nullopt;
+    if (t != "Flatten" && n.input_size() > 1 &&
+        !consts_.names.count(n.input(1)))
+      return std::nullopt;
     if (t == "Reshape" && n.input_size() < 2) return std::nullopt;
     if (t == "Squeeze") {
       bool has_axes = n.input_size() > 1;
       for (const auto& a : n.attribute()) has_axes |= a.name() == "axes";
-      // Without axes Squeeze drops every run-time size-1 dim; a symbolic dim might
-      // be one, so the inferred shape is not trustworthy.
+      // Without axes Squeeze drops every run-time size-1 dim; a symbolic dim
+      // might be one, so the inferred shape is not trustworthy.
       if (!has_axes)
         for (const auto& d : *in)
           if (!vl::AsInt(d)) return std::nullopt;
@@ -370,7 +413,8 @@ std::optional<ParsedOp> Folder::Parse(const onnx::NodeProto& n) const {
   return ParseSlice(n, in->size());
 }
 
-// References to each name by node inputs (including inside subgraphs) and graph outputs.
+// References to each name by node inputs (including inside subgraphs) and graph
+// outputs.
 void CountUses(const onnx::GraphProto& g, std::map<std::string, int>& counts) {
   for (const auto& n : g.node()) {
     for (const auto& i : n.input())
@@ -393,11 +437,13 @@ std::map<std::string, int> Folder::UseCounts() const {
 
 std::string Folder::UniqueName(const std::string& base) const {
   std::string name = base;
-  for (int i = 0; all_names_.count(name); ++i) name = base + "_" + std::to_string(i);
+  for (int i = 0; all_names_.count(name); ++i)
+    name = base + "_" + std::to_string(i);
   return name;
 }
 
-onnx::TensorProto Int64Vector(const std::string& name, const std::vector<std::int64_t>& v) {
+onnx::TensorProto Int64Vector(const std::string& name,
+                              const std::vector<std::int64_t>& v) {
   onnx::TensorProto t;
   t.set_name(name);
   t.set_data_type(onnx::TensorProto::INT64);
@@ -406,8 +452,8 @@ onnx::TensorProto Int64Vector(const std::string& name, const std::vector<std::in
   return t;
 }
 
-// The inferred shape of the chain's output must have the derived rank, and agree
-// wherever both dims are literal.
+// The inferred shape of the chain's output must have the derived rank, and
+// agree wherever both dims are literal.
 bool InferredShapeAgrees(const vl::Shape& inferred, const vl::Shape& derived) {
   if (inferred.size() != derived.size()) return false;
   for (std::size_t i = 0; i < inferred.size(); ++i) {
@@ -437,13 +483,15 @@ FoldedModel Folder::Run() {
   }
   for (const auto& t : graph_.initializer()) all_names_.insert(t.name());
 
-  std::vector<onnx::NodeProto> nodes(graph_.node().begin(), graph_.node().end());
+  std::vector<onnx::NodeProto> nodes(graph_.node().begin(),
+                                     graph_.node().end());
   std::map<std::string, int> counts = UseCounts();
   std::unordered_map<std::string, std::vector<std::size_t>> consumer_of;
   std::vector<std::optional<ParsedOp>> parsed(nodes.size());
   for (std::size_t i = 0; i < nodes.size(); ++i) {
     parsed[i] = Parse(nodes[i]);
-    if (ViewOps().count(nodes[i].op_type()) && nodes[i].input_size() > 0 && !nodes[i].input(0).empty())
+    if (ViewOps().count(nodes[i].op_type()) && nodes[i].input_size() > 0 &&
+        !nodes[i].input(0).empty())
       consumer_of[nodes[i].input(0)].push_back(i);
   }
 
@@ -456,20 +504,25 @@ FoldedModel Folder::Run() {
       const std::string& o = nodes[chain.back()].output(0);
       auto it = consumer_of.find(o);
       const std::size_t nn = it == consumer_of.end() ? 0 : it->second.size();
-      if (counts[o] != 1 || nn != 1 || taken[it->second[0]] || !parsed[it->second[0]]) break;
+      if (counts[o] != 1 || nn != 1 || taken[it->second[0]] ||
+          !parsed[it->second[0]])
+        break;
       chain.push_back(it->second[0]);
     }
     for (std::size_t k : chain) taken[k] = true;
     chains.push_back(std::move(chain));
   }
 
-  std::map<std::size_t, onnx::NodeProto> replace;  // position of last node -> new node
+  std::map<std::size_t, onnx::NodeProto>
+      replace;  // position of last node -> new node
   std::set<std::size_t> drop;
   std::vector<onnx::TensorProto> new_inits;
   for (const auto& chain : chains) {
     ChainReport rep;
     for (std::size_t i : chain) {
-      rep.nodes.push_back(nodes[i].name().empty() ? nodes[i].op_type() + "_" + std::to_string(i) : nodes[i].name());
+      rep.nodes.push_back(nodes[i].name().empty()
+                              ? nodes[i].op_type() + "_" + std::to_string(i)
+                              : nodes[i].name());
       rep.ops.push_back(nodes[i].op_type());
     }
     const std::string x = nodes[chain.front()].input(0);
@@ -477,18 +530,21 @@ FoldedModel Folder::Run() {
     std::vector<vl::Op> ops;
     for (std::size_t i : chain) ops.push_back(parsed[i]->op);
     const vl::Shape& in_shape = shapes_.at(x);
-    // The output shape is derived from the composition itself: InferSymbolicShapes
-    // gives a fresh symbol to the output of a Slice over a symbolic axis, so the
-    // inferred shape of y can be less precise than what the views compute. It is
-    // only used as a sanity check where both it and the derived dim are literal.
+    // The output shape is derived from the composition itself:
+    // InferSymbolicShapes gives a fresh symbol to the output of a Slice over a
+    // symbolic axis, so the inferred shape of y can be less precise than what
+    // the views compute. It is only used as a sanity check where both it and
+    // the derived dim are literal.
     vl::FoldResult fr = vl::FoldChain(ops, in_shape, nullptr, max_elements_);
-    if (fr.outcome != vl::Outcome::kSkipped && !InferredShapeAgrees(shapes_.at(y), fr.out_shape))
+    if (fr.outcome != vl::Outcome::kSkipped &&
+        !InferredShapeAgrees(shapes_.at(y), fr.out_shape))
       fr = vl::FoldResult{};
     const vl::Shape out_shape = fr.out_shape;
     rep.kind = vl::OutcomeName(fr.outcome);
 
     std::optional<onnx::NodeProto> repl;
-    if (fr.outcome == vl::Outcome::kIdentity && !(chain.size() == 1 && rep.ops[0] == "Identity")) {
+    if (fr.outcome == vl::Outcome::kIdentity &&
+        !(chain.size() == 1 && rep.ops[0] == "Identity")) {
       onnx::NodeProto nd;
       nd.set_op_type("Identity");
       nd.add_input(x);
@@ -521,7 +577,8 @@ FoldedModel Folder::Run() {
         for (const auto& a : last.attribute())
           if (a.name() == "allowzero") allowzero = a.i() != 0;
         std::optional<std::vector<std::int64_t>> lv;
-        if (last.op_type() == "Reshape" && last.input_size() > 1) lv = ConstInts(consts_, last.input(1));
+        if (last.op_type() == "Reshape" && last.input_size() > 1)
+          lv = ConstInts(consts_, last.input(1));
         if (lv && (allowzero || !HasZero(*lv))) {
           shape_name = last.input(1);
         } else {
@@ -536,8 +593,9 @@ FoldedModel Folder::Run() {
             }
           }
           if (nonlit > 1) {
-            // Several dynamic dims: a dim that sits at the same position with the
-            // same symbolic value in x can be spelled 0 ("copy from the input").
+            // Several dynamic dims: a dim that sits at the same position with
+            // the same symbolic value in x can be spelled 0 ("copy from the
+            // input").
             nonlit = 0;
             for (std::size_t j = 0; j < out_shape.size(); ++j) {
               if (v[j] != -1) continue;
@@ -552,7 +610,9 @@ FoldedModel Folder::Run() {
             new_inits.push_back(Int64Vector(shape_name, v));
             all_names_.insert(shape_name);
           } else {
-            rep.note = "output shape has several dynamic dims and no reusable constant shape operand or positional match";
+            rep.note =
+                "output shape has several dynamic dims and no reusable "
+                "constant shape operand or positional match";
           }
         }
       }
@@ -598,7 +658,8 @@ FoldedModel Folder::Run() {
   }
   for (auto& t : new_inits) *graph_.add_initializer() = std::move(t);
 
-  std::vector<onnx::ValueInfoProto> vis(graph_.value_info().begin(), graph_.value_info().end());
+  std::vector<onnx::ValueInfoProto> vis(graph_.value_info().begin(),
+                                        graph_.value_info().end());
   graph_.clear_value_info();
   for (auto& vi : vis)
     if (!dead.count(vi.name())) *graph_.add_value_info() = std::move(vi);
@@ -607,7 +668,8 @@ FoldedModel Folder::Run() {
   CountUses(graph_, still);
   std::vector<onnx::TensorProto> keep;
   for (const auto& t : graph_.initializer())
-    if (!(removed_inputs.count(t.name()) && !still[t.name()])) keep.push_back(t);
+    if (!(removed_inputs.count(t.name()) && !still[t.name()]))
+      keep.push_back(t);
   graph_.clear_initializer();
   for (auto& t : keep) *graph_.add_initializer() = std::move(t);
 
@@ -623,7 +685,8 @@ json::Value StrList(const std::vector<std::string>& v) {
 
 }  // namespace
 
-FoldedModel FoldViewChains(const onnx::ModelProto& model, std::int64_t max_elements) {
+FoldedModel FoldViewChains(const onnx::ModelProto& model,
+                           std::int64_t max_elements) {
   return Folder(model, max_elements).Run();
 }
 
@@ -634,15 +697,22 @@ void RegisterViewLatticePasses() {
   p.name = "fold_view_chains";
   p.category = "transform";
   p.description =
-      "Folds chains of layout ops (Transpose, Reshape, Squeeze, Unsqueeze, Flatten, Identity, Slice, "
-      "Expand) whose composition is an identity, a plain Reshape or a single Transpose, by composing them "
-      "as strided views over symbolic (dynamic-shape) dims. A symbolic dim is assumed >= 1. Chains whose "
-      "folding would need an ordering of symbolic values, or a copying Reshape on a dynamic tensor, are "
-      "skipped. info: {chains: [{nodes, ops, kind, replaced, note}]}, one entry per chain examined, kind "
-      "one of identity / reshape / transpose / irreducible / skipped. Port of onnxsim/view_lattice.py "
+      "Folds chains of layout ops (Transpose, Reshape, Squeeze, Unsqueeze, "
+      "Flatten, Identity, Slice, "
+      "Expand) whose composition is an identity, a plain Reshape or a single "
+      "Transpose, by composing them "
+      "as strided views over symbolic (dynamic-shape) dims. A symbolic dim is "
+      "assumed >= 1. Chains whose "
+      "folding would need an ordering of symbolic values, or a copying Reshape "
+      "on a dynamic tensor, are "
+      "skipped. info: {chains: [{nodes, ops, kind, replaced, note}]}, one "
+      "entry per chain examined, kind "
+      "one of identity / reshape / transpose / irreducible / skipped. Port of "
+      "onnxsim/view_lattice.py "
       "fold_view_chains.";
   p.options = {OptInt("max_elements", std::int64_t(1) << 22,
-                      "cap on the index arrays built for a copying Reshape of a fully static chain")};
+                      "cap on the index arrays built for a copying Reshape of "
+                      "a fully static chain")};
   p.run = [](const PassArgs& a) {
     auto r = view_lattice::FoldViewChains(a.model(0), a.GetInt("max_elements"));
     PassResult out;

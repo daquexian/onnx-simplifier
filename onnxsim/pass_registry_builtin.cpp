@@ -45,8 +45,8 @@
 #include "ported_range_opt.h"
 #include "ported_reconstruct.h"
 #include "ported_shape_cost.h"
-#include "ported_zonotope.h"
 #include "ported_view_lattice.h"
+#include "ported_zonotope.h"
 
 namespace onnxsim {
 

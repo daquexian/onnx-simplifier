@@ -209,6 +209,7 @@ class _Op:
             return v.reshape(self.shape)
         if self.kind == "expand":
             return v.expand(self.shape)
+        assert self.axes is not None
         return v.slice_axes(
             {a: _onnx_slice_range(v.shape[a], *t) for a, t in self.axes.items()}
         )
@@ -222,6 +223,7 @@ class _Op:
             return x.reshape(self.shape)
         if self.kind == "expand":
             return np.broadcast_to(x, self.shape)
+        assert self.axes is not None
         for a, t in self.axes.items():
             r = _onnx_slice_range(x.shape[a], *t)
             if len(r) == 0:
@@ -408,7 +410,7 @@ def _fold_chain(
             layout = op.on_array(layout)
         if layout is None:
             return "skipped", ()
-    if layout.shape != out_shape:
+    if layout is None or layout.shape != out_shape:
         return "skipped", ()
     return _classify(layout, in_shape, out_shape)
 
@@ -503,7 +505,11 @@ def fold_view_chains_py(
     for chain in chains:
         names = [nodes[i].name or f"{nodes[i].op_type}_{i}" for i in chain]
         types = [nodes[i].op_type for i in chain]
-        ops = [parse(i) for i in chain]
+        ops: List[_Op] = []
+        for i in chain:
+            op = parse(i)
+            assert op is not None  # chains only hold nodes that parsed
+            ops.append(op)
         x, y = nodes[chain[0]].input[0], nodes[chain[-1]].output[0]
         kind, perm = _fold_chain(ops, shapes[x], shapes[y], max_elements)
         new: Optional[onnx.NodeProto] = None

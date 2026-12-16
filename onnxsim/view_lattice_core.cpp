@@ -33,8 +33,10 @@ std::int64_t NumElems(const std::vector<std::int64_t>& s) {
 }
 
 // out[c] = src[offset + sum c_i * stride_i] for every c of `shape`.
-std::vector<std::int64_t> Gather(const std::vector<std::int64_t>& src, const std::vector<std::int64_t>& shape,
-                                 const std::vector<std::int64_t>& strides, std::int64_t offset) {
+std::vector<std::int64_t> Gather(const std::vector<std::int64_t>& src,
+                                 const std::vector<std::int64_t>& shape,
+                                 const std::vector<std::int64_t>& strides,
+                                 std::int64_t offset) {
   const std::size_t r = shape.size();
   std::vector<std::int64_t> out;
   out.reserve(static_cast<std::size_t>(NumElems(shape)));
@@ -68,7 +70,8 @@ std::optional<IntView> ToIntView(const StridedView& v) {
 }
 
 // The flat source position of every output element of a static view.
-std::optional<Array> ViewToArray(const StridedView& v, std::int64_t max_elements) {
+std::optional<Array> ViewToArray(const StridedView& v,
+                                 std::int64_t max_elements) {
   auto iv = ToIntView(v);
   if (!iv) return std::nullopt;
   if (NumElems(iv->shape) > max_elements) return std::nullopt;
@@ -94,7 +97,8 @@ std::optional<Array> ViewToArray(const StridedView& v, std::int64_t max_elements
 
 // Applies `op` to an index array: Reshape just relabels, the rest are views of
 // the array's own contiguous layout, then gathered.
-std::optional<Array> ApplyOpArray(const Op& op, const Array& a, std::int64_t max_elements) {
+std::optional<Array> ApplyOpArray(const Op& op, const Array& a,
+                                  std::int64_t max_elements) {
   if (op.kind == Op::Kind::kIdentity) return a;
   if (op.kind == Op::Kind::kReshape) {
     auto ns = AsInts(op.shape);
@@ -133,7 +137,8 @@ struct AxisRange {
 
 // What `Slice(start, end, step)` selects on an axis of length `dim`, or nullopt
 // for an empty range or one that cannot be decided for a symbolic dim.
-std::optional<AxisRange> SliceRange(const SymExpr& dim, std::int64_t start, std::int64_t end, std::int64_t step) {
+std::optional<AxisRange> SliceRange(const SymExpr& dim, std::int64_t start,
+                                    std::int64_t end, std::int64_t step) {
   if (step == 0) return std::nullopt;
   if (auto dv = AsInt(dim)) {
     // ONNX clamping (not Python slicing: with a negative step ONNX clamps
@@ -171,7 +176,9 @@ bool ValidPerm(const std::vector<std::int64_t>& perm, std::size_t rank) {
   if (perm.size() != rank) return false;
   std::vector<bool> seen(rank, false);
   for (std::int64_t p : perm) {
-    if (p < 0 || static_cast<std::size_t>(p) >= rank || seen[static_cast<std::size_t>(p)]) return false;
+    if (p < 0 || static_cast<std::size_t>(p) >= rank ||
+        seen[static_cast<std::size_t>(p)])
+      return false;
     seen[static_cast<std::size_t>(p)] = true;
   }
   return true;
@@ -202,14 +209,18 @@ bool ProvablyNonNegative(const SymExpr& a) {
     else
       neg.emplace_back(mono, -coeff);
   }
-  // Most constrained (highest degree) negative terms first. A symbol is >= 1, so
-  // a positive term whose monomial is a multiple of a negative term's is >= it.
-  std::sort(neg.begin(), neg.end(),
-            [](const auto& x, const auto& y) { return x.first.size() > y.first.size(); });
+  // Most constrained (highest degree) negative terms first. A symbol is >= 1,
+  // so a positive term whose monomial is a multiple of a negative term's is >=
+  // it.
+  std::sort(neg.begin(), neg.end(), [](const auto& x, const auto& y) {
+    return x.first.size() > y.first.size();
+  });
   for (auto& [nm, need] : neg) {
     for (auto& [pm, have] : pos) {
       if (need == 0) break;
-      if (have == 0 || !std::includes(pm.begin(), pm.end(), nm.begin(), nm.end())) continue;
+      if (have == 0 ||
+          !std::includes(pm.begin(), pm.end(), nm.begin(), nm.end()))
+        continue;
       const std::int64_t take = std::min(need, have);
       need -= take;
       have -= take;
@@ -273,10 +284,13 @@ Shape StridedView::CanonicalStrides() const {
 }
 
 bool StridedView::SameMap(const StridedView& o) const {
-  return ShapeEq(shape, o.shape) && ShapeEq(CanonicalStrides(), o.CanonicalStrides()) && SymEq(offset, o.offset);
+  return ShapeEq(shape, o.shape) &&
+         ShapeEq(CanonicalStrides(), o.CanonicalStrides()) &&
+         SymEq(offset, o.offset);
 }
 
-StridedView StridedView::Transpose(const std::vector<std::int64_t>& perm) const {
+StridedView StridedView::Transpose(
+    const std::vector<std::int64_t>& perm) const {
   StridedView v;
   v.offset = offset;
   for (std::int64_t p : perm) {
@@ -286,10 +300,12 @@ StridedView StridedView::Transpose(const std::vector<std::int64_t>& perm) const 
   return v;
 }
 
-std::optional<StridedView> StridedView::Slice(const std::vector<SliceAxis>& axes) const {
+std::optional<StridedView> StridedView::Slice(
+    const std::vector<SliceAxis>& axes) const {
   StridedView v = *this;
   for (const SliceAxis& ax : axes) {
-    if (ax.axis < 0 || static_cast<std::size_t>(ax.axis) >= shape.size()) return std::nullopt;
+    if (ax.axis < 0 || static_cast<std::size_t>(ax.axis) >= shape.size())
+      return std::nullopt;
     const auto a = static_cast<std::size_t>(ax.axis);
     auto r = SliceRange(v.shape[a], ax.start, ax.end, ax.step);
     if (!r) return std::nullopt;
@@ -325,7 +341,8 @@ std::optional<StridedView> StridedView::Expand(const Shape& new_shape) const {
 // is contiguous, stride_k == dim_{k+1} * stride_{k+1}. "Equal" and "smaller"
 // are SymExpr equality and Compare(); an undecidable order bails.
 std::optional<StridedView> StridedView::Reshape(const Shape& new_shape) const {
-  if (!SymEq(Prod(new_shape), Prod(shape)) || Prod(new_shape).is_zero()) return std::nullopt;
+  if (!SymEq(Prod(new_shape), Prod(shape)) || Prod(new_shape).is_zero())
+    return std::nullopt;
   // A contiguous view reshapes to any shape of the same size, whatever the
   // groupings (this is what lets [N,S,M] -> [N*M,S] through without ordering
   // symbols). Same result as the grouping below for numeric dims.
@@ -346,7 +363,8 @@ std::optional<StridedView> StridedView::Reshape(const Shape& new_shape) const {
     SymExpr np = new_shape[ni];
     SymExpr op = odims[oi];
     while (!SymEq(np, op)) {
-      std::optional<int> c = IsLiteral(np, 1) ? std::optional<int>(-1) : Compare(np, op);
+      std::optional<int> c =
+          IsLiteral(np, 1) ? std::optional<int>(-1) : Compare(np, op);
       if (!c) return std::nullopt;  // would need an ordering of symbolic values
       if (*c < 0) {
         if (nj >= new_shape.size()) return std::nullopt;
@@ -359,7 +377,8 @@ std::optional<StridedView> StridedView::Reshape(const Shape& new_shape) const {
     for (std::size_t k = oi; k + 1 < oj; ++k)
       if (!SymEq(ostr[k], odims[k + 1] * ostr[k + 1])) return std::nullopt;
     nstr[nj - 1] = ostr[oj - 1];
-    for (std::size_t k = nj - 1; k > ni; --k) nstr[k - 1] = nstr[k] * new_shape[k];
+    for (std::size_t k = nj - 1; k > ni; --k)
+      nstr[k - 1] = nstr[k] * new_shape[k];
     ni = nj;
     nj = nj + 1;
     oi = oj;
@@ -417,7 +436,8 @@ std::optional<StridedView> ApplyOp(const Op& op, const StridedView& v) {
   return std::nullopt;
 }
 
-std::optional<StridedView> ComposeView(const std::vector<Op>& ops, const Shape& in_shape) {
+std::optional<StridedView> ComposeView(const std::vector<Op>& ops,
+                                       const Shape& in_shape) {
   std::optional<StridedView> v = StridedView::Contiguous(in_shape);
   for (const Op& op : ops) {
     v = ApplyOp(op, *v);
@@ -447,7 +467,8 @@ const char* OutcomeName(Outcome o) {
 namespace {
 
 template <typename SameFn>
-FoldResult Classify(const SameFn& same, const Shape& in_shape, const Shape& out_shape) {
+FoldResult Classify(const SameFn& same, const Shape& in_shape,
+                    const Shape& out_shape) {
   FoldResult res;
   res.outcome = Outcome::kIrreducible;
   if (!SymEq(Prod(in_shape), Prod(out_shape))) return res;
@@ -459,14 +480,16 @@ FoldResult Classify(const SameFn& same, const Shape& in_shape, const Shape& out_
     res.outcome = Outcome::kReshape;
     return res;
   }
-  if (in_shape.size() <= static_cast<std::size_t>(kMaxPermRank) && in_shape.size() == out_shape.size()) {
+  if (in_shape.size() <= static_cast<std::size_t>(kMaxPermRank) &&
+      in_shape.size() == out_shape.size()) {
     const StridedView base = StridedView::Contiguous(in_shape);
     std::vector<std::int64_t> perm(in_shape.size());
     std::iota(perm.begin(), perm.end(), 0);
     do {
       bool shape_ok = true;
       for (std::size_t i = 0; i < perm.size() && shape_ok; ++i)
-        shape_ok = SymEq(in_shape[static_cast<std::size_t>(perm[i])], out_shape[i]);
+        shape_ok =
+            SymEq(in_shape[static_cast<std::size_t>(perm[i])], out_shape[i]);
       if (shape_ok && same(base.Transpose(perm))) {
         res.outcome = Outcome::kTranspose;
         res.perm = perm;
@@ -481,8 +504,8 @@ FoldResult Skipped() { return FoldResult{}; }
 
 }  // namespace
 
-FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape, const Shape* expected_out,
-                     std::int64_t max_elements) {
+FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                     const Shape* expected_out, std::int64_t max_elements) {
   std::optional<StridedView> view = StridedView::Contiguous(in_shape);
   std::optional<Array> arr;  // once set, the chain is carried as an index array
   for (const Op& op : ops) {
@@ -491,7 +514,8 @@ FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape, const Sh
       if (nxt) {
         view = std::move(nxt);
       } else if (op.kind == Op::Kind::kReshape) {
-        // A copying Reshape: write the map out as an array (static chains only).
+        // A copying Reshape: write the map out as an array (static chains
+        // only).
         arr = ViewToArray(*view, max_elements);
         if (!arr) return Skipped();
         arr = ApplyOpArray(op, *arr, max_elements);
@@ -507,14 +531,17 @@ FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape, const Sh
   FoldResult res;
   if (!arr) {
     if (expected_out && !ShapeEq(view->shape, *expected_out)) return Skipped();
-    res = Classify([&](const StridedView& cand) { return view->SameMap(cand); }, in_shape, view->shape);
+    res = Classify([&](const StridedView& cand) { return view->SameMap(cand); },
+                   in_shape, view->shape);
     res.out_shape = view->shape;
     return res;
   }
   Shape out;
   for (std::int64_t d : arr->shape) out.emplace_back(d);
-  if (!AsInts(in_shape) || (expected_out && !ShapeEq(out, *expected_out))) return Skipped();
-  res = Classify([&](const StridedView& cand) { return SameArray(*arr, cand); }, in_shape, out);
+  if (!AsInts(in_shape) || (expected_out && !ShapeEq(out, *expected_out)))
+    return Skipped();
+  res = Classify([&](const StridedView& cand) { return SameArray(*arr, cand); },
+                 in_shape, out);
   res.out_shape = std::move(out);
   return res;
 }

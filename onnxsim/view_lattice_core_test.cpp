@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Standalone test (no ONNX / protobuf):
-//   g++ -std=c++17 -Ionnxsim onnxsim/view_lattice_core_test.cpp onnxsim/view_lattice_core.cpp
+//   g++ -std=c++17 -Ionnxsim onnxsim/view_lattice_core_test.cpp
+//   onnxsim/view_lattice_core.cpp
 //       onnxsim/sym_expr.cpp -o t && ./t [fixture]
 //
 // Two halves: (1) tests/data/view_lattice_cases.txt, random static chains
@@ -111,8 +112,9 @@ void RunFixture(const std::string& path) {
       ++cases;
       ++tally[expect_kind];
       FoldResult r = FoldChain(ops, in_shape, out_shape, 1 << 22);
-      Check(std::string(OutcomeName(r.outcome)) == expect_kind, name + ": outcome " + OutcomeName(r.outcome) +
-                                                                    " != " + expect_kind);
+      Check(
+          std::string(OutcomeName(r.outcome)) == expect_kind,
+          name + ": outcome " + OutcomeName(r.outcome) + " != " + expect_kind);
       Check(r.perm == expect_perm, name + ": perm");
       auto v = ComposeView(ops, in_shape);
       if (view_line == "view copy") {
@@ -137,7 +139,8 @@ void RunFixture(const std::string& path) {
       }
     }
   }
-  std::printf("fixture: %d cases (%d views, %d copies):", cases, view_cases, copy_cases);
+  std::printf("fixture: %d cases (%d views, %d copies):", cases, view_cases,
+              copy_cases);
   for (const auto& [k, n] : tally) std::printf(" %s=%d", k.c_str(), n);
   std::printf("\n");
   Check(cases >= 500, "fixture has the expected number of cases");
@@ -157,8 +160,11 @@ FoldResult Fold(const std::vector<Op>& ops, const Shape& in, const Shape& out) {
   return FoldChain(ops, in, out, 1 << 22);
 }
 
-void ExpectOutcome(const char* what, const FoldResult& r, Outcome want, std::vector<std::int64_t> perm = {}) {
-  Check(r.outcome == want, std::string(what) + ": got " + OutcomeName(r.outcome) + ", want " + OutcomeName(want));
+void ExpectOutcome(const char* what, const FoldResult& r, Outcome want,
+                   std::vector<std::int64_t> perm = {}) {
+  Check(r.outcome == want, std::string(what) + ": got " +
+                               OutcomeName(r.outcome) + ", want " +
+                               OutcomeName(want));
   Check(r.perm == perm, std::string(what) + ": perm");
 }
 
@@ -171,11 +177,13 @@ void TestNchwNhwcRoundTrip() {
       Op::Reshape({N, SymExpr(4), SymExpr(5), SymExpr(3)}),
       Op::Transpose({0, 3, 1, 2}),
   };
-  ExpectOutcome("nchw round trip, N dynamic", Fold(ops, in, in), Outcome::kIdentity);
+  ExpectOutcome("nchw round trip, N dynamic", Fold(ops, in, in),
+                Outcome::kIdentity);
   // Prefix only: NCHW -> NHWC -> [N,20,3] is a single transpose-then-merge: a
   // plain view that equals no single op, so irreducible (not skipped).
   std::vector<Op> prefix(ops.begin(), ops.begin() + 2);
-  ExpectOutcome("nhwc flatten is irreducible", Fold(prefix, in, {N, SymExpr(20), SymExpr(3)}),
+  ExpectOutcome("nhwc flatten is irreducible",
+                Fold(prefix, in, {N, SymExpr(20), SymExpr(3)}),
                 Outcome::kIrreducible);
   // Fully symbolic spatial dims too.
   const Shape in2{N, SymExpr(3), H, D};
@@ -185,7 +193,8 @@ void TestNchwNhwcRoundTrip() {
       Op::Reshape({N, H, D, SymExpr(3)}),
       Op::Transpose({0, 3, 1, 2}),
   };
-  ExpectOutcome("nchw round trip, all spatial dims dynamic", Fold(ops2, in2, in2), Outcome::kIdentity);
+  ExpectOutcome("nchw round trip, all spatial dims dynamic",
+                Fold(ops2, in2, in2), Outcome::kIdentity);
 }
 
 void TestAttentionHeads() {
@@ -206,16 +215,24 @@ void TestAttentionHeads() {
       Op::Transpose({0, 2, 1, 3}),
       Op::Reshape({N, S, SymExpr(8) * D}),
   };
-  ExpectOutcome("head split/merge, H=8", Fold(rt8, in8, in8), Outcome::kIdentity);
-  // Split alone is a plain Reshape (identity-layout), a chain of 2 reshapes too.
-  std::vector<Op> split = {Op::Reshape({N, S, H, D}), Op::Reshape({N * S, H, D})};
-  ExpectOutcome("two reshapes", Fold(split, in, {N * S, H, D}), Outcome::kReshape);
+  ExpectOutcome("head split/merge, H=8", Fold(rt8, in8, in8),
+                Outcome::kIdentity);
+  // Split alone is a plain Reshape (identity-layout), a chain of 2 reshapes
+  // too.
+  std::vector<Op> split = {Op::Reshape({N, S, H, D}),
+                           Op::Reshape({N * S, H, D})};
+  ExpectOutcome("two reshapes", Fold(split, in, {N * S, H, D}),
+                Outcome::kReshape);
   // [N,S,H,D] -> [N,H,S,D] on its own is a single transpose.
   std::vector<Op> tr = {Op::Reshape({N, S, H, D}), Op::Transpose({0, 2, 1, 3})};
-  ExpectOutcome("split + transpose", Fold(tr, in, {N, H, S, D}), Outcome::kIrreducible);
-  std::vector<Op> tr2 = {Op::Transpose({0, 2, 1, 3}), Op::Transpose({0, 2, 1, 3})};
-  ExpectOutcome("double transpose", Fold(tr2, {N, S, H, D}, {N, S, H, D}), Outcome::kIdentity);
-  std::vector<Op> tr3 = {Op::Transpose({0, 2, 1, 3}), Op::Transpose({0, 1, 3, 2})};
+  ExpectOutcome("split + transpose", Fold(tr, in, {N, H, S, D}),
+                Outcome::kIrreducible);
+  std::vector<Op> tr2 = {Op::Transpose({0, 2, 1, 3}),
+                         Op::Transpose({0, 2, 1, 3})};
+  ExpectOutcome("double transpose", Fold(tr2, {N, S, H, D}, {N, S, H, D}),
+                Outcome::kIdentity);
+  std::vector<Op> tr3 = {Op::Transpose({0, 2, 1, 3}),
+                         Op::Transpose({0, 1, 3, 2})};
   auto r3 = Fold(tr3, {N, S, H, D}, {N, H, D, S});
   ExpectOutcome("two transposes -> one", r3, Outcome::kTranspose, {0, 2, 3, 1});
 }
@@ -224,44 +241,70 @@ void TestMustSkip() {
   // Merging across a permutation of symbolic dims needs a copy: skipped, since
   // the index-array fallback is static-only.
   std::vector<Op> a = {Op::Transpose({0, 2, 1}), Op::Reshape({N, S * H})};
-  ExpectOutcome("merge across transpose (symbolic)", Fold(a, {N, S, H}, {N, S * H}), Outcome::kSkipped);
-  Check(!ComposeView(a, {N, S, H}).has_value(), "merge across transpose is not a view");
+  ExpectOutcome("merge across transpose (symbolic)",
+                Fold(a, {N, S, H}, {N, S * H}), Outcome::kSkipped);
+  Check(!ComposeView(a, {N, S, H}).has_value(),
+        "merge across transpose is not a view");
   // A transposed [N,M,2] viewed as [N,M,2] again needs N vs M to be ordered.
-  std::vector<Op> b = {Op::Transpose({1, 0, 2}), Op::Reshape({N, M, SymExpr(2)})};
-  ExpectOutcome("reshape needing an ordering", Fold(b, {N, M, SymExpr(2)}, {N, M, SymExpr(2)}), Outcome::kSkipped);
-  Check(!ComposeView(b, {N, M, SymExpr(2)}).has_value(), "no view without an ordering");
-  // Numeric part is ordered, symbolic part is not: transposed [N,6,2] viewed as [N,6,2].
+  std::vector<Op> b = {Op::Transpose({1, 0, 2}),
+                       Op::Reshape({N, M, SymExpr(2)})};
+  ExpectOutcome("reshape needing an ordering",
+                Fold(b, {N, M, SymExpr(2)}, {N, M, SymExpr(2)}),
+                Outcome::kSkipped);
+  Check(!ComposeView(b, {N, M, SymExpr(2)}).has_value(),
+        "no view without an ordering");
+  // Numeric part is ordered, symbolic part is not: transposed [N,6,2] viewed as
+  // [N,6,2].
   Check(!StridedView::Contiguous({N, SymExpr(6), SymExpr(2)})
              .Transpose({1, 0, 2})
              .Reshape({N, SymExpr(6), SymExpr(2)})
              .has_value(),
         "[6,N,2] as [N,6,2]");
   // A mismatching total is never a view.
-  Check(!StridedView::Contiguous({N, SymExpr(6)}).Reshape({N, SymExpr(5)}).has_value(), "product mismatch");
-  // A flat reinterpretation of a contiguous [N+S,2] as [2,N+S] IS a view (N+S >= 2 is provable).
-  Check(StridedView::Contiguous({N + S, SymExpr(2)}).Reshape({SymExpr(2), N + S}).has_value(), "[N+S,2]->[2,N+S]");
+  Check(!StridedView::Contiguous({N, SymExpr(6)})
+             .Reshape({N, SymExpr(5)})
+             .has_value(),
+        "product mismatch");
+  // A flat reinterpretation of a contiguous [N+S,2] as [2,N+S] IS a view (N+S
+  // >= 2 is provable).
+  Check(StridedView::Contiguous({N + S, SymExpr(2)})
+            .Reshape({SymExpr(2), N + S})
+            .has_value(),
+        "[N+S,2]->[2,N+S]");
 }
 
 void TestOrderedSymbolicReshape() {
-  // A contiguous tensor reshapes to anything of the same size, no ordering needed.
-  Check(StridedView::Contiguous({N, S, M}).Reshape({N * M, S}).has_value(), "contiguous [N,S,M]->[N*M,S]");
-  Check(StridedView::Contiguous({N, M}).Reshape({M, N}).has_value(), "contiguous [N,M]->[M,N]");
-  // A non-contiguous view needs the grouping: [2N,3] strides [3,1] from a transposed [3,2N]? no --
-  // a transposed [N,S] cannot be re-split along N*S without knowing the order of N and S.
-  Check(!StridedView::Contiguous({N, S}).Transpose({1, 0}).Reshape({N * S}).has_value(), "transposed merge");
+  // A contiguous tensor reshapes to anything of the same size, no ordering
+  // needed.
+  Check(StridedView::Contiguous({N, S, M}).Reshape({N * M, S}).has_value(),
+        "contiguous [N,S,M]->[N*M,S]");
+  Check(StridedView::Contiguous({N, M}).Reshape({M, N}).has_value(),
+        "contiguous [N,M]->[M,N]");
+  // A non-contiguous view needs the grouping: [2N,3] strides [3,1] from a
+  // transposed [3,2N]? no -- a transposed [N,S] cannot be re-split along N*S
+  // without knowing the order of N and S.
+  Check(!StridedView::Contiguous({N, S})
+             .Transpose({1, 0})
+             .Reshape({N * S})
+             .has_value(),
+        "transposed merge");
   // [N,6] -> [2N,3] splits and merges across N*6 = (2N)*3: groups by equality
   // of partial products after the ordering N < 2N (every coefficient positive).
-  auto v = StridedView::Contiguous({N, SymExpr(6)}).Reshape({SymExpr(2) * N, SymExpr(3)});
+  auto v = StridedView::Contiguous({N, SymExpr(6)})
+               .Reshape({SymExpr(2) * N, SymExpr(3)});
   Check(v.has_value(), "[N,6]->[2N,3] is a view");
   if (v) {
-    Check(SymEq(v->strides[0], SymExpr(3)) && SymEq(v->strides[1], SymExpr(1)), "[2N,3] strides");
+    Check(SymEq(v->strides[0], SymExpr(3)) && SymEq(v->strides[1], SymExpr(1)),
+          "[2N,3] strides");
   }
   // [N,S,H*D] -> [N,S,H,D] -> [N*S,H,D].
   auto w = StridedView::Contiguous({N, S, H * D}).Reshape({N, S, H, D});
   Check(w.has_value(), "head split is a view");
   if (w) {
-    Check(SymEq(w->strides[0], S * H * D) && SymEq(w->strides[1], H * D), "head split strides 0/1");
-    Check(SymEq(w->strides[2], D) && SymEq(w->strides[3], SymExpr(1)), "head split strides 2/3");
+    Check(SymEq(w->strides[0], S * H * D) && SymEq(w->strides[1], H * D),
+          "head split strides 0/1");
+    Check(SymEq(w->strides[2], D) && SymEq(w->strides[3], SymExpr(1)),
+          "head split strides 2/3");
   }
 }
 
@@ -271,78 +314,114 @@ void TestDynamicViewStrides() {
   Check(v.has_value(), "transpose view");
   if (v) {
     Check(ShapeEq(v->shape, {N, D, S}), "transposed shape");
-    Check(SymEq(v->strides[0], S * D) && SymEq(v->strides[1], SymExpr(1)) && SymEq(v->strides[2], D),
+    Check(SymEq(v->strides[0], S * D) && SymEq(v->strides[1], SymExpr(1)) &&
+              SymEq(v->strides[2], D),
           "transposed strides");
   }
   // Literal-1 axes are zeroed in the canonical form; symbolic ones never are.
   auto u = StridedView::Contiguous({N, SymExpr(1), S});
   auto cs = u.CanonicalStrides();
-  Check(IsLiteral(cs[1], 0) && SymEq(cs[0], S) && IsLiteral(cs[2], 1), "canonical strides");
+  Check(IsLiteral(cs[1], 0) && SymEq(cs[0], S) && IsLiteral(cs[2], 1),
+        "canonical strides");
   Check(u.SameMap(StridedView::Contiguous({N, SymExpr(1), S})), "SameMap");
 }
 
 void TestSymbolicSlice() {
   const Shape in{N, SymExpr(4)};
   // Whole axis, spelled with ONNX's INT64 sentinels: identity.
-  ExpectOutcome("full slice, N dynamic", Fold({Op::Slice({{0, 0, kInt64Max, 1}})}, in, in), Outcome::kIdentity);
-  ExpectOutcome("full slice, static axis", Fold({Op::Slice({{1, 0, kInt64Max, 1}})}, in, in), Outcome::kIdentity);
+  ExpectOutcome("full slice, N dynamic",
+                Fold({Op::Slice({{0, 0, kInt64Max, 1}})}, in, in),
+                Outcome::kIdentity);
+  ExpectOutcome("full slice, static axis",
+                Fold({Op::Slice({{1, 0, kInt64Max, 1}})}, in, in),
+                Outcome::kIdentity);
   // Reversing the symbolic axis twice is the identity.
-  std::vector<Op> rev2 = {Op::Slice({{0, -1, kInt64Min, -1}}), Op::Slice({{0, -1, kInt64Min, -1}})};
-  ExpectOutcome("double reverse on dynamic axis", Fold(rev2, in, in), Outcome::kIdentity);
+  std::vector<Op> rev2 = {Op::Slice({{0, -1, kInt64Min, -1}}),
+                          Op::Slice({{0, -1, kInt64Min, -1}})};
+  ExpectOutcome("double reverse on dynamic axis", Fold(rev2, in, in),
+                Outcome::kIdentity);
   // Without an expected output shape the derived one is reported.
   {
     auto r = FoldChain(rev2, in, nullptr, 1 << 22);
-    Check(r.outcome == Outcome::kIdentity && ShapeEq(r.out_shape, in), "derived out_shape");
+    Check(r.outcome == Outcome::kIdentity && ShapeEq(r.out_shape, in),
+          "derived out_shape");
     auto bad = FoldChain(rev2, in, Shape{M, SymExpr(4)}, 1 << 22);
-    Check(bad.outcome == Outcome::kSkipped, "mismatching expected out_shape is skipped");
+    Check(bad.outcome == Outcome::kSkipped,
+          "mismatching expected out_shape is skipped");
   }
   // A single reversal is not a Reshape/Transpose.
-  ExpectOutcome("single reverse", Fold({Op::Slice({{0, -1, kInt64Min, -1}})}, in, in), Outcome::kIrreducible);
+  ExpectOutcome("single reverse",
+                Fold({Op::Slice({{0, -1, kInt64Min, -1}})}, in, in),
+                Outcome::kIrreducible);
   // A prefix slice of a symbolic axis has length min(k, N): bail.
-  ExpectOutcome("prefix slice on dynamic axis", Fold({Op::Slice({{0, 0, 2, 1}})}, in, {SymExpr(2), SymExpr(4)}),
+  ExpectOutcome("prefix slice on dynamic axis",
+                Fold({Op::Slice({{0, 0, 2, 1}})}, in, {SymExpr(2), SymExpr(4)}),
                 Outcome::kSkipped);
   // A strided slice of a symbolic axis has length ceil(N/k): bail.
-  ExpectOutcome("step 2 on dynamic axis", Fold({Op::Slice({{0, 0, kInt64Max, 2}})}, in, in), Outcome::kSkipped);
+  ExpectOutcome("step 2 on dynamic axis",
+                Fold({Op::Slice({{0, 0, kInt64Max, 2}})}, in, in),
+                Outcome::kSkipped);
   // The same on a numeric axis is exact: [N,4] -> [N,2] (every other column).
   auto v = ComposeView({Op::Slice({{1, 1, kInt64Max, 2}})}, in);
-  Check(v.has_value() && SymEq(v->shape[1], SymExpr(2)) && SymEq(v->offset, SymExpr(1)), "numeric-axis slice");
+  Check(v.has_value() && SymEq(v->shape[1], SymExpr(2)) &&
+            SymEq(v->offset, SymExpr(1)),
+        "numeric-axis slice");
   // Slice then  reverse back: identity.
-  std::vector<Op> mix = {Op::Slice({{1, 3, kInt64Min, -1}}), Op::Transpose({1, 0}), Op::Transpose({1, 0}),
+  std::vector<Op> mix = {Op::Slice({{1, 3, kInt64Min, -1}}),
+                         Op::Transpose({1, 0}), Op::Transpose({1, 0}),
                          Op::Slice({{1, -1, kInt64Min, -1}})};
-  ExpectOutcome("numeric reverse + transposes", Fold(mix, in, in), Outcome::kIdentity);
+  ExpectOutcome("numeric reverse + transposes", Fold(mix, in, in),
+                Outcome::kIdentity);
 }
 
 void TestSymbolicExpand() {
   // [N,1] -> [N,4]: broadcasting changes the element count, never foldable.
-  ExpectOutcome("expand literal 1", Fold({Op::Expand({N, SymExpr(4)})}, {N, SymExpr(1)}, {N, SymExpr(4)}),
-                Outcome::kIrreducible);
+  ExpectOutcome(
+      "expand literal 1",
+      Fold({Op::Expand({N, SymExpr(4)})}, {N, SymExpr(1)}, {N, SymExpr(4)}),
+      Outcome::kIrreducible);
   // [N,4] -> [M,4]: would need N == M.
-  ExpectOutcome("expand symbolic to other symbol", Fold({Op::Expand({M, SymExpr(4)})}, {N, SymExpr(4)}, {M, SymExpr(4)}),
-                Outcome::kSkipped);
+  ExpectOutcome(
+      "expand symbolic to other symbol",
+      Fold({Op::Expand({M, SymExpr(4)})}, {N, SymExpr(4)}, {M, SymExpr(4)}),
+      Outcome::kSkipped);
   // d == n on every axis is an identity-layout no-op.
-  ExpectOutcome("expand to same shape", Fold({Op::Expand({N, SymExpr(4)})}, {N, SymExpr(4)}, {N, SymExpr(4)}),
-                Outcome::kIdentity);
+  ExpectOutcome(
+      "expand to same shape",
+      Fold({Op::Expand({N, SymExpr(4)})}, {N, SymExpr(4)}, {N, SymExpr(4)}),
+      Outcome::kIdentity);
 }
 
 void TestStaticFallbackStillWorks() {
-  // Static chain whose Reshape must copy: [2,3] -> T -> reshape [6] -> reshape [3,2] -> T.
+  // Static chain whose Reshape must copy: [2,3] -> T -> reshape [6] -> reshape
+  // [3,2] -> T.
   const Shape in{SymExpr(2), SymExpr(3)};
-  std::vector<Op> ops = {Op::Transpose({1, 0}), Op::Reshape({SymExpr(6)}), Op::Reshape({SymExpr(3), SymExpr(2)}),
+  std::vector<Op> ops = {Op::Transpose({1, 0}), Op::Reshape({SymExpr(6)}),
+                         Op::Reshape({SymExpr(3), SymExpr(2)}),
                          Op::Transpose({1, 0})};
-  // The copying Reshape goes through the index-array fallback; the round trip is the identity.
+  // The copying Reshape goes through the index-array fallback; the round trip
+  // is the identity.
   ExpectOutcome("static array fallback", Fold(ops, in, in), Outcome::kIdentity);
-  // Same chain without the final transpose is the transpose of [2,3]... as a [3,2] tensor: a Transpose.
+  // Same chain without the final transpose is the transpose of [2,3]... as a
+  // [3,2] tensor: a Transpose.
   std::vector<Op> head(ops.begin(), ops.begin() + 3);
-  ExpectOutcome("static array fallback, transposed", Fold(head, in, {SymExpr(3), SymExpr(2)}), Outcome::kTranspose,
+  ExpectOutcome("static array fallback, transposed",
+                Fold(head, in, {SymExpr(3), SymExpr(2)}), Outcome::kTranspose,
                 {1, 0});
   // The size cap skips rather than evaluates.
   std::vector<Op> big = {Op::Transpose({1, 0}), Op::Reshape({SymExpr(6)})};
-  ExpectOutcome("cap on copying reshape", FoldChain(big, in, {SymExpr(6)}, 4), Outcome::kSkipped);
-  ExpectOutcome("copying reshape within cap", FoldChain(big, in, {SymExpr(6)}, 6), Outcome::kIrreducible);
-  // Rank-3 NCHW round trip with a numeric N takes the same path as the symbolic one.
+  ExpectOutcome("cap on copying reshape", FoldChain(big, in, {SymExpr(6)}, 4),
+                Outcome::kSkipped);
+  ExpectOutcome("copying reshape within cap",
+                FoldChain(big, in, {SymExpr(6)}, 6), Outcome::kIrreducible);
+  // Rank-3 NCHW round trip with a numeric N takes the same path as the symbolic
+  // one.
   const Shape s{SymExpr(2), SymExpr(3), SymExpr(4), SymExpr(5)};
-  std::vector<Op> rt = {Op::Transpose({0, 2, 3, 1}), Op::Reshape({SymExpr(2), SymExpr(20), SymExpr(3)}),
-                        Op::Reshape({SymExpr(2), SymExpr(4), SymExpr(5), SymExpr(3)}), Op::Transpose({0, 3, 1, 2})};
+  std::vector<Op> rt = {
+      Op::Transpose({0, 2, 3, 1}),
+      Op::Reshape({SymExpr(2), SymExpr(20), SymExpr(3)}),
+      Op::Reshape({SymExpr(2), SymExpr(4), SymExpr(5), SymExpr(3)}),
+      Op::Transpose({0, 3, 1, 2})};
   ExpectOutcome("static nchw round trip", Fold(rt, s, s), Outcome::kIdentity);
 }
 
