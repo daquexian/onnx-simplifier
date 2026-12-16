@@ -1,5 +1,8 @@
 """``onnxsim.view_lattice``: exact folding of chains of layout ops (Transpose, Reshape, Slice, ...).
 
+These tests run the pure-Python reference ``fold_view_chains_py``; the C++ port (and its
+dynamic-shape support) is covered by ``tests/test_ported_view_lattice.py``.
+
 Every rewrite is checked numerically against onnxruntime, and the strided-view algebra is
 checked against numpy as the oracle.
 """
@@ -27,7 +30,7 @@ def _run(model, feeds):
 
 
 def _fold_and_check(model, x, expect_kinds, expect_ops=None):
-    folded, reports = vl.fold_view_chains(model)
+    folded, reports = vl.fold_view_chains_py(model)
     onnx.checker.check_model(folded)
     assert [r.kind for r in reports] == expect_kinds
     if expect_ops is not None:
@@ -150,7 +153,7 @@ def test_intermediate_with_two_consumers_breaks_the_chain():
           z = Relu(a)
         }"""
     )
-    folded, reports = vl.fold_view_chains(m)
+    folded, reports = vl.fold_view_chains_py(m)
     # ``a`` feeds Relu too, so it must stay: the two Transposes are separate chains.
     assert [n.op_type for n in folded.graph.node] == ["Transpose", "Transpose", "Relu"]
     assert all(not r.replaced for r in reports)
@@ -163,7 +166,7 @@ def test_intermediate_graph_output_breaks_the_chain():
           y = Transpose<perm=[1,0]>(a)
         }"""
     )
-    folded, _ = vl.fold_view_chains(m)
+    folded, _ = vl.fold_view_chains_py(m)
     assert [n.op_type for n in folded.graph.node] == ["Transpose", "Transpose"]
 
 
@@ -174,7 +177,7 @@ def test_dynamic_dim_is_skipped():
           y = Transpose<perm=[1,0]>(a)
         }"""
     )
-    folded, reports = vl.fold_view_chains(m)
+    folded, reports = vl.fold_view_chains_py(m)
     assert reports == []
     assert [n.op_type for n in folded.graph.node] == ["Transpose", "Transpose"]
 
@@ -195,10 +198,10 @@ def test_large_copying_reshape_is_skipped_not_evaluated():
         ]
     )
     # t (transpose) -> r (flatten) needs a copy; with a tiny cap the chain is skipped.
-    _, reports = vl.fold_view_chains(m, max_elements=100)
+    _, reports = vl.fold_view_chains_py(m, max_elements=100)
     assert [r.kind for r in reports] == ["skipped"]
     # With the default cap it is evaluated and found to be the identity.
-    _, reports = vl.fold_view_chains(m)
+    _, reports = vl.fold_view_chains_py(m)
     assert [r.kind for r in reports] == ["identity"]
 
 
@@ -337,7 +340,7 @@ def test_random_chains_match_onnxruntime(seed):
         if m is None:
             continue
         onnx.checker.check_model(m)
-        folded, reports = vl.fold_view_chains(m)
+        folded, reports = vl.fold_view_chains_py(m)
         onnx.checker.check_model(folded)
         x = rng.standard_normal(shape).astype(np.float32)
         np.testing.assert_array_equal(_run(m, {"x": x})[0], _run(folded, {"x": x})[0])

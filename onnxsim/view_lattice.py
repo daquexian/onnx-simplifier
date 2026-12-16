@@ -23,9 +23,14 @@ Existing passes fuse consecutive ops of one kind (Transpose+Transpose, Reshape+R
 folds across kinds, for example ``Transpose -> Reshape -> Reshape -> Transpose`` that cancels
 (the NCHW <-> NHWC round trip left by converters), or ``Unsqueeze -> Transpose -> Squeeze``.
 
-This module is a Python prototype: it is not registered in the pass registry and ``Simplify()``
-does not call it. Only static shapes are handled; a chain touching a dynamic dimension is
-skipped.
+:func:`fold_view_chains` runs the C++ port (the ``fold_view_chains`` pass of
+:func:`onnxsim.run_pass`, ``onnxsim/ported_view_lattice.cpp`` over the dependency-free
+``onnxsim/view_lattice_core.cpp``), which also handles dynamic shapes: dims and strides are
+``SymExpr`` polynomials in the ``dim_param`` symbols (assumed >= 1), and a chain is skipped
+whenever folding it would need an ordering of symbolic values or a copying Reshape on a
+dynamic tensor. This module's own pure-Python implementation, static shapes only, stays as
+:func:`fold_view_chains_py`: the reference the C++ core is cross-checked against
+(``tests/gen_view_lattice_fixture.py``). ``Simplify()`` does not call either.
 """
 
 import dataclasses
@@ -36,7 +41,7 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper, shape_inference
 
-__all__ = ["StridedView", "ChainReport", "fold_view_chains"]
+__all__ = ["StridedView", "ChainReport", "fold_view_chains", "fold_view_chains_py"]
 
 _MAX_PERM_RANK = 6
 _VIEW_OPS = frozenset(
@@ -305,6 +310,7 @@ class ChainReport:
     ops: List[str]  # op types, in order
     kind: str  # "identity" | "reshape" | "transpose" | "irreducible" | "skipped"
     replaced: bool
+    note: str = ""  # C++ pass only: why a foldable chain was not rewritten
 
 
 def _static_shapes(model: onnx.ModelProto) -> Dict[str, Tuple[int, ...]]:
@@ -411,6 +417,32 @@ def fold_view_chains(
     model: onnx.ModelProto, max_elements: int = 1 << 22
 ) -> Tuple[onnx.ModelProto, List[ChainReport]]:
     """Fold chains of layout ops whose composition is an identity, a Reshape or a Transpose.
+
+    Runs the C++ ``fold_view_chains`` pass, with dynamic-shape support (see the module
+    docstring). Same chain rules and return value as :func:`fold_view_chains_py`.
+    """
+    from onnxsim.passes import run_pass
+
+    result = run_pass("fold_view_chains", model, max_elements=int(max_elements))
+    reports = [
+        ChainReport(
+            nodes=list(c["nodes"]),
+            ops=list(c["ops"]),
+            kind=c["kind"],
+            replaced=bool(c["replaced"]),
+            note=c.get("note", ""),
+        )
+        for c in result.info["chains"]
+    ]
+    return result.model, reports
+
+
+def fold_view_chains_py(
+    model: onnx.ModelProto, max_elements: int = 1 << 22
+) -> Tuple[onnx.ModelProto, List[ChainReport]]:
+    """Pure-Python reference implementation (static shapes only) of :func:`fold_view_chains`.
+
+    Fold chains of layout ops whose composition is an identity, a Reshape or a Transpose.
 
     A chain is a run of single-consumer layout ops, each consuming the previous one's output
     as its data input, whose intermediate values are not graph outputs. A chain is rewritten
