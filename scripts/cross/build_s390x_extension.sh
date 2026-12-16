@@ -229,6 +229,7 @@ cmake --build "${BUILD_DIR}" --target sym_expr_test model_metrics_test \
   tensor_pool_dtype_test tensor_pool_test tensor_pool_hash_test \
   gguf_dtype_test ggml_kquant_test ggml_mxfp4_test ggml_legacy_quant_test \
   tensor_pool_gguf_test read_gguf_metadata_test memory_planning_test \
+  view_lattice_core_test \
   -j "${JOBS}"
 # tensor_pool_bridge_test, tensor_pool_gguf_bridge_test,
 # tensor_pool_archive_test, precision_estimator_test,
@@ -275,7 +276,7 @@ cmake --build "${BUILD_DIR}" --target tensor_pool_bridge_test \
   graph_grad_test graph_grad_model_test qat_graph_builder_test \
   qat_graph_parity_test qat_entry_test \
   pass_registry_test ported_quark_equalization_test ported_quark_tools_test \
-  ported_quark_fusions_test ported_quark_misc_test ported_qdq_graph_test ported_partition_test ported_calib_correction_test \
+  ported_quark_fusions_test ported_quark_misc_test ported_qdq_graph_test ported_view_lattice_test ported_partition_test ported_calib_correction_test \
   ported_analysis_checks_test ported_quark_qdq_test ported_quark_rotation_test \
   ported_full_qdq_test ported_gguf_reconstruct_test \
   ported_reconstruct_test ported_quark_graphs_test ported_interval_test \

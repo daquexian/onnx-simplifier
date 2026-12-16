@@ -222,7 +222,7 @@ set(ONNXSIM_BLAKE3_COMPILE_DEFS
     BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2 BLAKE3_NO_AVX512
     BLAKE3_USE_NEON=0)
 
-add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/ported_passes.cpp onnxsim/ported_quark_calib.cpp onnxsim/ported_numeric_analysis.cpp onnxsim/ported_qwen_drive_perception.cpp onnxsim/ported_fusion.cpp onnxsim/ported_graph_misc.cpp onnxsim/ported_qwen_drive_planning.cpp onnxsim/ported_zonotope.cpp onnxsim/ported_range_opt.cpp onnxsim/ported_shape_cost.cpp onnxsim/ported_fp_error.cpp onnxsim/ported_quark_compat.cpp onnxsim/ported_graph_grad.cpp onnxsim/ported_interval.cpp onnxsim/ported_quark_graphs.cpp onnxsim/ported_reconstruct.cpp onnxsim/ported_gguf_reconstruct.cpp onnxsim/ported_full_qdq.cpp onnxsim/ported_quark_rotation.cpp onnxsim/ported_quark_qdq.cpp onnxsim/ported_analysis_checks.cpp onnxsim/ported_calib_correction.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp ${ONNXSIM_BLAKE3_SOURCES})
+add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/ported_passes.cpp onnxsim/ported_quark_calib.cpp onnxsim/ported_numeric_analysis.cpp onnxsim/ported_qwen_drive_perception.cpp onnxsim/ported_fusion.cpp onnxsim/ported_graph_misc.cpp onnxsim/ported_qwen_drive_planning.cpp onnxsim/ported_zonotope.cpp onnxsim/ported_range_opt.cpp onnxsim/ported_shape_cost.cpp onnxsim/ported_fp_error.cpp onnxsim/ported_quark_compat.cpp onnxsim/ported_graph_grad.cpp onnxsim/ported_interval.cpp onnxsim/ported_quark_graphs.cpp onnxsim/ported_reconstruct.cpp onnxsim/ported_gguf_reconstruct.cpp onnxsim/ported_full_qdq.cpp onnxsim/ported_quark_rotation.cpp onnxsim/ported_quark_qdq.cpp onnxsim/ported_analysis_checks.cpp onnxsim/ported_calib_correction.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp onnxsim/view_lattice_core.cpp onnxsim/ported_view_lattice.cpp ${ONNXSIM_BLAKE3_SOURCES})
 
 if (ONNXSIM_BUILTIN_REMOTE_EXECUTOR)
   target_sources(onnxsim PRIVATE onnxsim/remote_executor.cpp)
@@ -656,6 +656,17 @@ if (ONNXSIM_TESTS)
   target_include_directories(sym_shape_infer_test PRIVATE onnxsim)
   add_test(NAME sym_shape_infer_test COMMAND sym_shape_infer_test)
 
+  # The view-lattice core (layout-op chain folding over SymExpr dims/strides) is
+  # dependency-free like sym_expr: it builds standalone, against the fixture of
+  # random chains generated from the Python prototype
+  # (tests/gen_view_lattice_fixture.py).
+  add_executable(view_lattice_core_test onnxsim/view_lattice_core_test.cpp
+                                        onnxsim/view_lattice_core.cpp onnxsim/sym_expr.cpp)
+  target_include_directories(view_lattice_core_test PRIVATE onnxsim)
+  target_compile_definitions(view_lattice_core_test PRIVATE
+      VIEW_LATTICE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/view_lattice_cases.txt")
+  add_test(NAME view_lattice_core_test COMMAND view_lattice_core_test)
+
   # The ONNX<->DLPack dtype mapping (dlpack_dtype.h) is pure: it operates on the
   # integer ONNX dtype codes and depends only on dlpack.h, so its test builds
   # and runs standalone -- including under Emscripten -- without ONNX / ORT.
@@ -907,6 +918,10 @@ if (ONNXSIM_TESTS)
   target_link_libraries(ported_qdq_graph_test onnxsim)
   onnxsim_add_ort_rpath(ported_qdq_graph_test)
   add_test(NAME ported_qdq_graph_test COMMAND ported_qdq_graph_test)
+  add_executable(ported_view_lattice_test onnxsim/ported_view_lattice_test.cpp)
+  target_link_libraries(ported_view_lattice_test onnxsim)
+  onnxsim_add_ort_rpath(ported_view_lattice_test)
+  add_test(NAME ported_view_lattice_test COMMAND ported_view_lattice_test)
 
   add_executable(lora_entry_test onnxsim/lora_entry_test.cpp)
   target_link_libraries(lora_entry_test onnxsim)
