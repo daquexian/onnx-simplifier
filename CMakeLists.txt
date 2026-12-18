@@ -983,6 +983,20 @@ if (ONNXSIM_TESTS)
       VERBATIM)
   endif()
 
+  # Same idea for the ai.onnxsim::ISTFT function bodies, authored in onnxscript
+  # (scripts/codegen/generate_istft_function_template.py); also rewrites the
+  # Python twin onnxsim/istft_function.py.
+  if(Python3_Interpreter_FOUND)
+    add_custom_target(regenerate_istft_template
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/scripts/codegen/generate_istft_function_template.py
+              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/contrib_schemas_istft_template.gen.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/istft_function.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMENT "Regenerating the ISTFT function templates from onnxscript"
+      VERBATIM)
+  endif()
+
   # The ONNX<->GGML dtype mapping (gguf_dtype.h), mirroring
   # tensor_pool_dtype_test.cpp above for the same reason.
   add_executable(gguf_dtype_test onnxsim/gguf_dtype_test.cpp)

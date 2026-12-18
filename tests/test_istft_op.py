@@ -9,6 +9,7 @@ onnxruntime against ``torch.istft`` -- so what is validated is what ships.
 
 import pathlib
 import re
+import sys
 
 import numpy as np
 import onnx
@@ -18,33 +19,29 @@ from onnx import TensorProto, helper, parser
 torch = pytest.importorskip("torch")
 ort = pytest.importorskip("onnxruntime")
 
-_SRC = pathlib.Path(__file__).resolve().parent.parent / "onnxsim" / "contrib_schemas.cpp"
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_SRC = _ROOT / "onnxsim" / "contrib_schemas.cpp"
+_GEN_H = _ROOT / "onnxsim" / "contrib_schemas_istft_template.gen.h"
 _DOMAIN = "ai.onnxsim"
 
 
 def _raw_string(name):
-    text = _SRC.read_text()
     m = re.search(
         r"constexpr const char\* " + name + r' = R"ISTFT_TPL\((.*?)\)ISTFT_TPL";',
-        text,
+        _GEN_H.read_text(),
         re.S,
     )
-    assert m, f"{name} not found in contrib_schemas.cpp"
-    return m.group(1)
+    assert m, f"{name} not found in {_GEN_H.name}"
+    return m.group(1).lstrip("\n")  # the raw string opens on its own line
 
 
 def _function(has_window):
-    body = _raw_string("kISTFTHead")
-    body += _raw_string(
-        "kISTFTWindowFromInput" if has_window else "kISTFTWindowOnes"
-    )
-    body += _raw_string("kISTFTTail")
-    # The C++ builder always lists the schema's formal inputs (spec, window);
-    # without a window the second one is simply left unreferenced.
-    inputs = "spec, window"
+    """The function exactly as the C++ builder assembles it: the generated body
+    text, formal inputs always (spec, window)."""
+    body = _raw_string("kISTFTBodyWindowed" if has_window else "kISTFTBodyRect")
     return parser.parse_function(
         f"""<domain: "{_DOMAIN}", opset_import: ["" : 18]>
-        ISTFT <n_fft, hop_length, normalized, center> ({inputs}) => (output) {{
+        ISTFT <n_fft, hop_length, normalized, center> (spec, window) => (output) {{
         {body}
         }}"""
     )
@@ -127,16 +124,31 @@ def test_istft_schema_is_registered_in_cpp_source():
     assert not re.search(r'SetName\("ISTFT"\)\s*\.SetDomain\(kMSDomain\)', text)
 
 
-def test_python_function_copy_matches_cpp_source():
-    """``onnxsim/istft_function.py`` carries the same text as the C++ raw
-    strings; a wheel embeds the Python copy, so the two must not drift."""
+def test_python_function_copy_matches_cpp_header():
+    """``onnxsim/istft_function.py`` carries the same text as the generated C++
+    header; a wheel embeds the Python copy, so the two must not drift."""
     from onnxsim import istft_function as py
 
-    assert py.HEAD == _raw_string("kISTFTHead")
-    assert py.WINDOW_FROM_INPUT == _raw_string("kISTFTWindowFromInput")
-    assert py.WINDOW_ONES == _raw_string("kISTFTWindowOnes")
-    assert py.TAIL == _raw_string("kISTFTTail")
+    assert py.BODY_WINDOWED == _raw_string("kISTFTBodyWindowed")
+    assert py.BODY_RECT == _raw_string("kISTFTBodyRect")
     for has_window in (False, True):
         fn = py.istft_function(has_window)
         assert fn.domain == _DOMAIN
         assert [i for i in fn.input] == ["spec", "window"]
+
+
+def test_generated_files_are_up_to_date():
+    """Regenerating from the onnxscript source reproduces the checked-in files
+    (skipped where onnxscript isn't installed -- it is not a build dependency)."""
+    pytest.importorskip("onnxscript")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen_istft", _ROOT / "scripts" / "codegen" / "generate_istft_function_template.py"
+    )
+    gen = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gen  # onnxscript resolves the function's module by name
+    spec.loader.exec_module(gen)
+    cpp, py = gen.generate()
+    assert cpp == _GEN_H.read_text(), "run scripts/codegen/generate_istft_function_template.py"
+    assert py == (_ROOT / "onnxsim" / "istft_function.py").read_text()
