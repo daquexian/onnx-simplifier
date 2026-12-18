@@ -293,6 +293,8 @@ def export_deformer_onnx(
     opset_version: int = 17,
     simplify: bool = True,
     istft_op: bool = False,
+    attention_op: bool = False,
+    attention_max_score_elements: Optional[int] = 1 << 27,
     simplify_kwargs: Optional[dict] = None,
 ):
     """Export a loaded ``deformer.DeFormer`` to a complex-free ONNX file.
@@ -307,8 +309,16 @@ def export_deformer_onnx(
     With ``simplify=True`` the exported file is rewritten in place by
     :func:`onnxsim.simplify`. ``istft_op=True`` emits the inverse STFT as
     ``ai.onnxsim::ISTFT`` nodes and embeds the function body that lets any
-    runtime execute them. Returns the path.
+    runtime execute them. ``attention_op=True`` exports every 4-D
+    ``scaled_dot_product_attention`` as one opset-23 ``Attention`` node (see
+    :mod:`onnxsim.sdpa_export`) instead of materialising the full score
+    matrix (calls bigger than ``attention_max_score_elements`` are split
+    along the query axis, bounding peak memory on any runtime; ``None``
+    disables the split); the model is exported at opset 20 (the TorchScript exporter's
+    ceiling) and then converted to opset 23. Returns the path.
     """
+    import contextlib
+
     torch = _torch()
     patch_packed_stft(model, istft_op=istft_op)
     model = model.eval().float().cpu()
@@ -323,7 +333,16 @@ def export_deformer_onnx(
         def forward(self, mix):
             return self.inner(mix)  # additivity_mask=None -> stems only
 
-    with torch.no_grad():
+    if attention_op:
+        from onnxsim import sdpa_export
+
+        attn_ctx = sdpa_export.sdpa_as_onnx_attention(
+            attention_max_score_elements
+        )
+        opset_version = min(opset_version, 20)
+    else:
+        attn_ctx = contextlib.nullcontext()
+    with torch.no_grad(), attn_ctx:
         torch.onnx.export(
             _Wrapper(model),
             (dummy,),
@@ -333,10 +352,14 @@ def export_deformer_onnx(
             opset_version=opset_version,
             dynamo=False,
         )
-    if istft_op:
+    if istft_op or attention_op:
         import onnx
 
-        proto = attach_istft_function(onnx.load(output_path))
+        proto = onnx.load(output_path)
+        if istft_op:
+            proto = attach_istft_function(proto)
+        if attention_op:
+            proto = sdpa_export.upgrade_to_attention_opset(proto)
         onnx.save(proto, output_path)
     if simplify:
         import onnx
