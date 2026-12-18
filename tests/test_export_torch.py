@@ -22,7 +22,9 @@ def _rc(z):
 
 
 def _same(rc, z):
-    torch.testing.assert_close(torch.view_as_complex(rc.pair.contiguous()), z, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        torch.view_as_complex(rc.pair.contiguous()), z, atol=1e-5, rtol=1e-5
+    )
 
 
 def test_real_complex_arithmetic_matches_native():
@@ -73,7 +75,13 @@ def test_context_patches_and_restores_torch():
         assert torch.stft is not before[0]
         z = torch.stft(torch.randn(256), 64, 16, return_complex=True)
         assert isinstance(z, et.RealComplex)
-    assert (torch.stft, torch.istft, torch.view_as_real, torch.abs, torch.Tensor.stft) == before
+    assert (
+        torch.stft,
+        torch.istft,
+        torch.view_as_real,
+        torch.abs,
+        torch.Tensor.stft,
+    ) == before
     assert torch.stft(torch.randn(256), 64, 16, return_complex=True).is_complex()
 
 
@@ -81,26 +89,42 @@ class _SpecModel(torch.nn.Module):
     """stft -> learned complex mask (a real conv over the (re, im) pair) ->
     optional magnitude path -> istft, written with ordinary complex torch."""
 
-    def __init__(self, n_fft=64, hop=16, win_length=None, window="hann", center=True, length=None):
+    def __init__(
+        self, n_fft=64, hop=16, win_length=None, window="hann", center=True, length=None
+    ):
         super().__init__()
         self.n_fft, self.hop, self.win_length = n_fft, hop, win_length
         self.center, self.length = center, length
         wl = win_length or n_fft
-        self.register_buffer("window", torch.hann_window(wl) if window == "hann" else torch.ones(wl))
+        self.register_buffer(
+            "window", torch.hann_window(wl) if window == "hann" else torch.ones(wl)
+        )
         self.conv = torch.nn.Conv2d(2, 2, 1)
 
     def forward(self, x):
         z = torch.stft(
-            x, self.n_fft, self.hop, self.win_length, self.window,
-            center=self.center, normalized=True, return_complex=True,
+            x,
+            self.n_fft,
+            self.hop,
+            self.win_length,
+            self.window,
+            center=self.center,
+            normalized=True,
+            return_complex=True,
         )
         pair = torch.view_as_real(z).permute(0, 3, 1, 2)  # [B, 2, F, T]
         pair = self.conv(pair).permute(0, 2, 3, 1).contiguous()
         z2 = torch.view_as_complex(pair)
         z2 = z2 * z.conj() + z.abs() * 0.0  # exercise complex ops
         return torch.istft(
-            z2, self.n_fft, self.hop, self.win_length, self.window,
-            center=self.center, normalized=True, length=self.length,
+            z2,
+            self.n_fft,
+            self.hop,
+            self.win_length,
+            self.window,
+            center=self.center,
+            normalized=True,
+            length=self.length,
         )
 
 
@@ -125,7 +149,9 @@ def test_lowered_model_matches_native_complex(kw, tmp_path):
     torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
 
     path = str(tmp_path / "m.onnx")
-    et.export_torch_model(model, (x,), path, input_names=["x"], output_names=["y"], simplify=False)
+    et.export_torch_model(
+        model, (x,), path, input_names=["x"], output_names=["y"], simplify=False
+    )
     proto = onnx.load(path)
     complex_types = {onnx.TensorProto.COMPLEX64, onnx.TensorProto.COMPLEX128}
     assert not any(
@@ -166,8 +192,13 @@ def test_istft_op_with_window_exports_and_runs(tmp_path):
         want = model(x)
     path = str(tmp_path / "op.onnx")
     et.export_torch_model(
-        model, (x,), path, input_names=["x"], output_names=["y"],
-        istft_op=True, simplify=False,
+        model,
+        (x,),
+        path,
+        input_names=["x"],
+        output_names=["y"],
+        istft_op=True,
+        simplify=False,
     )
     proto = onnx.load(path)
     assert [n.op_type for n in proto.graph.node].count("ISTFT") == 1
@@ -182,7 +213,9 @@ def test_istft_op_with_window_exports_and_runs(tmp_path):
 
 class _FF(torch.nn.Sequential):
     def __init__(self, d=8):
-        super().__init__(torch.nn.Linear(d, 4 * d), torch.nn.GELU(), torch.nn.Linear(4 * d, d))
+        super().__init__(
+            torch.nn.Linear(d, 4 * d), torch.nn.GELU(), torch.nn.Linear(4 * d, d)
+        )
 
 
 class _Block(torch.nn.Module):
@@ -214,7 +247,10 @@ def test_chunking_is_exact_and_bounded_and_restored():
     with et.chunk_module_batches(net, ["_Block"], max_elements=700) as names:
         assert names == ["a", "b"]  # outermost matches; inner _FF not re-wrapped
         seen = []
-        net.a.ff.forward = lambda t, f=net.a.ff.forward: (seen.append(t.shape[0]), f(t))[1]
+        net.a.ff.forward = lambda t, f=net.a.ff.forward: (
+            seen.append(t.shape[0]),
+            f(t),
+        )[1]
         with torch.no_grad():
             got = net(x)
         assert max(seen) == 3 and len(seen) == 7  # 20 items in chunks of 3
@@ -243,8 +279,13 @@ def test_chunking_export_matches_and_splits_graph(tmp_path):
     chunked = str(tmp_path / "chunked.onnx")
     et.export_torch_model(net, (x,), plain, lower_stft=False, simplify=False)
     et.export_torch_model(
-        net, (x,), chunked, lower_stft=False, simplify=False,
-        chunk_modules=["_Block"], max_activation_elements=700,
+        net,
+        (x,),
+        chunked,
+        lower_stft=False,
+        simplify=False,
+        chunk_modules=["_Block"],
+        max_activation_elements=700,
     )
     n_plain = len(onnx.load(plain).graph.node)
     n_chunked = len(onnx.load(chunked).graph.node)
@@ -272,8 +313,13 @@ def test_export_torch_model_attention_op_end_to_end(tmp_path):
         want = m(x).numpy()
     path = str(tmp_path / "a.onnx")
     et.export_torch_model(
-        m, (x,), path, lower_stft=False, attention_op=True,
-        attention_max_score_elements=400, simplify=False,
+        m,
+        (x,),
+        path,
+        lower_stft=False,
+        attention_op=True,
+        attention_max_score_elements=400,
+        simplify=False,
     )
     proto = onnx.load(path)
     assert [n.op_type for n in proto.graph.node].count("Attention") == 3
@@ -293,7 +339,10 @@ def test_auto_dim_chunks_position_wise_module_with_unit_batch():
         want = net(x)
     seen = []
     with et.chunk_module_batches(net, [("_Block", "auto")], max_elements=700):
-        net.a.ff.forward = lambda t, f=net.a.ff.forward: (seen.append(tuple(t.shape)), f(t))[1]
+        net.a.ff.forward = lambda t, f=net.a.ff.forward: (
+            seen.append(tuple(t.shape)),
+            f(t),
+        )[1]
         with torch.no_grad():
             got = net(x)
         del net.a.ff.forward
@@ -303,7 +352,10 @@ def test_auto_dim_chunks_position_wise_module_with_unit_batch():
     # dim 0 (the default) cannot split a unit batch: no chunking, full tensor seen
     seen.clear()
     with et.chunk_module_batches(net, ["_Block"], max_elements=700):
-        net.a.ff.forward = lambda t, f=net.a.ff.forward: (seen.append(tuple(t.shape)), f(t))[1]
+        net.a.ff.forward = lambda t, f=net.a.ff.forward: (
+            seen.append(tuple(t.shape)),
+            f(t),
+        )[1]
         with torch.no_grad():
             net(x)
         del net.a.ff.forward
@@ -314,11 +366,25 @@ def test_serialized_chunks_survive_in_exported_graph(tmp_path):
     net = _Net().eval()
     x = torch.randn(20, 6, 8)
     on, off = str(tmp_path / "on.onnx"), str(tmp_path / "off.onnx")
-    et.export_torch_model(net, (x,), on, lower_stft=False, simplify=False,
-                          chunk_modules=["_Block"], max_activation_elements=700)
-    et.export_torch_model(net, (x,), off, lower_stft=False, simplify=False,
-                          chunk_modules=["_Block"], max_activation_elements=700,
-                          serialize_chunks=False)
+    et.export_torch_model(
+        net,
+        (x,),
+        on,
+        lower_stft=False,
+        simplify=False,
+        chunk_modules=["_Block"],
+        max_activation_elements=700,
+    )
+    et.export_torch_model(
+        net,
+        (x,),
+        off,
+        lower_stft=False,
+        simplify=False,
+        chunk_modules=["_Block"],
+        max_activation_elements=700,
+        serialize_chunks=False,
+    )
     n_on = [n.op_type for n in onnx.load(on).graph.node]
     n_off = [n.op_type for n in onnx.load(off).graph.node]
     assert n_on.count("IsNaN") > 0 and n_off.count("IsNaN") == 0

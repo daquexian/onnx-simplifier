@@ -30,14 +30,21 @@ class _Attn(torch.nn.Module):
 def _export(model, x, path, **ctx_kwargs):
     with se.sdpa_as_onnx_attention(**ctx_kwargs), torch.no_grad():
         torch.onnx.export(
-            model, (x,), path, input_names=["x"], output_names=["y"],
-            opset_version=20, dynamo=False,
+            model,
+            (x,),
+            path,
+            input_names=["x"],
+            output_names=["y"],
+            opset_version=20,
+            dynamo=False,
         )
     return se.upgrade_to_attention_opset(onnx.load(path))
 
 
 def _run(proto, x):
-    sess = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(
+        proto.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
     return sess.run(None, {"x": x.numpy()})[0]
 
 

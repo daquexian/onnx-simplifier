@@ -59,9 +59,11 @@ def _model(has_window, n_fft, hop, normalized, center):
         normalized=int(normalized),
         center=int(center),
     )
-    graph_inputs = [helper.make_tensor_value_info(
+    graph_inputs = [
+        helper.make_tensor_value_info(
             "spec", TensorProto.FLOAT, ["N", n_fft // 2 + 1, "T", 2]
-        )]
+        )
+    ]
     if has_window:
         graph_inputs.append(
             helper.make_tensor_value_info("window", TensorProto.FLOAT, [n_fft])
@@ -144,11 +146,14 @@ def test_generated_files_are_up_to_date():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "gen_istft", _ROOT / "scripts" / "codegen" / "generate_istft_function_template.py"
+        "gen_istft",
+        _ROOT / "scripts" / "codegen" / "generate_istft_function_template.py",
     )
     gen = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = gen  # onnxscript resolves the function's module by name
     spec.loader.exec_module(gen)
     cpp, py = gen.generate()
-    assert cpp == _GEN_H.read_text(), "run scripts/codegen/generate_istft_function_template.py"
+    assert cpp == _GEN_H.read_text(), (
+        "run scripts/codegen/generate_istft_function_template.py"
+    )
     assert py == (_ROOT / "onnxsim" / "istft_function.py").read_text()
