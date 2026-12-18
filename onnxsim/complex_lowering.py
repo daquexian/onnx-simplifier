@@ -183,16 +183,82 @@ def packed_stft(wav, n_fft, hop_length, window=None, normalized=True):
     return spec.reshape(b, 2 * c, *spec.shape[-2:])
 
 
-def packed_istft(spec, n_rows, channels, n_fft, hop_length, window=None, normalized=True):
+def packed_istft(
+    spec,
+    n_rows,
+    channels,
+    n_fft,
+    hop_length,
+    window=None,
+    normalized=True,
+    use_op=False,
+):
     """Packed spectrogram ``[N, 2C, F, T]`` -> ``[n_rows, N // n_rows, C, L]``
-    (the same output layout as ``DeFormer._istft``)."""
+    (the same output layout as ``DeFormer._istft``). ``use_op=True`` exports
+    the inverse as a single ``ai.onnxsim::ISTFT`` node (rectangular window
+    only) instead of the decomposed ops."""
     f, t = spec.shape[-2:]
     spec = spec.reshape(-1, 2, f, t).permute(0, 2, 3, 1)  # [N*C, F, T, 2]
-    wav = real_istft(spec, n_fft, hop_length, window, normalized)
+    if use_op:
+        if window is not None:
+            raise ValueError("use_op=True supports the rectangular window only")
+        wav = _istft_op().apply(spec.contiguous(), n_fft, hop_length, normalized, True)
+    else:
+        wav = real_istft(spec, n_fft, hop_length, window, normalized)
     return wav.reshape(n_rows, -1, channels, wav.shape[-1])
 
 
-def patch_packed_stft(model):
+_ISTFT_OP = None
+
+
+def _istft_op():
+    """A ``torch.autograd.Function`` that computes :func:`real_istft` in
+    eager mode but exports as one ``ai.onnxsim::ISTFT`` node (legacy
+    TorchScript exporter, ``dynamo=False``)."""
+    global _ISTFT_OP
+    if _ISTFT_OP is None:
+        torch = _torch()
+
+        class ISTFTOp(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, spec, n_fft, hop_length, normalized, center):
+                return real_istft(
+                    spec, n_fft, hop_length, None, bool(normalized), bool(center)
+                )
+
+            @staticmethod
+            def symbolic(g, spec, n_fft, hop_length, normalized, center):
+                return g.op(
+                    "ai.onnxsim::ISTFT",
+                    spec,
+                    n_fft_i=int(n_fft),
+                    hop_length_i=int(hop_length),
+                    normalized_i=int(normalized),
+                    center_i=int(center),
+                )
+
+        _ISTFT_OP = ISTFTOp
+    return _ISTFT_OP
+
+
+def attach_istft_function(model):
+    """Embed the ``ai.onnxsim::ISTFT`` function body in ``model`` (a
+    ``ModelProto``) when any node uses the op, so every runtime can execute
+    it without a native kernel. Idempotent; returns ``model``."""
+    from onnx import helper
+
+    from onnxsim import istft_function as _f
+
+    if not any(n.op_type == "ISTFT" and n.domain == _f.DOMAIN for n in model.graph.node):
+        return model
+    if not any(o.domain == _f.DOMAIN for o in model.opset_import):
+        model.opset_import.append(helper.make_opsetid(_f.DOMAIN, 1))
+    if not any(fn.name == "ISTFT" and fn.domain == _f.DOMAIN for fn in model.functions):
+        model.functions.append(_f.istft_function(has_window=False))
+    return model
+
+
+def patch_packed_stft(model, istft_op=False):
     """Replace ``model._stft`` / ``model._istft`` (instance attributes) with
     the real-valued lowerings above and return ``model``.
 
@@ -200,6 +266,10 @@ def patch_packed_stft(model):
     ``nfft``, ``hop_size`` and ``audio_channels``, and the original methods
     use a rectangular window with ``normalized=True``. The patch is local to
     the instance, so the original class (and training code) is untouched.
+
+    ``istft_op=True`` makes the exported graph carry one ``ai.onnxsim::ISTFT``
+    node per inverse transform (see :func:`attach_istft_function`) instead of
+    the Conv/ScatterElements decomposition.
     """
     cfg = model.cfg
     n_fft, hop, channels = cfg.nfft, cfg.hop_size, cfg.audio_channels
@@ -208,7 +278,9 @@ def patch_packed_stft(model):
         return packed_stft(wav.float(), n_fft, hop)
 
     def _istft(spec, n_rows):
-        return packed_istft(spec.float(), n_rows, channels, n_fft, hop)
+        return packed_istft(
+            spec.float(), n_rows, channels, n_fft, hop, use_op=istft_op
+        )
 
     model._stft = _stft
     model._istft = _istft
@@ -220,6 +292,7 @@ def export_deformer_onnx(
     output_path: str,
     opset_version: int = 17,
     simplify: bool = True,
+    istft_op: bool = False,
     simplify_kwargs: Optional[dict] = None,
 ):
     """Export a loaded ``deformer.DeFormer`` to a complex-free ONNX file.
@@ -232,10 +305,12 @@ def export_deformer_onnx(
     caller (``deformer.Separator``), as it does in PyTorch.
 
     With ``simplify=True`` the exported file is rewritten in place by
-    :func:`onnxsim.simplify`. Returns the path.
+    :func:`onnxsim.simplify`. ``istft_op=True`` emits the inverse STFT as
+    ``ai.onnxsim::ISTFT`` nodes and embeds the function body that lets any
+    runtime execute them. Returns the path.
     """
     torch = _torch()
-    patch_packed_stft(model)
+    patch_packed_stft(model, istft_op=istft_op)
     model = model.eval().float().cpu()
     cfg = model.cfg
     dummy = torch.zeros(1, cfg.audio_channels, cfg.segment_samples)
@@ -258,6 +333,11 @@ def export_deformer_onnx(
             opset_version=opset_version,
             dynamo=False,
         )
+    if istft_op:
+        import onnx
+
+        proto = attach_istft_function(onnx.load(output_path))
+        onnx.save(proto, output_path)
     if simplify:
         import onnx
 

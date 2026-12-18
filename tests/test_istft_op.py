@@ -125,3 +125,18 @@ def test_istft_schema_is_registered_in_cpp_source():
     assert "RegisterOnnxsimExtensionOps();" in text
     # Never squat on ONNX Runtime's namespace with an op ORT does not define.
     assert not re.search(r'SetName\("ISTFT"\)\s*\.SetDomain\(kMSDomain\)', text)
+
+
+def test_python_function_copy_matches_cpp_source():
+    """``onnxsim/istft_function.py`` carries the same text as the C++ raw
+    strings; a wheel embeds the Python copy, so the two must not drift."""
+    from onnxsim import istft_function as py
+
+    assert py.HEAD == _raw_string("kISTFTHead")
+    assert py.WINDOW_FROM_INPUT == _raw_string("kISTFTWindowFromInput")
+    assert py.WINDOW_ONES == _raw_string("kISTFTWindowOnes")
+    assert py.TAIL == _raw_string("kISTFTTail")
+    for has_window in (False, True):
+        fn = py.istft_function(has_window)
+        assert fn.domain == _DOMAIN
+        assert [i for i in fn.input] == ["spec", "window"]

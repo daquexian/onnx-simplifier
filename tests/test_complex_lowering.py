@@ -168,3 +168,40 @@ def test_patched_model_exports_without_complex_and_matches_ort(tmp_path):
     sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
     (got,) = sess.run(None, {"mix": x.numpy()})
     np.testing.assert_allclose(got, want.numpy(), atol=1e-4, rtol=1e-4)
+
+
+def test_istft_op_export_embeds_function_and_matches_ort(tmp_path):
+    """``istft_op=True`` exports the inverse as one ``ai.onnxsim::ISTFT`` node
+    plus the embedded function body, and still matches PyTorch in ORT."""
+    torch.manual_seed(5)
+    model = _TinyDeFormerLike().eval()
+    x = torch.randn(1, 2, 240)
+    with torch.no_grad():
+        want = model(x)
+    cl.patch_packed_stft(model, istft_op=True)
+    with torch.no_grad():
+        eager = model(x)  # eager path of the custom Function
+    torch.testing.assert_close(eager, want, atol=1e-4, rtol=1e-4)
+
+    path = str(tmp_path / "m.onnx")
+    with torch.no_grad():
+        torch.onnx.export(
+            model,
+            (x,),
+            path,
+            input_names=["mix"],
+            output_names=["stems"],
+            opset_version=17,
+            dynamo=False,
+        )
+    proto = cl.attach_istft_function(onnx.load(path))
+    cl.attach_istft_function(proto)  # idempotent
+    assert [n.op_type for n in proto.graph.node].count("ISTFT") == 1
+    assert [f.name for f in proto.functions] == ["ISTFT"]
+    assert sum(o.domain == "ai.onnxsim" for o in proto.opset_import) == 1
+
+    sess = ort.InferenceSession(
+        proto.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    (got,) = sess.run(None, {"mix": x.numpy()})
+    np.testing.assert_allclose(got, want.numpy(), atol=1e-4, rtol=1e-4)
