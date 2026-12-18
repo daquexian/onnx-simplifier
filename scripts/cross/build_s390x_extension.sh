@@ -233,11 +233,12 @@ cmake --build "${BUILD_DIR}" --target sym_expr_test model_metrics_test \
   -j "${JOBS}"
 # tensor_pool_bridge_test, tensor_pool_gguf_bridge_test,
 # tensor_pool_archive_test, precision_estimator_test,
-# contrib_schemas_moe_test, and xnnpack_codegen_test are NOT dependency-free
+# contrib_schemas_moe_test, contrib_schemas_istft_test, and xnnpack_codegen_test
+# are NOT dependency-free
 # (they exercise onnx::ModelProto / the TensorProto <-> TensorPool bridges,
-# or in contrib_schemas_moe_test's case onnx::OpSchemaRegistry and
-# FunctionBodyBuildContext), but the onnx/onnx-optimizer static libraries
-# they need are already built as a side effect of the onnxsim_cpp2py_export
+# or in contrib_schemas_moe_test's / contrib_schemas_istft_test's case
+# onnx::OpSchemaRegistry and FunctionBodyBuildContext), but the
+# onnx/onnx-optimizer static libraries they need are already built as a side effect of the onnxsim_cpp2py_export
 # target above, so they cost only their own link step here rather than a
 # second onnx build. precision_estimator_test in particular is exactly the
 # kind of test a big-endian run needs: it exercises the raw_data byte-order
@@ -272,7 +273,7 @@ cmake --build "${BUILD_DIR}" --target sym_expr_test model_metrics_test \
 # add the target here, add its source there.
 cmake --build "${BUILD_DIR}" --target tensor_pool_bridge_test \
   tensor_pool_gguf_bridge_test tensor_pool_archive_test \
-  precision_estimator_test contrib_schemas_moe_test \
+  precision_estimator_test contrib_schemas_moe_test contrib_schemas_istft_test \
   graph_grad_test graph_grad_model_test qat_graph_builder_test \
   qat_graph_parity_test qat_entry_test \
   pass_registry_test ported_quark_equalization_test ported_quark_tools_test \
