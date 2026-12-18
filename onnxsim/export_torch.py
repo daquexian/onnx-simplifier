@@ -543,6 +543,7 @@ def export_torch_model(
     chunk_modules: Optional[Iterable[ModuleSelector]] = None,
     max_activation_elements: Optional[int] = DEFAULT_MAX_ACTIVATION_ELEMENTS,
     serialize_chunks: bool = True,
+    batch_loop: bool = False,
     simplify: bool = True,
     simplifier: Optional[Callable] = None,
     simplify_kwargs: Optional[dict] = None,
@@ -556,12 +557,23 @@ def export_torch_model(
     (``simplifier(model_proto) -> (model_proto, ok)`` overrides the default
     :func:`onnxsim.simplify`). Returns ``output_path``.
 
+    ``batch_loop=True`` exports at batch size 1 (each example input is cut to
+    its first sample) and then wraps the graph in an ONNX ``Loop`` over the
+    batch axis (:func:`onnxsim.wrap_in_batch_loop`): the result accepts any
+    batch size and runs one sample at a time, so peak memory is that of a
+    single sample instead of growing with the batch.
+
     Dynamic axes are passed through, but a lowered STFT bakes the frame count
     in, so models using ``lower_stft`` should keep their time axis static.
     """
     torch = _torch()
     model = model.eval()
     example_inputs = tuple(example_inputs)
+    if batch_loop:
+        example_inputs = tuple(
+            x[:1] if isinstance(x, torch.Tensor) and x.dim() > 0 else x
+            for x in example_inputs
+        )
 
     with contextlib.ExitStack() as stack:
         if lower_stft:
@@ -617,4 +629,10 @@ def export_torch_model(
         if not ok:
             raise RuntimeError("onnxsim could not validate the simplified model")
         onnx.save(simplified, output_path)
+    if batch_loop:
+        import onnx
+
+        from onnxsim.batch_loop import wrap_in_batch_loop
+
+        onnx.save(wrap_in_batch_loop(onnx.load(output_path)), output_path)
     return output_path

@@ -56,6 +56,26 @@ Notes
 
   The floor (~4-5 GB) is the 210 MB latent tensors and their permute/reshape
   copies, not attention or MLP hidden layers.
+- Batched runs: a graph exported at batch 1 has the batch size baked in (it
+  rejects any other batch), and re-exporting at batch B multiplies the live
+  activations by about B -- full DeFormer-S needs 5.8 GB at batch 1 but 8.1 GB at
+  batch 2 (~2.3 GB per extra sample), so a modest batch runs out of memory.
+  `export_torch_model(..., batch_loop=True)` exports at batch 1 and wraps the
+  graph in an ONNX `Loop` over the batch axis (`onnxsim.wrap_in_batch_loop`,
+  usable on any batch-1 `ModelProto`): the batch is dynamic and onnxruntime runs
+  one sample per iteration, freeing its intermediates each time. Measured on the
+  same full DeFormer-S (peak RSS, CPU onnxruntime 1.29):
+
+  | batch | static export | `batch_loop` |
+  |---|---|---|
+  | 1 | 5.8 GB | 4.9 GB |
+  | 2 | 8.1 GB | 5.2 GB |
+  | 4 | out of memory (extrapolated ~13 GB) | 5.1 GB |
+  | 6 | out of memory | 5.2 GB |
+
+  Outputs match the static batch-2 export to 4e-7. Samples run sequentially, so
+  wall time is linear in batch (~80 s/sample here), as it is without the loop on
+  this CPU. Assumes every input/output carries the batch on axis 0.
 - Simplifying a finely chunked graph: the released onnxsim 0.8.1 wheel runs
   out of memory (and can segfault under an address-space limit) in *constant
   folding* on the 25k-node default export; `simplify_kwargs={"skip_constant_folding":
