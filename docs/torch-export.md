@@ -77,6 +77,32 @@ Verified on the dynamo path against torch at batch 1 and 3 (reduced DeFormer-S, 
 Samples run sequentially, so time is linear in batch (~80 s/sample here). Assumes
 every input/output carries the batch on axis 0.
 
+## The real segment length (4 s) -- known limit
+
+All numbers above are for a 1 s segment, which is *not* what DeFormer's pretrained
+checkpoints use: its config sets `segment_samples: 176400` (4 s), "part of the
+architecture (fixes the latent grid)". At 4 s (full DeFormer-S, random weights,
+CPU onnxruntime 1.29, default budgets):
+
+* the model **exports and runs**, correctly, but peaks at **~13-14 GB** -- it fits a
+  16 GB machine with little margin and will OOM on anything smaller;
+* the export takes ~2 min with `optimize=False` (115k nodes) but **over 30 min with
+  torch's default `optimize=True`**, whose rewrite pass is roughly quadratic in graph
+  size -- use `optimize=False` for graphs this large;
+* the encoder is not the problem (0.8 GB); the bottleneck blocks are. One block peaks
+  at 2.4 GB, three at 10.2 GB, six at 10.5 GB, and memory rises in steps at module
+  boundaries (about +3.5 GB each) and is released only later, even though each
+  attention/MLP part alone stays under 2 GB;
+* PyTorch eager with the *same* chunking peaks at 4.5 GB for three blocks (10.9 GB
+  unchunked), so the chunking is sound in principle; onnxruntime's execution of the
+  chunked graph retains about the same as the unchunked model. Not caused by glibc
+  heap fragmentation (forcing `mmap` for allocations >= 1 MB changed nothing), nor
+  fixed by `ORT_DISABLE_ALL`, `PRIORITY_BASED` execution order or one thread.
+
+The module-boundary tensors come from DeFormer's own `permute`/`reshape` between
+the time- and frequency-attention steps, which module-level chunking cannot avoid.
+Not solved; see the open question in the PR.
+
 ## Limits
 
 * The time axis of a model using `torch.istft` should be static (the frame count is
