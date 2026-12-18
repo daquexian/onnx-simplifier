@@ -22,16 +22,17 @@ def _clear_output_type(model, name, rank):
     # declare both a `type` and a `shape` (a definite rank -- ONNX doesn't
     # allow a graph-boundary value to have a wholly unknown rank, only
     # individual unknown dim values within a known rank). So this builds the
-    # least informative value_info the checker will accept: elem_type
-    # UNDEFINED, `rank` dims each with neither dim_value nor dim_param set.
-    # Any concrete type/dim values found on this output afterward must have
-    # come from onnxsim actually running inference through the function
-    # body, not from the original model.
+    # least informative value_info the checker will accept: `rank` dims each
+    # with neither dim_value nor dim_param set. onnx >= 1.24's checker also
+    # rejects elem_type UNDEFINED on a main-graph value_info, so the element
+    # type has to be declared (FLOAT, matching the real one); the dims are
+    # what must come from onnxsim actually running inference through the
+    # function body, not from the original model.
     for vi in model.graph.output:
         if vi.name == name:
             vi.CopyFrom(
                 onnx.helper.make_tensor_value_info(
-                    name, onnx.TensorProto.UNDEFINED, [None] * rank
+                    name, onnx.TensorProto.FLOAT, [None] * rank
                 )
             )
             return
