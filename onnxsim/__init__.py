@@ -26,6 +26,7 @@ from onnxsim.attention_quantization import apply_attention_quantization
 from onnxsim.autoquant import AutoQuantResult, auto_quantize_int4
 from onnxsim.autoround import apply_autoround
 from onnxsim.awq import apply_awq
+from onnxsim.batch_loop import wrap_in_batch_loop
 from onnxsim.bias_correction import correct_bias, correct_spatial_bias
 from onnxsim.billm import quantize_weight_only_billm
 from onnxsim.bn_recovery import (
@@ -78,6 +79,11 @@ from onnxsim.easyquant import apply_easyquant
 from onnxsim.embedding_quantization import (
     quantize_embedding_binary,
     quantize_embedding_int8,
+)
+from onnxsim.export_torch import (
+    attach_istft_function,
+    chunk_module_batches,
+    export_torch_model,
 )
 from onnxsim.finetune import apply_pruning_finetune
 from onnxsim.flexround import apply_flexround
@@ -842,6 +848,10 @@ __all__ = [
     "UnsupportedArchitectureError",
     "export_transformers_model",
     "export_causal_lm_static_cache",
+    "attach_istft_function",
+    "chunk_module_batches",
+    "export_torch_model",
+    "wrap_in_batch_loop",
     "export_diffusion_model",
     "export_detectron_model",
     "export_sam2_model",

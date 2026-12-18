@@ -956,6 +956,13 @@ if (ONNXSIM_TESTS)
   onnxsim_add_ort_rpath(contrib_schemas_moe_test)
   add_test(NAME contrib_schemas_moe_test COMMAND contrib_schemas_moe_test)
 
+  # ai.onnxsim::ISTFT extension op (contrib_schemas.cpp): registration,
+  # context-dependent function body, and shape inference.
+  add_executable(contrib_schemas_istft_test onnxsim/contrib_schemas_istft_test.cpp)
+  target_link_libraries(contrib_schemas_istft_test onnxsim)
+  onnxsim_add_ort_rpath(contrib_schemas_istft_test)
+  add_test(NAME contrib_schemas_istft_test COMMAND contrib_schemas_istft_test)
+
   # Dev convenience only, never part of any default build target or CI job:
   # re-runs scripts/codegen/generate_moe_function_templates.py to refresh
   # onnxsim/contrib_schemas_moe_templates.gen.h in place. That header is
@@ -973,6 +980,20 @@ if (ONNXSIM_TESTS)
               ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/contrib_schemas_moe_templates.gen.h
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       COMMENT "Regenerating contrib_schemas_moe_templates.gen.h from onnxscript"
+      VERBATIM)
+  endif()
+
+  # Same idea for the ai.onnxsim::ISTFT function bodies, authored in onnxscript
+  # (scripts/codegen/generate_istft_function_template.py); also rewrites the
+  # Python twin onnxsim/istft_function.py.
+  if(Python3_Interpreter_FOUND)
+    add_custom_target(regenerate_istft_template
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/scripts/codegen/generate_istft_function_template.py
+              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/contrib_schemas_istft_template.gen.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/istft_function.py
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      COMMENT "Regenerating the ISTFT function templates from onnxscript"
       VERBATIM)
   endif()
 
