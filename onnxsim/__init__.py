@@ -68,7 +68,6 @@ from onnxsim.dequantize_matmul_nbits import fuse_dequantize_matmul_nbits
 from onnxsim.detectron_export import export_detectron_model
 from onnxsim.complex_lowering import (
     attach_istft_function,
-    export_deformer_onnx,
     patch_packed_stft,
     real_istft,
     real_stft,
@@ -856,7 +855,6 @@ __all__ = [
     "export_causal_lm_static_cache",
     "attach_istft_function",
     "chunk_module_batches",
-    "export_deformer_onnx",
     "export_torch_model",
     "lower_complex_stft",
     "export_diffusion_model",

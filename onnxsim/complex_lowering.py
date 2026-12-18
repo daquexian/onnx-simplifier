@@ -24,8 +24,8 @@ price of not needing a native FFT op.
 
 :func:`patch_packed_stft` applies the lowering to a model that follows the
 ``DeFormer`` convention (``_stft`` / ``_istft`` methods working on a packed
-``[B, 2C, F, T]`` real spectrogram); :func:`export_deformer_onnx` is the
-end-to-end export-then-simplify recipe for it.
+``[B, 2C, F, T]`` real spectrogram). For the end-to-end export recipe see
+:func:`onnxsim.export_torch_model`.
 
 Needs the optional ``torch`` package; it is imported lazily so importing
 ``onnxsim`` never requires it.
@@ -340,69 +340,3 @@ def patch_packed_stft(model, istft_op=False):
     model._stft = _stft
     model._istft = _istft
     return model
-
-
-def export_deformer_onnx(
-    model,
-    output_path: str,
-    opset_version: int = 17,
-    simplify: bool = True,
-    istft_op: bool = False,
-    attention_op: bool = False,
-    attention_max_score_elements: Optional[int] = 1 << 25,
-    chunk_memory: bool = True,
-    max_activation_elements: Optional[int] = 1 << 25,
-    simplifier=None,
-    simplify_kwargs: Optional[dict] = None,
-):
-    """Export a loaded ``deformer.DeFormer`` to a complex-free ONNX file.
-
-    A thin wrapper over :func:`onnxsim.export_torch_model` -- see it (and
-    ``docs/complex-lowering.md``) for what each option does. ``model`` comes
-    from ``deformer.load_model(ckpt, device="cpu")`` and is exported unmodified:
-    the STFT/iSTFT are lowered by patching ``torch`` for the duration of the
-    export, so the whole separation network -- waveform in, stems out -- is one
-    ONNX graph with fixed input ``mix [1, C, segment_samples]`` and output
-    ``stems [1, K, C, segment_samples]``. Chunking / overlap-add stays in the
-    caller (``deformer.Separator``), as in PyTorch.
-
-    ``chunk_memory=True`` evaluates DeFormer's ``ResidualAttention`` blocks in
-    slices along their batch axis (sequences are independent) and its
-    position-wise ``ResidualMLP`` blocks along their largest token axis,
-    bounding each block's widest activation to ``max_activation_elements``
-    floats. Both are exact.
-    """
-    torch = _torch()
-    from onnxsim.export_torch import export_torch_model
-
-    model = model.eval().float().cpu()
-    cfg = model.cfg
-    dummy = torch.zeros(1, cfg.audio_channels, cfg.segment_samples)
-
-    class _Wrapper(torch.nn.Module):
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
-
-        def forward(self, mix):
-            return self.inner(mix)  # additivity_mask=None -> stems only
-
-    return export_torch_model(
-        _Wrapper(model),
-        (dummy,),
-        output_path,
-        input_names=["mix"],
-        output_names=["stems"],
-        opset_version=opset_version,
-        lower_stft=True,
-        istft_op=istft_op,
-        attention_op=attention_op,
-        attention_max_score_elements=attention_max_score_elements,
-        chunk_modules=(("ResidualAttention", 0), ("ResidualMLP", "auto"))
-        if chunk_memory
-        else None,
-        max_activation_elements=max_activation_elements,
-        simplify=simplify,
-        simplifier=simplifier,
-        simplify_kwargs=simplify_kwargs,
-    )

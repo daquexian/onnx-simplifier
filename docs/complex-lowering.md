@@ -10,7 +10,7 @@ lowers the two waveform/spectrogram boundaries to standard ops.
 | `onnxsim.real_stft` | `view_as_real(torch.stft(...))` as one `Conv1d` against a constant windowed-DFT basis |
 | `onnxsim.real_istft` | `torch.istft` as `ConvTranspose1d` + window-envelope division |
 | `onnxsim.patch_packed_stft(model)` | swaps a DeFormer-style model's `_stft`/`_istft` for the above |
-| `onnxsim.export_deformer_onnx(model, path)` | patch, export (fixed shape), optionally simplify |
+| `onnxsim.export_torch_model(model, inputs, path, ...)` | model-agnostic export: lowers `torch.stft`/`istft` for the duration of the export (no model changes), optional `ISTFT`/`Attention` ops, bounded memory, optional simplify |
 
 `istft_op=True` exports the inverse as a single `ai.onnxsim::ISTFT` node
 instead (see `contrib_schemas.cpp`; domain `ai.onnxsim`, never
@@ -21,15 +21,16 @@ is computed inside the body, so the model carries no `n_fft x n_fft` constant.
 
 Notes
 - DeFormer-S exported this way matches PyTorch to ~1e-6 in onnxruntime.
-- Memory (what actually bounds it). `export_deformer_onnx` exposes three
-  independent mechanisms, all exact, all on by default except the op swaps:
+- Memory (what actually bounds it). `export_torch_model` exposes three
+  independent mechanisms, all exact:
   1. `attention_op=True` -- every 4-D SDPA call becomes an opset-23 `Attention`
      node (`onnxsim.sdpa_export`; exported at opset 20, the TorchScript
      exporter's ceiling, then converted to 23).
   2. Query chunking -- a non-causal attention whose scores would exceed
      `attention_max_score_elements` is split along the query axis (onnxruntime's
      CPU `Attention` kernel still materialises the scores).
-  3. Module chunking (`chunk_memory`, `max_activation_elements`) --
+  3. Module chunking (`chunk_modules`, `max_activation_elements`; for DeFormer
+     `chunk_modules=[("ResidualAttention", 0), ("ResidualMLP", "auto")]`) --
      `ResidualAttention` blocks are sliced along their batch axis and
      position-wise `ResidualMLP` blocks along their largest token axis
      (`chunk_module_batches`, selector `(selector, dim)`, `"auto"` = largest
