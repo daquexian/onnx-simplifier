@@ -55,6 +55,30 @@ class Erf(OpRun):  # noqa: D101 -- the class name is how the evaluator binds it
         return (np.vectorize(math.erf, otypes=[np.float64])(x).astype(x.dtype),)
 
 
+class LayerNormalization(OpRun):  # noqa: D101 -- the class name is how the evaluator binds it
+    """A dtype-faithful ``LayerNormalization`` for the reference evaluator.
+
+    onnx >= 1.24's own reference implementation always computes in float32
+    (and refuses any ``stash_type`` but FLOAT), which puts ~1e-7 of round-off
+    back into the float64 finite difference -- a few percent error on the
+    gradient. This one computes in the dtype it is given.
+    """
+
+    op_domain = ""
+
+    def _run(self, x, scale, bias=None, axis=None, epsilon=None, stash_type=None):
+        axis = -1 if axis is None else axis
+        eps = 1e-5 if epsilon is None else epsilon
+        axis = axis + x.ndim if axis < 0 else axis
+        axes = tuple(range(axis, x.ndim))
+        mean = x.mean(axis=axes, keepdims=True)
+        inv_std = 1.0 / np.sqrt(((x - mean) ** 2).mean(axis=axes, keepdims=True) + eps)
+        y = (x - mean) * inv_std * scale
+        if bias is not None:
+            y = y + bias
+        return (y.astype(x.dtype), mean.astype(x.dtype), inv_std.astype(x.dtype))
+
+
 # Same opset/IR pairing qat_graph builds its step graphs with.
 _HEADER = '<ir_version: 8, opset_import: ["": 17]>'
 
@@ -257,7 +281,7 @@ def _check(model, targets=None, overrides=None, seed=0, rtol=2e-3, atol=2e-4):
     )
     analytic = session.run([f"grad_{t}" for t in targets], dict(feeds, dY=grad_seed))
 
-    evaluator = ReferenceEvaluator(_as_double(model), new_ops=[Erf])
+    evaluator = ReferenceEvaluator(_as_double(model), new_ops=[Erf, LayerNormalization])
     feeds64 = {k: v.astype(np.float64) for k, v in feeds.items()}
     for target, got in zip(targets, analytic):
         expected = _finite_difference(
@@ -2677,7 +2701,7 @@ def test_the_backward_composes_into_a_step_graph_that_trains():
     x = rng.standard_normal((rows, k)).astype(np.float32)
     w1 = rng.standard_normal((k, hidden)).astype(np.float32)
     w2_true = rng.standard_normal((hidden, k)).astype(np.float32)
-    teacher = ReferenceEvaluator(_as_double(forward), new_ops=[Erf])
+    teacher = ReferenceEvaluator(_as_double(forward), new_ops=[Erf, LayerNormalization])
     y = teacher.run(
         None,
         {
