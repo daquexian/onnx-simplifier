@@ -19,9 +19,9 @@ class _Attn(torch.nn.Module):
         self.causal, self.masked = causal, masked
 
     def forward(self, x):
-        b, l, _ = x.shape
-        q = self.proj(x).view(b, l, 4, 4).transpose(1, 2)  # [B, H, L, D]
-        mask = torch.zeros(l, l) if self.masked else None
+        b, seq, _ = x.shape
+        q = self.proj(x).view(b, seq, 4, 4).transpose(1, 2)  # [B, H, L, D]
+        mask = torch.zeros(seq, seq) if self.masked else None
         return torch.nn.functional.scaled_dot_product_attention(
             q, q, q, attn_mask=mask, is_causal=self.causal
         )

@@ -40,7 +40,9 @@ def _torch():
     try:
         import torch
     except ImportError as e:  # pragma: no cover
-        raise ImportError("onnxsim.export_torch needs PyTorch (`pip install torch`)") from e
+        raise ImportError(
+            "onnxsim.export_torch needs PyTorch (`pip install torch`)"
+        ) from e
     return torch
 
 
@@ -159,7 +161,11 @@ class RealComplex:
         torch = _torch()
         if isinstance(other, RealComplex):
             raise NotImplementedError(_UNSUPPORTED.format(op="complex / complex"))
-        return RealComplex(self.pair / other.unsqueeze(-1) if isinstance(other, torch.Tensor) else self.pair / other)
+        return RealComplex(
+            self.pair / other.unsqueeze(-1)
+            if isinstance(other, torch.Tensor)
+            else self.pair / other
+        )
 
     # -- shape manipulation -------------------------------------------
     def __getitem__(self, idx):
@@ -193,7 +199,9 @@ class RealComplex:
         return RealComplex(self.pair.squeeze(self._d(dim)))
 
     def flatten(self, start_dim=0, end_dim=-1):
-        return RealComplex(self.pair.flatten(start_dim % self.dim(), end_dim % self.dim()))
+        return RealComplex(
+            self.pair.flatten(start_dim % self.dim(), end_dim % self.dim())
+        )
 
     def contiguous(self):
         return RealComplex(self.pair.contiguous())
@@ -216,14 +224,31 @@ def _lowered_ops(istft_op):
     orig = {
         name: getattr(torch, name)
         for name in (
-            "stft", "istft", "view_as_real", "view_as_complex", "abs", "angle",
-            "real", "imag", "conj", "polar", "complex",
+            "stft",
+            "istft",
+            "view_as_real",
+            "view_as_complex",
+            "abs",
+            "angle",
+            "real",
+            "imag",
+            "conj",
+            "polar",
+            "complex",
         )
     }
 
     def stft(
-        input, n_fft, hop_length=None, win_length=None, window=None, center=True,
-        pad_mode="reflect", normalized=False, onesided=None, return_complex=None,
+        input,
+        n_fft,
+        hop_length=None,
+        win_length=None,
+        window=None,
+        center=True,
+        pad_mode="reflect",
+        normalized=False,
+        onesided=None,
+        return_complex=None,
     ):
         if return_complex is not True:
             raise NotImplementedError(
@@ -238,19 +263,42 @@ def _lowered_ops(istft_op):
         return RealComplex(pair)
 
     def istft(
-        input, n_fft, hop_length=None, win_length=None, window=None, center=True,
-        normalized=False, onesided=None, length=None, return_complex=False,
+        input,
+        n_fft,
+        hop_length=None,
+        win_length=None,
+        window=None,
+        center=True,
+        normalized=False,
+        onesided=None,
+        length=None,
+        return_complex=False,
     ):
         if not isinstance(input, RealComplex):
             return orig["istft"](
-                input, n_fft, hop_length, win_length, window, center, normalized,
-                onesided, length, return_complex,
+                input,
+                n_fft,
+                hop_length,
+                win_length,
+                window,
+                center,
+                normalized,
+                onesided,
+                length,
+                return_complex,
             )
         if return_complex:
             raise NotImplementedError("istft(return_complex=True) is not supported")
         hop = hop_length if hop_length is not None else n_fft // 4
         return cl.real_istft(
-            input.pair, n_fft, hop, window, normalized, center, length, win_length,
+            input.pair,
+            n_fft,
+            hop,
+            window,
+            normalized,
+            center,
+            length,
+            win_length,
             use_op=istft_op,
         )
 
@@ -264,11 +312,18 @@ def _lowered_ops(istft_op):
 
     def _wrap(name, method):
         def f(t, *a, **k):
-            return method(t, *a, **k) if isinstance(t, RealComplex) else orig[name](t, *a, **k)
+            return (
+                method(t, *a, **k)
+                if isinstance(t, RealComplex)
+                else orig[name](t, *a, **k)
+            )
+
         return f
 
     def polar(abs_, angle_):
-        return RealComplex(torch.stack([abs_ * torch.cos(angle_), abs_ * torch.sin(angle_)], dim=-1))
+        return RealComplex(
+            torch.stack([abs_ * torch.cos(angle_), abs_ * torch.sin(angle_)], dim=-1)
+        )
 
     def complex_(real, imag):
         return RealComplex(torch.stack([real, imag], dim=-1))
@@ -341,6 +396,7 @@ def sequence_after(x, prev):
     dep = _torch().isnan(prev.reshape(-1)[:1])
     return x + dep.reshape((1,) * x.dim()).to(x.dtype)
 
+
 DEFAULT_MAX_ACTIVATION_ELEMENTS = 1 << 25  # 32M floats = 128 MB
 
 ModuleSelector = Union[type, str, Callable]
@@ -364,7 +420,16 @@ def position_wise(module) -> bool:
     element-wise activations -- every row is independent, so it can always be
     chunked. Handy as a selector: ``chunk_modules=[position_wise]``."""
     nn = _torch().nn
-    ok = (nn.Linear, nn.GELU, nn.ReLU, nn.SiLU, nn.Tanh, nn.Sigmoid, nn.Dropout, nn.Identity)
+    ok = (
+        nn.Linear,
+        nn.GELU,
+        nn.ReLU,
+        nn.SiLU,
+        nn.Tanh,
+        nn.Sigmoid,
+        nn.Dropout,
+        nn.Identity,
+    )
     return (
         isinstance(module, nn.Sequential)
         and any(isinstance(c, nn.Linear) for c in module)
@@ -376,7 +441,7 @@ def position_wise(module) -> bool:
 def chunk_module_batches(
     model,
     selectors: Iterable[ModuleSelector],
-    max_elements: int = DEFAULT_MAX_ACTIVATION_ELEMENTS,
+    max_elements: Optional[int] = DEFAULT_MAX_ACTIVATION_ELEMENTS,
     serialize: bool = True,
 ):
     """Evaluate every sub-module of ``model`` matched by ``selectors`` in slices
@@ -400,8 +465,10 @@ def chunk_module_batches(
     nn = torch.nn
     specs = []
     for sel in selectors:
-        if isinstance(sel, tuple) and len(sel) == 2 and (
-            isinstance(sel[1], int) or sel[1] == "auto"
+        if (
+            isinstance(sel, tuple)
+            and len(sel) == 2
+            and (isinstance(sel[1], int) or sel[1] == "auto")
         ):
             specs.append(sel)
         else:
@@ -410,7 +477,7 @@ def chunk_module_batches(
 
     def make(orig, width, dim_spec):
         def forward(x, *args, **kwargs):
-            if not isinstance(x, torch.Tensor) or x.dim() < 2:
+            if max_elements is None or not isinstance(x, torch.Tensor) or x.dim() < 2:
                 return orig(x, *args, **kwargs)
             if dim_spec == "auto":
                 dim = max(range(x.dim() - 1), key=lambda d: x.shape[d])
@@ -433,7 +500,7 @@ def chunk_module_batches(
 
         return forward
 
-    claimed = []
+    claimed: list = []
     for name, module in model.named_modules():
         if any(name == c or name.startswith(c + ".") for c in claimed):
             continue

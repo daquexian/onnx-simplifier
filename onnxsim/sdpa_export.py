@@ -52,7 +52,9 @@ DEFAULT_MAX_SCORE_ELEMENTS = 1 << 25  # 32M floats = 128 MB of attention scores
 
 
 @contextlib.contextmanager
-def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS, serialize=True):
+def sdpa_as_onnx_attention(
+    max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS, serialize=True
+):
     """Patch ``F.scaled_dot_product_attention`` so supported calls export as
     ONNX ``Attention`` nodes. Export-time only (no backward is defined).
 
@@ -165,7 +167,9 @@ def upgrade_to_attention_opset(model, target: int = ATTENTION_OPSET):
             parked.append(node.name)
     if not parked:
         converted = version_converter.convert_version(model, target)
-        converted.functions.extend(f for f in functions if f.name not in {g.name for g in converted.functions})
+        converted.functions.extend(
+            f for f in functions if f.name not in {g.name for g in converted.functions}
+        )
         return _align_function_opsets(converted, target)
     model.opset_import.append(helper.make_opsetid(_PARK_DOMAIN, 1))
     converted = version_converter.convert_version(model, target)

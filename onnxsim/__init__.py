@@ -61,23 +61,18 @@ from onnxsim.calibration_pick import (
     worst_output_sqnr,
 )
 from onnxsim.compile_training import TrainingLoop, compile_training_loop
-from onnxsim.d2quant import apply_dac, apply_dsq
-from onnxsim.daq import apply_daq
-from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_fp8
-from onnxsim.dequantize_matmul_nbits import fuse_dequantize_matmul_nbits
-from onnxsim.detectron_export import export_detectron_model
 from onnxsim.complex_lowering import (
     attach_istft_function,
     patch_packed_stft,
     real_istft,
     real_stft,
 )
+from onnxsim.d2quant import apply_dac, apply_dsq
+from onnxsim.daq import apply_daq
+from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_fp8
+from onnxsim.dequantize_matmul_nbits import fuse_dequantize_matmul_nbits
+from onnxsim.detectron_export import export_detectron_model
 from onnxsim.diffusion_export import export_diffusion_model
-from onnxsim.export_torch import (
-    chunk_module_batches,
-    export_torch_model,
-    lower_complex_stft,
-)
 from onnxsim.double_quantization import apply_double_quantization
 from onnxsim.drivetransformer_export import export_drivetransformer_model
 from onnxsim.drop_by_drop import (
@@ -89,6 +84,11 @@ from onnxsim.easyquant import apply_easyquant
 from onnxsim.embedding_quantization import (
     quantize_embedding_binary,
     quantize_embedding_int8,
+)
+from onnxsim.export_torch import (
+    chunk_module_batches,
+    export_torch_model,
+    lower_complex_stft,
 )
 from onnxsim.finetune import apply_pruning_finetune
 from onnxsim.flexround import apply_flexround

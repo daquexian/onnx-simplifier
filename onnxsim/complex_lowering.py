@@ -31,7 +31,6 @@ Needs the optional ``torch`` package; it is imported lazily so importing
 ``onnxsim`` never requires it.
 """
 
-import math
 from typing import Optional
 
 
@@ -68,7 +67,9 @@ def prep_window(window, n_fft, win_length=None):
     else:
         w = np.asarray(window, dtype=np.float64)
     if w.shape != (win_length,):
-        raise ValueError(f"window must have shape ({win_length},), got {tuple(w.shape)}")
+        raise ValueError(
+            f"window must have shape ({win_length},), got {tuple(w.shape)}"
+        )
     left = (n_fft - win_length) // 2
     return np.pad(w, (left, n_fft - win_length - left))
 
@@ -132,8 +133,14 @@ def real_stft(
     F = torch.nn.functional
     if x.dim() == 1:
         return real_stft(
-            x.unsqueeze(0), n_fft, hop_length, window, normalized, center,
-            pad_mode, win_length,
+            x.unsqueeze(0),
+            n_fft,
+            hop_length,
+            window,
+            normalized,
+            center,
+            pad_mode,
+            win_length,
         ).squeeze(0)
     if x.dim() != 2:
         raise ValueError(f"x must be [N, L] or [L], got shape {tuple(x.shape)}")
@@ -169,8 +176,15 @@ def real_istft(
     F = torch.nn.functional
     if spec.dim() == 3:
         return real_istft(
-            spec.unsqueeze(0), n_fft, hop_length, window, normalized, center,
-            length, win_length, use_op,
+            spec.unsqueeze(0),
+            n_fft,
+            hop_length,
+            window,
+            normalized,
+            center,
+            length,
+            win_length,
+            use_op,
         ).squeeze(0)
     if spec.dim() != 4 or spec.shape[-1] != 2:
         raise ValueError(f"spec must be [N, F, T, 2], got {tuple(spec.shape)}")
@@ -298,7 +312,9 @@ def attach_istft_function(model):
 
     from onnxsim import istft_function as _f
 
-    if not any(n.op_type == "ISTFT" and n.domain == _f.DOMAIN for n in model.graph.node):
+    if not any(
+        n.op_type == "ISTFT" and n.domain == _f.DOMAIN for n in model.graph.node
+    ):
         return model
     if not any(o.domain == _f.DOMAIN for o in model.opset_import):
         model.opset_import.append(helper.make_opsetid(_f.DOMAIN, 1))
@@ -333,9 +349,7 @@ def patch_packed_stft(model, istft_op=False):
         return packed_stft(wav.float(), n_fft, hop)
 
     def _istft(spec, n_rows):
-        return packed_istft(
-            spec.float(), n_rows, channels, n_fft, hop, use_op=istft_op
-        )
+        return packed_istft(spec.float(), n_rows, channels, n_fft, hop, use_op=istft_op)
 
     model._stft = _stft
     model._istft = _istft

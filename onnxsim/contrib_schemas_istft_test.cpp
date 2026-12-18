@@ -148,7 +148,8 @@ void TestShapeInference() {
     const bool ok = out.type().has_tensor_type() &&
                     out.type().tensor_type().has_shape() &&
                     out.type().tensor_type().shape().dim_size() == 2;
-    Check(ok || graph->value_info_size() > 0, "output shape should be inferred");
+    Check(ok || graph->value_info_size() > 0,
+          "output shape should be inferred");
     // L = n_fft + hop*(T-1) - 2*(center ? n_fft/2 : 0)
     const int64_t want = 64 + 16 * 8 - (center ? 64 : 0);
     const onnx::TypeProto* t = nullptr;
@@ -159,8 +160,8 @@ void TestShapeInference() {
     Check(t != nullptr && t->tensor_type().shape().dim_size() == 2 &&
               t->tensor_type().shape().dim(0).dim_value() == 2 &&
               t->tensor_type().shape().dim(1).dim_value() == want,
-          "output shape should be [2, " + std::to_string(want) + "] for center=" +
-              std::to_string(center));
+          "output shape should be [2, " + std::to_string(want) +
+              "] for center=" + std::to_string(center));
   }
 }
 

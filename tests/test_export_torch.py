@@ -14,7 +14,6 @@ onnx = pytest.importorskip("onnx")
 
 from onnxsim import export_torch as et  # noqa: E402
 
-
 # --- RealComplex vs native complex ---------------------------------------
 
 
@@ -211,9 +210,6 @@ def test_chunking_is_exact_and_bounded_and_restored():
     x = torch.randn(20, 6, 8)
     with torch.no_grad():
         want = net(x)
-    sizes = []
-    orig_ff = net.a.ff.forward
-
     # per-item hidden = 6 rows * 32 width = 192; budget 700 -> chunk of 3 items
     with et.chunk_module_batches(net, ["_Block"], max_elements=700) as names:
         assert names == ["a", "b"]  # outermost matches; inner _FF not re-wrapped
@@ -266,8 +262,8 @@ def test_export_torch_model_attention_op_end_to_end(tmp_path):
             self.qkv = torch.nn.Linear(16, 48)
 
         def forward(self, x):
-            b, l, _ = x.shape
-            q, k, v = self.qkv(x).view(b, l, 3, 4, 4).permute(2, 0, 3, 1, 4)
+            b, seq, _ = x.shape
+            q, k, v = self.qkv(x).view(b, seq, 3, 4, 4).permute(2, 0, 3, 1, 4)
             return torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
     torch.manual_seed(7)

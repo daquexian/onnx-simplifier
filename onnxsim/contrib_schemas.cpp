@@ -1437,8 +1437,7 @@ OpSchema MakeISTFTSchema() {
             "(trimmed again here).",
             onnx::AttributeProto::INT, static_cast<int64_t>(1))
       .Input(0, "spec",
-             "Spectrogram [N, n_fft/2+1, T, 2]; the last dim is (re, im).",
-             "T")
+             "Spectrogram [N, n_fft/2+1, T, 2]; the last dim is (re, im).", "T")
       .Input(1, "window",
              "Optional synthesis window [n_fft]; rectangular if omitted.", "T",
              OpSchema::Optional)
