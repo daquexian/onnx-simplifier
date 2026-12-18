@@ -44,12 +44,16 @@ packages; imported lazily.
 """
 
 import contextlib
-from typing import Callable, Iterable, Optional, Sequence, Union
+import warnings
+from typing import Callable, Iterable, Mapping, Optional, Sequence, Union
 
 _ISTFT_DOMAIN = "ai.onnxsim"
 DEFAULT_MAX_ACTIVATION_ELEMENTS = 1 << 25  # 32M floats = 128 MB
 DEFAULT_MAX_SCORE_ELEMENTS = 1 << 25  # 32M floats = 128 MB of attention scores
 MIN_OPSET = 18
+# Upper bound given to every named dynamic dim. torch 2.10's export asserts on an unbounded
+# dim through stft's shape arithmetic; 2**24 samples is ~6 min of 44.1 kHz audio.
+_MAX_DYNAMIC_SIZE = 1 << 24
 
 
 def _torch():
@@ -414,9 +418,24 @@ def chunk_module_batches(
             specs.append((sel, 0))
     wrapped = []
 
-    def make(orig, width, dim_spec):
+    warned: set = set()
+
+    def make(orig, width, dim_spec, name):
         def forward(x, *args, **kwargs):
             if max_elements is None or not isinstance(x, torch.Tensor) or x.dim() < 2:
+                return orig(x, *args, **kwargs)
+            if not all(isinstance(size, int) for size in x.shape):
+                # A dynamic dimension (torch.export SymInt): the chunk count has to be
+                # known at export time, and branching on a symbolic size would silently
+                # pin it to the example value. Run the module whole instead.
+                if name not in warned:
+                    warned.add(name)
+                    warnings.warn(
+                        f"chunk_module_batches: {name!r} sees a dynamic shape "
+                        f"{tuple(x.shape)} and is NOT chunked (chunking needs static "
+                        "sizes); use batch_loop=True for a dynamic batch with bounded memory",
+                        stacklevel=2,
+                    )
                 return orig(x, *args, **kwargs)
             if dim_spec == "auto":
                 dim = max(range(x.dim() - 1), key=lambda d: x.shape[d])
@@ -462,7 +481,7 @@ def chunk_module_batches(
                 (m.out_features for m in module.modules() if isinstance(m, nn.Linear)),
                 default=1,
             )
-            module.forward = make(module.forward, width, dim_spec)
+            module.forward = make(module.forward, width, dim_spec, name)
             wrapped.append((name, module))
             claimed.append(name)
     try:
@@ -475,6 +494,71 @@ def chunk_module_batches(
 # ---------------------------------------------------------------------------
 # One-call export
 # ---------------------------------------------------------------------------
+
+
+def _dynamic_shapes_from_axes(dynamic_axes, input_names, n_inputs):
+    """torch.export ``dynamic_shapes`` from the ONNX-style ``{input_name: {axis: name}}``.
+    One named ``Dim`` per name, so inputs that share a name are tied to the same size.
+    Whether the dims actually stayed dynamic is checked after the export
+    (:func:`_name_dynamic_dims`): torch.export may quietly specialize them."""
+    from torch.export import Dim
+
+    unknown = set(dynamic_axes) - set(input_names)
+    if unknown:
+        raise ValueError(
+            f"dynamic_axes names unknown inputs {sorted(unknown)}; inputs are {list(input_names)}"
+        )
+    dims: dict = {}
+    specs = []
+    for i in range(n_inputs):
+        axes = dynamic_axes.get(input_names[i], {}) if i < len(input_names) else {}
+        specs.append(
+            {
+                int(a): dims.setdefault(n, Dim(n, min=2, max=_MAX_DYNAMIC_SIZE))
+                for a, n in axes.items()
+            }
+            or None
+        )
+    return tuple(specs)
+
+
+def _name_dynamic_dims(proto, dynamic_axes) -> None:
+    """Check that every requested dynamic axis really is dynamic in the exported graph,
+    then give the graph's symbolic dimensions the names from ``dynamic_axes`` (torch.export
+    leaves them as ``s27`` style symbols).
+
+    torch.export does not always refuse a dimension the model constrains: a plain
+    ``assert x.shape[-1] == 64``, or code that branches on the size, makes it quietly
+    *specialize* the dimension to the example value, and the graph then rejects every
+    other size. Say so instead."""
+    rename = {}
+    fixed = []
+    for vi in proto.graph.input:
+        for axis, name in dynamic_axes.get(vi.name, {}).items():
+            dim = vi.type.tensor_type.shape.dim[int(axis)]
+            if dim.dim_param:
+                rename[dim.dim_param] = name
+            else:
+                fixed.append(
+                    f"axis {int(axis)} of input {vi.name!r} ('{name}', fixed to {dim.dim_value})"
+                )
+    if fixed:
+        raise ValueError(
+            "dynamic_axes could not be honoured: the model fixes "
+            + "; ".join(fixed)
+            + ". Something in the model (an assert, a constant built from the size, "
+            "size-dependent control flow) pins it; make that code shape-agnostic, or drop "
+            "the axis from dynamic_axes. (torch.export always specializes a dimension whose "
+            "example size is 0 or 1: give an example with size >= 2 along every dynamic axis.)"
+        )
+    for vi in (
+        list(proto.graph.input)
+        + list(proto.graph.output)
+        + list(proto.graph.value_info)
+    ):
+        for dim in vi.type.tensor_type.shape.dim:
+            if dim.dim_param in rename:
+                dim.dim_param = rename[dim.dim_param]
 
 
 def _run_core_export(_core, model, args, *, opset_version, optimize=True, **kwargs):
@@ -506,6 +590,7 @@ def export_torch_model(
     *,
     input_names: Sequence[str] = ("input",),
     output_names: Sequence[str] = ("output",),
+    dynamic_axes: Optional[Mapping[str, Mapping[int, str]]] = None,
     dynamic_shapes=None,
     opset_version: int = 23,
     attention_max_score_elements: Optional[int] = DEFAULT_MAX_SCORE_ELEMENTS,
@@ -522,10 +607,18 @@ def export_torch_model(
     dynamo exporter. See the module docstring for what is handled beyond a
     plain ``torch.onnx.export``.
 
+    ``dynamic_axes`` is the ONNX-style ``{input_name: {axis: dim_name}}`` (inputs
+    sharing a name share a size; the names appear as the graph's ``dim_param``s).
+    ``dynamic_shapes`` is torch.export's own spec, for full control; give one or the
+    other. If the model fixes a requested dimension (a length assert, constants built
+    from it, size-dependent control flow) torch.export quietly pins it to the example
+    size; that is detected after the export and raises ``ValueError``.
+    Module chunking needs static sizes: a module that sees a dynamic dimension is run
+    whole (with a warning) -- use ``batch_loop=True`` for a dynamic batch with
+    bounded memory.
+
     ``opset_version`` defaults to 23 (the first with the ``Attention`` op); below
-    23 attention stays decomposed and is not chunked. ``dynamic_shapes`` is
-    torch.export's spec; a model using ``torch.istft`` should keep its time axis
-    static (the frame count is baked into the overlap-add).
+    23 attention stays decomposed and is not chunked.
 
     ``batch_loop=True`` exports at batch size 1 (each example input is cut to its
     first sample) and then wraps the graph in an ONNX ``Loop`` over the batch axis
@@ -562,6 +655,18 @@ def export_torch_model(
         raise ImportError(
             "export_torch_model needs torch's dynamo ONNX exporter (torch >= 2.9)"
         ) from e
+    if dynamic_axes and dynamic_shapes is not None:
+        raise ValueError("give either dynamic_axes or dynamic_shapes, not both")
+    if dynamic_axes:
+        if batch_loop and any(
+            0 in {int(a) for a in axes} for axes in dynamic_axes.values()
+        ):
+            raise ValueError(
+                "batch_loop=True already makes axis 0 dynamic; remove axis 0 from dynamic_axes"
+            )
+        dynamic_shapes = _dynamic_shapes_from_axes(
+            dynamic_axes, list(input_names), len(example_inputs)
+        )
     registry = _build_registry(
         opset_version, attention_max_score_elements, serialize_chunks
     )
@@ -587,6 +692,8 @@ def export_torch_model(
         )
 
     proto = attach_istft_function(program.model_proto)
+    if dynamic_axes:
+        _name_dynamic_dims(proto, dynamic_axes)
     _save(proto, output_path)
 
     if simplify:

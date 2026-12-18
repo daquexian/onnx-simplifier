@@ -407,3 +407,114 @@ class _Holder(torch.nn.Module):
 
     def forward(self, x, skip):
         return self.net(x, skip, scale=2.0)
+
+
+# --- dynamic axes ---------------------------------------------------------
+
+
+def _dims(proto, name):
+    vi = next(
+        v for v in list(proto.graph.input) + list(proto.graph.output) if v.name == name
+    )
+    return [d.dim_param or d.dim_value for d in vi.type.tensor_type.shape.dim]
+
+
+def test_dynamic_batch_and_time_on_the_stft_istft_model(tmp_path):
+    torch.manual_seed(12)
+    model = _SpecModel().eval()
+    proto = _export(
+        model,
+        torch.randn(2, 400),
+        tmp_path / "m.onnx",
+        dynamic_axes={"x": {0: "batch", 1: "time"}},
+    )
+    assert _dims(proto, "x") == ["batch", "time"]  # named, not s27-style symbols
+    assert _dims(proto, "y")[0] == "batch"
+    for shape in ((1, 400), (5, 656), (3, 1000)):
+        x = torch.randn(*shape)
+        with torch.no_grad():
+            want = model(x).numpy()
+        np.testing.assert_allclose(
+            _run(tmp_path / "m.onnx", x), want, atol=2e-4, rtol=2e-4
+        )
+
+
+def test_dynamic_batch_and_sequence_on_attention(tmp_path):
+    torch.manual_seed(13)
+    model = _Attn().eval()
+    proto = _export(
+        model,
+        torch.randn(2, 12, 16),
+        tmp_path / "a.onnx",
+        dynamic_axes={"x": {0: "batch", 1: "seq"}},
+    )
+    assert (
+        _dims(proto, "x") == ["batch", "seq", 16]
+        and _ops(proto).count("Attention") == 1
+    )
+    for shape in ((1, 12, 16), (4, 20, 16)):
+        x = torch.randn(*shape)
+        with torch.no_grad():
+            want = model(x).numpy()
+        np.testing.assert_allclose(
+            _run(tmp_path / "a.onnx", x), want, atol=1e-5, rtol=1e-5
+        )
+
+
+def test_chunking_skips_dynamic_dims_with_a_warning_and_keeps_them_dynamic(tmp_path):
+    """Without this the chunk loop would pin the batch to the example size (the export
+    'succeeds', then the graph rejects any other batch)."""
+    torch.manual_seed(14)
+    net = _Net().eval()
+    with pytest.warns(UserWarning, match="NOT chunked"):
+        proto = _export(
+            net,
+            torch.randn(20, 6, 8),
+            tmp_path / "n.onnx",
+            dynamic_axes={"x": {0: "batch"}},
+            chunk_modules=["_Block"],
+            max_activation_elements=700,
+        )
+    assert _dims(proto, "x") == ["batch", 6, 8] and "IsNaN" not in _ops(proto)
+    for batch in (20, 9):
+        x = torch.randn(batch, 6, 8)
+        with torch.no_grad():
+            want = net(x).numpy()
+        np.testing.assert_allclose(
+            _run(tmp_path / "n.onnx", x), want, atol=1e-5, rtol=1e-5
+        )
+
+
+def test_a_model_that_pins_a_dimension_is_reported_not_silently_specialized(tmp_path):
+    class Fixed(torch.nn.Module):
+        def forward(self, x):
+            assert x.shape[-1] == 64, "length is part of the architecture"
+            return x * 2
+
+    with pytest.raises(ValueError, match="fixes axis 1 of input .x. .*fixed to 64"):
+        _export(
+            Fixed(),
+            torch.randn(2, 64),
+            tmp_path / "f.onnx",
+            dynamic_axes={"x": {1: "time"}},
+        )
+
+
+def test_dynamic_axes_argument_validation(tmp_path):
+    model, x = _Attn().eval(), torch.randn(2, 12, 16)
+    with pytest.raises(ValueError, match="unknown inputs"):
+        _export(model, x, tmp_path / "a.onnx", dynamic_axes={"nope": {0: "b"}})
+    with pytest.raises(ValueError, match="either dynamic_axes or dynamic_shapes"):
+        _export(
+            model,
+            x,
+            tmp_path / "b.onnx",
+            dynamic_axes={"x": {0: "b"}},
+            dynamic_shapes=({0: torch.export.Dim("b")},),
+        )
+    with pytest.raises(
+        ValueError, match="batch_loop=True already makes axis 0 dynamic"
+    ):
+        _export(
+            model, x, tmp_path / "c.onnx", dynamic_axes={"x": {0: "b"}}, batch_loop=True
+        )

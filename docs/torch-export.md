@@ -77,6 +77,32 @@ Verified on the dynamo path against torch at batch 1 and 3 (reduced DeFormer-S, 
 Samples run sequentially, so time is linear in batch (~80 s/sample here). Assumes
 every input/output carries the batch on axis 0.
 
+## Dynamic axes
+
+`export_torch_model(..., dynamic_axes={"x": {0: "batch", 1: "time"}})` (ONNX-style:
+input name -> axis -> name; inputs sharing a name share a size) makes those axes
+dynamic and names them in the graph. `dynamic_shapes=` takes torch.export's own spec
+instead. Verified on small models: the STFT/ISTFT model and attention both export
+with a dynamic batch *and* a dynamic time/sequence axis and match torch at other
+sizes (the `ISTFT` op computes its frame count from the input at run time).
+
+Things to know:
+
+* **Give the example input size >= 2 along every dynamic axis.** torch.export always
+  specializes a dimension whose example size is 0 or 1.
+* **A model can pin an axis**: a length assert, constants built from the size, or
+  size-dependent control flow make torch.export quietly specialize it to the example
+  value, and the graph then rejects every other size. This is checked after the
+  export and raises `ValueError` naming the axis, instead of handing back a graph
+  that is static in disguise. DeFormer's time axis is such a case by design
+  (`segment_samples` "fixes the latent grid"): only its batch can be dynamic.
+* **Module chunking needs static sizes.** A module that sees a dynamic dimension is
+  run whole, with a warning (22 modules for a DeFormer-S with a dynamic batch), so a
+  dynamic batch through `dynamic_axes` gives up the memory bound -- fine for small
+  models, an OOM at DeFormer's real size. Use **`batch_loop=True`** for a dynamic
+  batch that keeps chunking and batch-1 memory (it is the default recommendation
+  for DeFormer); `dynamic_axes` for axis 0 is rejected together with it.
+
 ## The real segment length (4 s) -- known limit
 
 All numbers above are for a 1 s segment, which is *not* what DeFormer's pretrained
