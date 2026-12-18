@@ -1,8 +1,9 @@
-"""Tests for ``onnxsim.export_torch`` -- the model-agnostic PyTorch -> ONNX
-export (complex STFT lowering, ``Attention`` op, bounded activations).
+"""Tests for ``onnxsim.export_torch`` -- the model-agnostic dynamo export
+(native STFT + registered ``aten.istft`` / SDPA translations, opset-23
+``Attention`` with bounded scores, chunked modules).
 
-Every numeric claim is checked against PyTorch's own complex implementation
-and, for exported graphs, against onnxruntime. Tiny random models only.
+Every numeric claim is checked against PyTorch's own implementation and, for
+exported graphs, against onnxruntime. Tiny random models only.
 """
 
 import numpy as np
@@ -11,90 +12,50 @@ import pytest
 torch = pytest.importorskip("torch")
 ort = pytest.importorskip("onnxruntime")
 onnx = pytest.importorskip("onnx")
+pytest.importorskip("onnxscript")
 
 from onnxsim import export_torch as et  # noqa: E402
 
-# --- RealComplex vs native complex ---------------------------------------
+COMPLEX_TYPES = {onnx.TensorProto.COMPLEX64, onnx.TensorProto.COMPLEX128}
 
 
-def _rc(z):
-    return et.RealComplex(torch.view_as_real(z))
+def _export(model, x, path, **kwargs):
+    kwargs.setdefault("input_names", ["x"])
+    kwargs.setdefault("output_names", ["y"])
+    kwargs.setdefault("simplify", False)
+    et.export_torch_model(model, (x,), str(path), **kwargs)
+    return onnx.load(str(path))
 
 
-def _same(rc, z):
-    torch.testing.assert_close(
-        torch.view_as_complex(rc.pair.contiguous()), z, atol=1e-5, rtol=1e-5
-    )
+def _run(path, x):
+    sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    return sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
 
 
-def test_real_complex_arithmetic_matches_native():
-    torch.manual_seed(0)
-    a = torch.randn(3, 4, dtype=torch.complex64)
-    b = torch.randn(3, 4, dtype=torch.complex64)
-    r = torch.randn(3, 4)
-    x, y = _rc(a), _rc(b)
-    _same(x + y, a + b)
-    _same(x - y, a - b)
-    _same(x * y, a * b)
-    _same(x * r, a * r)
-    _same(r * x, r * a)
-    _same(x + 2.0, a + 2.0)
-    _same(-x, -a)
-    _same(x / 2.0, a / 2.0)
-    _same(x.conj(), a.conj())
-    torch.testing.assert_close(x.abs(), a.abs())
-    torch.testing.assert_close(x.angle(), a.angle())
-    torch.testing.assert_close(x.real, a.real)
-    torch.testing.assert_close(x.imag, a.imag)
+def _ops(proto):
+    return [n.op_type for n in proto.graph.node]
 
 
-def test_real_complex_shape_ops_match_native():
-    torch.manual_seed(1)
-    a = torch.randn(2, 3, 4, dtype=torch.complex64)
-    x = _rc(a)
-    assert x.shape == a.shape and x.dim() == 3 and x.size(-1) == 4
-    _same(x[0], a[0])
-    _same(x[:, 1:], a[:, 1:])
-    _same(x[..., 0], a[..., 0])
-    _same(x.permute(2, 0, 1), a.permute(2, 0, 1))
-    _same(x.transpose(-1, 0), a.transpose(-1, 0))
-    _same(x.reshape(6, 4), a.reshape(6, 4))
-    _same(x.unsqueeze(-1), a.unsqueeze(-1))
-    _same(x.unsqueeze(0), a.unsqueeze(0))
-    _same(x.squeeze(0) if a.shape[0] == 1 else x.unsqueeze(0).squeeze(0), a)
-    with pytest.raises(NotImplementedError, match="view_as_real"):
-        x.cumsum(0)
-
-
-# --- lower_complex_stft ---------------------------------------------------
-
-
-def test_context_patches_and_restores_torch():
-    before = (torch.stft, torch.istft, torch.view_as_real, torch.abs, torch.Tensor.stft)
-    with et.lower_complex_stft():
-        assert torch.stft is not before[0]
-        z = torch.stft(torch.randn(256), 64, 16, return_complex=True)
-        assert isinstance(z, et.RealComplex)
-    assert (
-        torch.stft,
-        torch.istft,
-        torch.view_as_real,
-        torch.abs,
-        torch.Tensor.stft,
-    ) == before
-    assert torch.stft(torch.randn(256), 64, 16, return_complex=True).is_complex()
+# --- stft / istft ---------------------------------------------------------
 
 
 class _SpecModel(torch.nn.Module):
     """stft -> learned complex mask (a real conv over the (re, im) pair) ->
-    optional magnitude path -> istft, written with ordinary complex torch."""
+    istft, written with ordinary complex torch."""
 
     def __init__(
-        self, n_fft=64, hop=16, win_length=None, window="hann", center=True, length=None
+        self,
+        n_fft=64,
+        hop=16,
+        win_length=None,
+        window="hann",
+        center=True,
+        length=None,
+        normalized=True,
     ):
         super().__init__()
         self.n_fft, self.hop, self.win_length = n_fft, hop, win_length
-        self.center, self.length = center, length
+        self.center, self.length, self.normalized = center, length, normalized
         wl = win_length or n_fft
         self.register_buffer(
             "window", torch.hann_window(wl) if window == "hann" else torch.ones(wl)
@@ -109,7 +70,7 @@ class _SpecModel(torch.nn.Module):
             self.win_length,
             self.window,
             center=self.center,
-            normalized=True,
+            normalized=self.normalized,
             return_complex=True,
         )
         pair = torch.view_as_real(z).permute(0, 3, 1, 2)  # [B, 2, F, T]
@@ -123,7 +84,7 @@ class _SpecModel(torch.nn.Module):
             self.win_length,
             self.window,
             center=self.center,
-            normalized=True,
+            normalized=self.normalized,
             length=self.length,
         )
 
@@ -136,76 +97,147 @@ class _SpecModel(torch.nn.Module):
         {"win_length": 48},
         {"hop": 32},
         {"n_fft": 32, "hop": 8},
+        {"normalized": False},
+        {"length": 380},
+        {"center": False, "window": "ones"},
     ],
+    ids=lambda kw: ",".join(f"{k}={v}" for k, v in kw.items()) or "default",
 )
-def test_lowered_model_matches_native_complex(kw, tmp_path):
+def test_stft_model_exports_with_native_stft_and_istft_op(kw, tmp_path):
     torch.manual_seed(2)
     model = _SpecModel(**kw).eval()
     x = torch.randn(2, 400)
     with torch.no_grad():
-        want = model(x)  # native complex path
-        with et.lower_complex_stft():
-            got = model(x)
-    torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
+        want = model(x).numpy()  # native complex path
+    path = tmp_path / "m.onnx"
+    proto = _export(model, x, path)
 
-    path = str(tmp_path / "m.onnx")
-    et.export_torch_model(
-        model, (x,), path, input_names=["x"], output_names=["y"], simplify=False
-    )
-    proto = onnx.load(path)
-    complex_types = {onnx.TensorProto.COMPLEX64, onnx.TensorProto.COMPLEX128}
+    ops = _ops(proto)
+    assert ops.count("STFT") == 1  # torch's own translation: no DFT basis constant
+    assert ops.count("ISTFT") == 1  # ours, for aten.istft
+    assert [f.name for f in proto.functions] == ["ISTFT"]
     assert not any(
-        v.type.tensor_type.elem_type in complex_types
+        v.type.tensor_type.elem_type in COMPLEX_TYPES
         for v in list(proto.graph.value_info) + list(proto.graph.output)
     )
-    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    (out,) = sess.run(None, {"x": x.numpy()})
-    np.testing.assert_allclose(out, want.numpy(), atol=2e-4, rtol=2e-4)
+    np.testing.assert_allclose(_run(path, x), want, atol=2e-4, rtol=2e-4)
 
 
-def test_length_and_uncentered_and_1d():
+def test_istft_without_a_window_and_unbatched_input(tmp_path):
+    class M(torch.nn.Module):
+        def forward(self, x):
+            z = torch.stft(
+                x, 64, 16, window=torch.ones(64), return_complex=True
+            )  # [F, T] for a 1-D x
+            return torch.istft(z, 64, 16)  # window=None -> rectangular
+
     torch.manual_seed(3)
-    # center=False needs a rectangular window: torch itself rejects Hann there (NOLA)
-    for kw in ({"length": 380}, {"center": False, "window": "ones"}):
-        model = _SpecModel(**kw).eval()
-        x = torch.randn(2, 400)
-        with torch.no_grad():
-            want = model(x)
-            with et.lower_complex_stft():
-                got = model(x)
-        torch.testing.assert_close(got, want, atol=2e-4, rtol=2e-4)
-    # 1-D input / 2-D (unbatched) spectrogram, as torch allows
     x = torch.randn(400)
-    with et.lower_complex_stft():
-        z = torch.stft(x, 64, 16, window=torch.hann_window(64), return_complex=True)
-        y = torch.istft(z, 64, 16, window=torch.hann_window(64))
-    zr = torch.stft(x, 64, 16, window=torch.hann_window(64), return_complex=True)
-    yr = torch.istft(zr, 64, 16, window=torch.hann_window(64))
-    torch.testing.assert_close(y, yr, atol=2e-4, rtol=2e-4)
-
-
-def test_istft_op_with_window_exports_and_runs(tmp_path):
-    torch.manual_seed(4)
-    model = _SpecModel().eval()  # hann window
-    x = torch.randn(2, 400)
     with torch.no_grad():
-        want = model(x)
-    path = str(tmp_path / "op.onnx")
-    et.export_torch_model(
-        model,
-        (x,),
-        path,
-        input_names=["x"],
-        output_names=["y"],
-        istft_op=True,
-        simplify=False,
+        want = M()(x).numpy()
+    path = tmp_path / "m.onnx"
+    _export(M(), x, path)
+    np.testing.assert_allclose(_run(path, x), want, atol=2e-4, rtol=2e-4)
+
+
+def test_istft_length_longer_than_the_transform_is_rejected(tmp_path):
+    class M(torch.nn.Module):
+        def forward(self, x):
+            z = torch.stft(x, 64, 16, window=torch.ones(64), return_complex=True)
+            return torch.istft(z, 64, 16, window=torch.ones(64), length=2000)
+
+    with pytest.raises(Exception, match="longer than"):
+        _export(M(), torch.randn(2, 400), tmp_path / "m.onnx")
+
+
+def test_attach_istft_function_is_idempotent_and_follows_the_model_opset(tmp_path):
+    proto = _export(_SpecModel().eval(), torch.randn(2, 400), tmp_path / "m.onnx")
+    again = et.attach_istft_function(proto)
+    assert [f.name for f in again.functions] == ["ISTFT"]
+    model_opset = [o.version for o in proto.opset_import if o.domain == ""][0]
+    fn_opset = [o.version for o in proto.functions[0].opset_import if o.domain == ""][0]
+    assert fn_opset == model_opset == 23
+    # a model without the op is returned untouched
+    plain = onnx.parser.parse_model(
+        '<ir_version: 8, opset_import: ["" : 17]> g (float[2] X) => (float[2] Y) { Y = Neg(X) }'
     )
-    proto = onnx.load(path)
-    assert [n.op_type for n in proto.graph.node].count("ISTFT") == 1
-    assert [f.name for f in proto.functions] == ["ISTFT"]
-    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    (out,) = sess.run(None, {"x": x.numpy()})
-    np.testing.assert_allclose(out, want.numpy(), atol=2e-4, rtol=2e-4)
+    assert not et.attach_istft_function(plain).functions
+
+
+# --- scaled_dot_product_attention ----------------------------------------
+
+
+class _Attn(torch.nn.Module):
+    def __init__(self, causal=False, masked=False):
+        super().__init__()
+        self.qkv = torch.nn.Linear(16, 48)
+        self.causal, self.masked = causal, masked
+
+    def forward(self, x):
+        b, seq, _ = x.shape
+        q, k, v = self.qkv(x).view(b, seq, 3, 4, 4).permute(2, 0, 3, 1, 4)
+        mask = torch.zeros(seq, seq) if self.masked else None
+        return torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, is_causal=self.causal
+        )
+
+
+def test_sdpa_is_the_native_attention_op(tmp_path):
+    torch.manual_seed(0)
+    model, x = _Attn().eval(), torch.randn(2, 12, 16)
+    with torch.no_grad():
+        want = model(x).numpy()
+    proto = _export(model, x, tmp_path / "a.onnx")
+    assert _ops(proto).count("Attention") == 1 and "Softmax" not in _ops(proto)
+    assert [o.version for o in proto.opset_import if o.domain == ""] == [23]
+    np.testing.assert_allclose(_run(tmp_path / "a.onnx", x), want, atol=1e-5, rtol=1e-5)
+
+
+def test_large_scores_are_split_along_the_query_axis_and_identical(tmp_path):
+    torch.manual_seed(1)
+    model, x = _Attn().eval(), torch.randn(2, 12, 16)
+    with torch.no_grad():
+        want = model(x).numpy()
+    # scores = 2*4*12*12 = 1152; budget 400 -> chunk = 400 // (2*4*12) = 4 rows
+    proto = _export(model, x, tmp_path / "c.onnx", attention_max_score_elements=400)
+    assert _ops(proto).count("Attention") == 3
+    assert _ops(proto).count("IsNaN") == 2  # chunks chained, not breadth-first
+    np.testing.assert_allclose(_run(tmp_path / "c.onnx", x), want, atol=1e-5, rtol=1e-5)
+    # None disables the split; serialize_chunks=False drops the ordering edges.
+    one = _export(model, x, tmp_path / "n.onnx", attention_max_score_elements=None)
+    assert _ops(one).count("Attention") == 1
+    free = _export(
+        model,
+        x,
+        tmp_path / "f.onnx",
+        attention_max_score_elements=400,
+        serialize_chunks=False,
+    )
+    assert _ops(free).count("Attention") == 3 and "IsNaN" not in _ops(free)
+
+
+def test_causal_and_masked_calls_are_never_split_and_stay_correct(tmp_path):
+    torch.manual_seed(2)
+    for tag, model in (("causal", _Attn(causal=True)), ("masked", _Attn(masked=True))):
+        model.eval()
+        x = torch.randn(2, 12, 16)
+        with torch.no_grad():
+            want = model(x).numpy()
+        proto = _export(
+            model, x, tmp_path / f"{tag}.onnx", attention_max_score_elements=400
+        )
+        assert _ops(proto).count("Attention") == 1, tag
+        np.testing.assert_allclose(
+            _run(tmp_path / f"{tag}.onnx", x), want, atol=1e-5, rtol=1e-5
+        )
+
+
+def test_below_opset_23_attention_stays_decomposed(tmp_path):
+    model, x = _Attn().eval(), torch.randn(2, 12, 16)
+    proto = _export(model, x, tmp_path / "a.onnx", opset_version=20)
+    assert "Attention" not in _ops(proto) and "Softmax" in _ops(proto)
+    with pytest.raises(ValueError, match="opset_version"):
+        _export(model, x, tmp_path / "b.onnx", opset_version=17)
 
 
 # --- chunk_module_batches -------------------------------------------------
@@ -257,7 +289,6 @@ def test_chunking_is_exact_and_bounded_and_restored():
         del net.a.ff.forward
     torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-6)
     assert "forward" not in net.a.__dict__ and "forward" not in net.b.__dict__
-    assert net.a.ff.forward.__func__ is type(net.a.ff).forward or True
 
 
 def test_position_wise_selector_and_no_chunk_when_small():
@@ -269,67 +300,7 @@ def test_position_wise_selector_and_no_chunk_when_small():
             assert torch.allclose(net(x), _Net.forward(net, x))
 
 
-def test_chunking_export_matches_and_splits_graph(tmp_path):
-    torch.manual_seed(6)
-    net = _Net().eval()
-    x = torch.randn(20, 6, 8)
-    with torch.no_grad():
-        want = net(x).numpy()
-    plain = str(tmp_path / "plain.onnx")
-    chunked = str(tmp_path / "chunked.onnx")
-    et.export_torch_model(net, (x,), plain, lower_stft=False, simplify=False)
-    et.export_torch_model(
-        net,
-        (x,),
-        chunked,
-        lower_stft=False,
-        simplify=False,
-        chunk_modules=["_Block"],
-        max_activation_elements=700,
-    )
-    n_plain = len(onnx.load(plain).graph.node)
-    n_chunked = len(onnx.load(chunked).graph.node)
-    assert n_chunked > n_plain
-    for path in (plain, chunked):
-        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-        (out,) = sess.run(None, {"input": x.numpy()})
-        np.testing.assert_allclose(out, want, atol=1e-5, rtol=1e-5)
-
-
-def test_export_torch_model_attention_op_end_to_end(tmp_path):
-    class A(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.qkv = torch.nn.Linear(16, 48)
-
-        def forward(self, x):
-            b, seq, _ = x.shape
-            q, k, v = self.qkv(x).view(b, seq, 3, 4, 4).permute(2, 0, 3, 1, 4)
-            return torch.nn.functional.scaled_dot_product_attention(q, k, v)
-
-    torch.manual_seed(7)
-    m, x = A().eval(), torch.randn(2, 12, 16)
-    with torch.no_grad():
-        want = m(x).numpy()
-    path = str(tmp_path / "a.onnx")
-    et.export_torch_model(
-        m,
-        (x,),
-        path,
-        lower_stft=False,
-        attention_op=True,
-        attention_max_score_elements=400,
-        simplify=False,
-    )
-    proto = onnx.load(path)
-    assert [n.op_type for n in proto.graph.node].count("Attention") == 3
-    assert [o.version for o in proto.opset_import if o.domain == ""] == [23]
-    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-    (out,) = sess.run(None, {"input": x.numpy()})
-    np.testing.assert_allclose(out, want, atol=1e-5, rtol=1e-5)
-
-
-def test_auto_dim_chunks_position_wise_module_with_unit_batch():
+def test_auto_dim_chunks_a_position_wise_module_with_a_unit_batch():
     """An MLP whose leading dim is 1 (DeFormer's bottleneck: [1, K, Fr, T, C])
     must still be chunked -- along its largest token axis."""
     torch.manual_seed(8)
@@ -347,9 +318,8 @@ def test_auto_dim_chunks_position_wise_module_with_unit_batch():
             got = net(x)
         del net.a.ff.forward
     torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-6)
-    # per-item = 3*8/..: sliced along dim 2 (the 40-long axis), never dim 0
     assert all(s[0] == 1 and s[1] == 3 and s[2] < 40 for s in seen)
-    # dim 0 (the default) cannot split a unit batch: no chunking, full tensor seen
+    # dim 0 (the default) cannot split a unit batch: the full tensor is seen
     seen.clear()
     with et.chunk_module_batches(net, ["_Block"], max_elements=700):
         net.a.ff.forward = lambda t, f=net.a.ff.forward: (
@@ -362,34 +332,19 @@ def test_auto_dim_chunks_position_wise_module_with_unit_batch():
     assert seen[0][2] == 40
 
 
-def test_serialized_chunks_survive_in_exported_graph(tmp_path):
+def test_chunked_export_matches_and_keeps_its_ordering_edges(tmp_path):
+    torch.manual_seed(6)
     net = _Net().eval()
     x = torch.randn(20, 6, 8)
-    on, off = str(tmp_path / "on.onnx"), str(tmp_path / "off.onnx")
-    et.export_torch_model(
-        net,
-        (x,),
-        on,
-        lower_stft=False,
-        simplify=False,
-        chunk_modules=["_Block"],
-        max_activation_elements=700,
-    )
-    et.export_torch_model(
-        net,
-        (x,),
-        off,
-        lower_stft=False,
-        simplify=False,
-        chunk_modules=["_Block"],
-        max_activation_elements=700,
-        serialize_chunks=False,
-    )
-    n_on = [n.op_type for n in onnx.load(on).graph.node]
-    n_off = [n.op_type for n in onnx.load(off).graph.node]
-    assert n_on.count("IsNaN") > 0 and n_off.count("IsNaN") == 0
-    sess = ort.InferenceSession(on, providers=["CPUExecutionProvider"])
     with torch.no_grad():
         want = net(x).numpy()
-    (out,) = sess.run(None, {"input": x.numpy()})
-    np.testing.assert_allclose(out, want, atol=1e-5, rtol=1e-5)
+    plain = _export(net, x, tmp_path / "plain.onnx")
+    kw = {"chunk_modules": ["_Block"], "max_activation_elements": 700}
+    on = _export(net, x, tmp_path / "on.onnx", **kw)
+    off = _export(net, x, tmp_path / "off.onnx", serialize_chunks=False, **kw)
+    assert len(on.graph.node) > len(plain.graph.node)
+    assert _ops(on).count("IsNaN") > 0 and _ops(off).count("IsNaN") == 0
+    for name in ("plain", "on", "off"):
+        np.testing.assert_allclose(
+            _run(tmp_path / f"{name}.onnx", x), want, atol=1e-5, rtol=1e-5
+        )

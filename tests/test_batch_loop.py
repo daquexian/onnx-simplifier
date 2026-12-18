@@ -116,7 +116,6 @@ def test_export_torch_model_batch_loop_end_to_end(tmp_path):
         path,
         input_names=["x"],
         output_names=["y"],
-        lower_stft=False,
         simplify=False,
         batch_loop=True,
     )

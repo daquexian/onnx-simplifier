@@ -62,12 +62,6 @@ from onnxsim.calibration_pick import (
     worst_output_sqnr,
 )
 from onnxsim.compile_training import TrainingLoop, compile_training_loop
-from onnxsim.complex_lowering import (
-    attach_istft_function,
-    patch_packed_stft,
-    real_istft,
-    real_stft,
-)
 from onnxsim.d2quant import apply_dac, apply_dsq
 from onnxsim.daq import apply_daq
 from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_fp8
@@ -87,9 +81,9 @@ from onnxsim.embedding_quantization import (
     quantize_embedding_int8,
 )
 from onnxsim.export_torch import (
+    attach_istft_function,
     chunk_module_batches,
     export_torch_model,
-    lower_complex_stft,
 )
 from onnxsim.finetune import apply_pruning_finetune
 from onnxsim.flexround import apply_flexround
@@ -858,11 +852,7 @@ __all__ = [
     "chunk_module_batches",
     "export_torch_model",
     "wrap_in_batch_loop",
-    "lower_complex_stft",
     "export_diffusion_model",
-    "patch_packed_stft",
-    "real_istft",
-    "real_stft",
     "export_detectron_model",
     "export_sam2_model",
     "export_drivetransformer_model",
