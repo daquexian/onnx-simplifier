@@ -76,10 +76,4 @@ Notes
   Outputs match the static batch-2 export to 4e-7. Samples run sequentially, so
   wall time is linear in batch (~80 s/sample here), as it is without the loop on
   this CPU. Assumes every input/output carries the batch on axis 0.
-- Simplifying a finely chunked graph: the released onnxsim 0.8.1 wheel runs
-  out of memory (and can segfault under an address-space limit) in *constant
-  folding* on the 25k-node default export; `simplify_kwargs={"skip_constant_folding":
-  True}` simplifies it in ~4 s / 2 GB (25,070 -> 11,258 nodes) with all
-  ordering edges intact. Not tried with this branch's own `simplify` (its C++
-  extension is not built in the dev container).
 - `ISTFT` has no `length` argument; slice the output afterwards.
