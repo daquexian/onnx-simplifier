@@ -45,15 +45,32 @@ def _torch():
     return torch
 
 
-def _window_or_ones(window, n_fft, torch):
+def prep_window(window, n_fft, win_length=None):
+    """``torch.stft``'s window convention as a float64 NumPy array: a
+    ``win_length`` window (ones if ``window`` is None) zero-padded on both
+    sides, centred, to ``n_fft``.
+
+    NumPy on purpose: the window is inference-time data, and everything derived
+    from it (the DFT basis, the overlap-add envelope) must reach the exporter as
+    a plain constant. Torch ops on it would be recorded in the trace and give
+    the Conv kernel a computed value of "unknown shape".
+    """
+    import numpy as np
+
+    if win_length is None:
+        win_length = n_fft if window is None else window.shape[-1]
+    if win_length > n_fft:
+        raise ValueError(f"win_length ({win_length}) must be <= n_fft ({n_fft})")
     if window is None:
-        return torch.ones(n_fft, dtype=torch.float64)
-    window = window.detach().to(torch.float64)
-    if window.shape != (n_fft,):
-        raise ValueError(
-            f"window must have shape ({n_fft},), got {tuple(window.shape)}"
-        )
-    return window
+        w = np.ones(win_length, dtype=np.float64)
+    elif hasattr(window, "detach"):
+        w = window.detach().cpu().double().numpy().copy()
+    else:
+        w = np.asarray(window, dtype=np.float64)
+    if w.shape != (win_length,):
+        raise ValueError(f"window must have shape ({win_length},), got {tuple(w.shape)}")
+    left = (n_fft - win_length) // 2
+    return np.pad(w, (left, n_fft - win_length - left))
 
 
 def dft_bases(n_fft: int, window=None, normalized: bool = False):
@@ -71,28 +88,30 @@ def dft_bases(n_fft: int, window=None, normalized: bool = False):
     ``normalized=True`` mirrors torch's ``normalized`` flag: the forward
     transform is scaled by ``n_fft ** -0.5`` and the inverse by ``n_fft ** 0.5``.
     """
+    import numpy as np
+
     torch = _torch()
-    w = _window_or_ones(window, n_fft, torch)
+    w = prep_window(window, n_fft)
     n_freq = n_fft // 2 + 1
-    k = torch.arange(n_freq, dtype=torch.float64)[:, None]
-    n = torch.arange(n_fft, dtype=torch.float64)[None, :]
+    k = np.arange(n_freq, dtype=np.float64)[:, None]
+    n = np.arange(n_fft, dtype=np.float64)[None, :]
     # Reduce k*n mod n_fft before multiplying by 2*pi: keeps the phase exact
     # enough in float64 that the float32 cast is the only rounding.
-    theta = 2.0 * math.pi * ((k * n) % n_fft) / n_fft
-    cos, sin = torch.cos(theta), torch.sin(theta)
+    theta = 2.0 * np.pi * ((k * n) % n_fft) / n_fft
+    cos, sin = np.cos(theta), np.sin(theta)
 
     fwd_scale = n_fft**-0.5 if normalized else 1.0
-    analysis = torch.cat([cos * w, -sin * w], dim=0) * fwd_scale
+    analysis = np.concatenate([cos * w, -sin * w], axis=0) * fwd_scale
 
-    c = torch.full((n_freq, 1), 2.0, dtype=torch.float64)
+    c = np.full((n_freq, 1), 2.0)
     c[0] = 1.0
     if n_fft % 2 == 0:
         c[-1] = 1.0
     inv_scale = (n_fft**0.5 if normalized else 1.0) / n_fft
-    synthesis = torch.cat([cos * w * c, -sin * w * c], dim=0) * inv_scale
+    synthesis = np.concatenate([cos * w * c, -sin * w * c], axis=0) * inv_scale
     return (
-        analysis.to(torch.float32)[:, None, :],
-        synthesis.to(torch.float32)[:, None, :],
+        torch.from_numpy(analysis.astype(np.float32)[:, None, :]),
+        torch.from_numpy(synthesis.astype(np.float32)[:, None, :]),
     )
 
 
@@ -104,13 +123,21 @@ def real_stft(
     normalized: bool = False,
     center: bool = True,
     pad_mode: str = "reflect",
+    win_length: Optional[int] = None,
 ):
     """``view_as_real(torch.stft(x, ..., return_complex=True))`` without any
-    complex tensor. ``x`` is ``[N, L]``; the result is ``[N, F, T, 2]``."""
+    complex tensor. ``x`` is ``[N, L]`` (or ``[L]``); the result is
+    ``[N, F, T, 2]`` (``[F, T, 2]`` for a 1-D input)."""
     torch = _torch()
     F = torch.nn.functional
+    if x.dim() == 1:
+        return real_stft(
+            x.unsqueeze(0), n_fft, hop_length, window, normalized, center,
+            pad_mode, win_length,
+        ).squeeze(0)
     if x.dim() != 2:
-        raise ValueError(f"x must be [N, L], got shape {tuple(x.shape)}")
+        raise ValueError(f"x must be [N, L] or [L], got shape {tuple(x.shape)}")
+    window = prep_window(window, n_fft, win_length)
     analysis, _ = dft_bases(n_fft, window, normalized)
     analysis = analysis.to(device=x.device, dtype=x.dtype)
     x = x.unsqueeze(1)
@@ -130,13 +157,39 @@ def real_istft(
     normalized: bool = False,
     center: bool = True,
     length: Optional[int] = None,
+    win_length: Optional[int] = None,
+    use_op: bool = False,
 ):
     """``torch.istft(view_as_complex(spec), ...)`` without any complex tensor.
-    ``spec`` is ``[N, F, T, 2]``; the result is ``[N, L]``."""
+    ``spec`` is ``[N, F, T, 2]`` (or ``[F, T, 2]``); the result is ``[N, L]``
+    (``[L]``). ``use_op=True`` emits a single ``ai.onnxsim::ISTFT`` node when
+    exported (see :func:`attach_istft_function`) instead of the decomposed
+    ops."""
     torch = _torch()
     F = torch.nn.functional
+    if spec.dim() == 3:
+        return real_istft(
+            spec.unsqueeze(0), n_fft, hop_length, window, normalized, center,
+            length, win_length, use_op,
+        ).squeeze(0)
     if spec.dim() != 4 or spec.shape[-1] != 2:
         raise ValueError(f"spec must be [N, F, T, 2], got {tuple(spec.shape)}")
+    window = prep_window(window, n_fft, win_length)
+    if use_op:
+        t = spec.shape[2]
+        op_len = n_fft + hop_length * (t - 1) - (2 * (n_fft // 2) if center else 0)
+        if length is None or length <= op_len:
+            y = _istft_op().apply(
+                spec.contiguous(),
+                torch.from_numpy(window.astype("float32")).to(
+                    device=spec.device, dtype=spec.dtype
+                ),
+                n_fft,
+                hop_length,
+                normalized,
+                center,
+            )
+            return y if length is None else y[..., :length]
     _, synthesis = dft_bases(n_fft, window, normalized)
     synthesis = synthesis.to(device=spec.device, dtype=spec.dtype)
     n, n_freq, t, _ = spec.shape
@@ -146,10 +199,10 @@ def real_istft(
 
     # Window envelope sum_t w^2[. - t*hop], built from constants only so it
     # folds away when T is static. Same quantity torch.istft divides by.
-    w = _window_or_ones(window, n_fft, torch).to(device=spec.device, dtype=spec.dtype)
+    w2 = torch.from_numpy((window * window).astype("float32").reshape(1, 1, n_fft))
     env = F.conv_transpose1d(
         torch.ones(1, 1, t, dtype=spec.dtype, device=spec.device),
-        (w * w).reshape(1, 1, n_fft),
+        w2.to(device=spec.device, dtype=spec.dtype),
         stride=hop_length,
     )
     y = y / env
@@ -195,16 +248,11 @@ def packed_istft(
 ):
     """Packed spectrogram ``[N, 2C, F, T]`` -> ``[n_rows, N // n_rows, C, L]``
     (the same output layout as ``DeFormer._istft``). ``use_op=True`` exports
-    the inverse as a single ``ai.onnxsim::ISTFT`` node (rectangular window
-    only) instead of the decomposed ops."""
+    the inverse as a single ``ai.onnxsim::ISTFT`` node instead of the
+    decomposed ops."""
     f, t = spec.shape[-2:]
     spec = spec.reshape(-1, 2, f, t).permute(0, 2, 3, 1)  # [N*C, F, T, 2]
-    if use_op:
-        if window is not None:
-            raise ValueError("use_op=True supports the rectangular window only")
-        wav = _istft_op().apply(spec.contiguous(), n_fft, hop_length, normalized, True)
-    else:
-        wav = real_istft(spec, n_fft, hop_length, window, normalized)
+    wav = real_istft(spec, n_fft, hop_length, window, normalized, use_op=use_op)
     return wav.reshape(n_rows, -1, channels, wav.shape[-1])
 
 
@@ -221,16 +269,17 @@ def _istft_op():
 
         class ISTFTOp(torch.autograd.Function):
             @staticmethod
-            def forward(ctx, spec, n_fft, hop_length, normalized, center):
+            def forward(ctx, spec, window, n_fft, hop_length, normalized, center):
                 return real_istft(
-                    spec, n_fft, hop_length, None, bool(normalized), bool(center)
+                    spec, n_fft, hop_length, window, bool(normalized), bool(center)
                 )
 
             @staticmethod
-            def symbolic(g, spec, n_fft, hop_length, normalized, center):
+            def symbolic(g, spec, window, n_fft, hop_length, normalized, center):
                 return g.op(
                     "ai.onnxsim::ISTFT",
                     spec,
+                    window,
                     n_fft_i=int(n_fft),
                     hop_length_i=int(hop_length),
                     normalized_i=int(normalized),
@@ -254,7 +303,13 @@ def attach_istft_function(model):
     if not any(o.domain == _f.DOMAIN for o in model.opset_import):
         model.opset_import.append(helper.make_opsetid(_f.DOMAIN, 1))
     if not any(fn.name == "ISTFT" and fn.domain == _f.DOMAIN for fn in model.functions):
-        model.functions.append(_f.istft_function(has_window=False))
+        model_opset = next(
+            (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")),
+            _f.OPSET,
+        )
+        model.functions.append(
+            _f.istft_function(has_window=True, opset=max(_f.OPSET, model_opset))
+        )
     return model
 
 
@@ -294,33 +349,32 @@ def export_deformer_onnx(
     simplify: bool = True,
     istft_op: bool = False,
     attention_op: bool = False,
-    attention_max_score_elements: Optional[int] = 1 << 27,
+    attention_max_score_elements: Optional[int] = 1 << 25,
+    chunk_memory: bool = True,
+    max_activation_elements: Optional[int] = 1 << 25,
+    simplifier=None,
     simplify_kwargs: Optional[dict] = None,
 ):
     """Export a loaded ``deformer.DeFormer`` to a complex-free ONNX file.
 
-    ``model`` comes from ``deformer.load_model(ckpt, device="cpu")``. The
-    STFT/iSTFT are lowered with :func:`patch_packed_stft`, so the whole
-    separation network -- waveform in, stems out -- is one ONNX graph with
-    fixed input ``mix [1, C, segment_samples]`` and output
+    A thin wrapper over :func:`onnxsim.export_torch_model` -- see it (and
+    ``docs/complex-lowering.md``) for what each option does. ``model`` comes
+    from ``deformer.load_model(ckpt, device="cpu")`` and is exported unmodified:
+    the STFT/iSTFT are lowered by patching ``torch`` for the duration of the
+    export, so the whole separation network -- waveform in, stems out -- is one
+    ONNX graph with fixed input ``mix [1, C, segment_samples]`` and output
     ``stems [1, K, C, segment_samples]``. Chunking / overlap-add stays in the
-    caller (``deformer.Separator``), as it does in PyTorch.
+    caller (``deformer.Separator``), as in PyTorch.
 
-    With ``simplify=True`` the exported file is rewritten in place by
-    :func:`onnxsim.simplify`. ``istft_op=True`` emits the inverse STFT as
-    ``ai.onnxsim::ISTFT`` nodes and embeds the function body that lets any
-    runtime execute them. ``attention_op=True`` exports every 4-D
-    ``scaled_dot_product_attention`` as one opset-23 ``Attention`` node (see
-    :mod:`onnxsim.sdpa_export`) instead of materialising the full score
-    matrix (calls bigger than ``attention_max_score_elements`` are split
-    along the query axis, bounding peak memory on any runtime; ``None``
-    disables the split); the model is exported at opset 20 (the TorchScript exporter's
-    ceiling) and then converted to opset 23. Returns the path.
+    ``chunk_memory=True`` evaluates DeFormer's ``ResidualAttention`` blocks in
+    slices along their batch axis (sequences are independent) and its
+    position-wise ``ResidualMLP`` blocks along their largest token axis,
+    bounding each block's widest activation to ``max_activation_elements``
+    floats. Both are exact.
     """
-    import contextlib
-
     torch = _torch()
-    patch_packed_stft(model, istft_op=istft_op)
+    from onnxsim.export_torch import export_torch_model
+
     model = model.eval().float().cpu()
     cfg = model.cfg
     dummy = torch.zeros(1, cfg.audio_channels, cfg.segment_samples)
@@ -333,41 +387,22 @@ def export_deformer_onnx(
         def forward(self, mix):
             return self.inner(mix)  # additivity_mask=None -> stems only
 
-    if attention_op:
-        from onnxsim import sdpa_export
-
-        attn_ctx = sdpa_export.sdpa_as_onnx_attention(
-            attention_max_score_elements
-        )
-        opset_version = min(opset_version, 20)
-    else:
-        attn_ctx = contextlib.nullcontext()
-    with torch.no_grad(), attn_ctx:
-        torch.onnx.export(
-            _Wrapper(model),
-            (dummy,),
-            output_path,
-            input_names=["mix"],
-            output_names=["stems"],
-            opset_version=opset_version,
-            dynamo=False,
-        )
-    if istft_op or attention_op:
-        import onnx
-
-        proto = onnx.load(output_path)
-        if istft_op:
-            proto = attach_istft_function(proto)
-        if attention_op:
-            proto = sdpa_export.upgrade_to_attention_opset(proto)
-        onnx.save(proto, output_path)
-    if simplify:
-        import onnx
-
-        from onnxsim.onnx_simplifier import simplify as _simplify
-
-        simplified, ok = _simplify(onnx.load(output_path), **(simplify_kwargs or {}))
-        if not ok:
-            raise RuntimeError("onnxsim could not validate the simplified model")
-        onnx.save(simplified, output_path)
-    return output_path
+    return export_torch_model(
+        _Wrapper(model),
+        (dummy,),
+        output_path,
+        input_names=["mix"],
+        output_names=["stems"],
+        opset_version=opset_version,
+        lower_stft=True,
+        istft_op=istft_op,
+        attention_op=attention_op,
+        attention_max_score_elements=attention_max_score_elements,
+        chunk_modules=(("ResidualAttention", 0), ("ResidualMLP", "auto"))
+        if chunk_memory
+        else None,
+        max_activation_elements=max_activation_elements,
+        simplify=simplify,
+        simplifier=simplifier,
+        simplify_kwargs=simplify_kwargs,
+    )

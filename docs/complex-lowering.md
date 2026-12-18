@@ -21,19 +21,44 @@ is computed inside the body, so the model carries no `n_fft x n_fft` constant.
 
 Notes
 - DeFormer-S exported this way matches PyTorch to ~1e-6 in onnxruntime.
-- Attention memory: by default the exported attention is the decomposed
-  `MatMul`/`Softmax` form, which materialises `B*H*Lq*Lk` scores (a 1 s,
-  12-stem DeFormer-S asks onnxruntime for a single ~7.3 GB buffer).
-  `export_deformer_onnx(..., attention_op=True)` exports every 4-D
-  `scaled_dot_product_attention` as an opset-23 `Attention` node
-  (`onnxsim.sdpa_export`; the TorchScript exporter stops at opset 20, so the
-  model is exported at 20 and converted to 23). onnxruntime 1.29's CPU
-  `Attention` kernel still materialises the scores, so non-causal calls whose
-  scores exceed `attention_max_score_elements` (default 2^27 floats) are also
-  split along the query axis -- identical result, bounded peak memory on any
-  runtime. With both, the full 1 s / 12-stem DeFormer-S runs in onnxruntime
-  (peak ~10 GB RSS on CPU, output matches PyTorch to ~1e-6). A runtime with a
-  fused attention kernel can pass `attention_max_score_elements=None` to keep
-  one `Attention` node per call. Masked / dropout / 3-D SDPA calls keep
-  PyTorch's normal decomposition.
+- Memory (what actually bounds it). `export_deformer_onnx` exposes three
+  independent mechanisms, all exact, all on by default except the op swaps:
+  1. `attention_op=True` -- every 4-D SDPA call becomes an opset-23 `Attention`
+     node (`onnxsim.sdpa_export`; exported at opset 20, the TorchScript
+     exporter's ceiling, then converted to 23).
+  2. Query chunking -- a non-causal attention whose scores would exceed
+     `attention_max_score_elements` is split along the query axis (onnxruntime's
+     CPU `Attention` kernel still materialises the scores).
+  3. Module chunking (`chunk_memory`, `max_activation_elements`) --
+     `ResidualAttention` blocks are sliced along their batch axis and
+     position-wise `ResidualMLP` blocks along their largest token axis
+     (`chunk_module_batches`, selector `(selector, dim)`, `"auto"` = largest
+     non-feature dim). This matters because DeFormer's bottleneck MLP sees a
+     unit batch (`[1, K, Fr, T, C]`): slicing dim 0 alone leaves its
+     `[102672, 2048]` hidden layer (841 MB x several live) whole.
+  Slices are chained with a data dependency (`sequence_after`, an `IsNaN` term
+  -- not `0 * x`, which simplifiers fold away) because onnxruntime otherwise
+  schedules independent chunks breadth-first and keeps all of them alive.
+  Both budgets are in float elements and bound the *widest single tensor*; a
+  chunk's real working set is several times that.
+
+  Measured on a full 1 s / 12-stem DeFormer-S (random weights, CPU
+  onnxruntime 1.29, one process, peak RSS; output bit-identical to the
+  unchunked export in every row):
+
+  | budget (elements) | nodes (raw) | peak RSS |
+  |---|---|---|
+  | decomposed attention, no chunking | ~7.8k | OOM (single 7.3 GB buffer) |
+  | 2^27 (512 MB) | 9.6k | 12.8 GB |
+  | **2^25 (128 MB, default)** | 25k | **5.8 GB** (5.55 GB simplified) |
+  | 2^23 (32 MB) | 91k | 4.8 GB |
+
+  The floor (~4-5 GB) is the 210 MB latent tensors and their permute/reshape
+  copies, not attention or MLP hidden layers.
+- Simplifying a finely chunked graph: the released onnxsim 0.8.1 wheel runs
+  out of memory (and can segfault under an address-space limit) in *constant
+  folding* on the 25k-node default export; `simplify_kwargs={"skip_constant_folding":
+  True}` simplifies it in ~4 s / 2 GB (25,070 -> 11,258 nodes) with all
+  ordering edges intact. Not tried with this branch's own `simplify` (its C++
+  extension is not built in the dev container).
 - `ISTFT` has no `length` argument; slice the output afterwards.

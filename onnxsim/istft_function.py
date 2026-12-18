@@ -113,18 +113,20 @@ output = Slice (y_norm, start_1d, end_1d, ax1)
 """
 
 
-def istft_function(has_window=False):
+def istft_function(has_window=False, opset=OPSET):
     """The ``ai.onnxsim::ISTFT`` ``FunctionProto``.
 
     Like the C++ builder, the formal inputs are always ``(spec, window)``;
     ``has_window=False`` synthesises a rectangular window and leaves
-    ``window`` unreferenced, so a call site may omit it.
+    ``window`` unreferenced, so a call site may omit it. ``opset`` is the
+    default-domain version the function imports; ONNX requires it to equal the
+    enclosing model's, so :func:`onnxsim.attach_istft_function` passes that.
     """
     from onnx import parser
 
     body = HEAD + (WINDOW_FROM_INPUT if has_window else WINDOW_ONES) + TAIL
     return parser.parse_function(
-        f"""<domain: "{DOMAIN}", opset_import: ["" : {OPSET}]>
+        f"""<domain: "{DOMAIN}", opset_import: ["" : {opset}]>
         ISTFT <n_fft, hop_length, normalized, center> (spec, window) => (output) {{
         {body}
         }}"""

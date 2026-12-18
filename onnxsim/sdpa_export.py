@@ -48,11 +48,11 @@ def _sdpa_op():
     return _OP
 
 
-DEFAULT_MAX_SCORE_ELEMENTS = 1 << 27  # 128M floats = 512 MB of attention scores
+DEFAULT_MAX_SCORE_ELEMENTS = 1 << 25  # 32M floats = 128 MB of attention scores
 
 
 @contextlib.contextmanager
-def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS):
+def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS, serialize=True):
     """Patch ``F.scaled_dot_product_attention`` so supported calls export as
     ONNX ``Attention`` nodes. Export-time only (no backward is defined).
 
@@ -63,6 +63,9 @@ def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS):
     concatenated -- softmax is per query row, so the result is identical and
     peak memory is bounded by the budget on *any* runtime. ``None`` disables
     the split (one node per call; use with a fused-attention runtime).
+    ``serialize=True`` chains the query chunks with a data dependency
+    (:func:`onnxsim.export_torch.sequence_after`) so a breadth-first scheduler
+    cannot keep every chunk's scores alive at once.
     """
     import torch
 
@@ -109,10 +112,14 @@ def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS):
         ):
             return op.apply(query, key, value, scale, is_causal)
         chunk = max(1, int(max_score_elements // max(1, b * h * lk)))
-        outs = [
-            op.apply(query[..., i : i + chunk, :], key, value, scale, False)
-            for i in range(0, lq, chunk)
-        ]
+        from onnxsim.export_torch import sequence_after
+
+        outs = []
+        for i in range(0, lq, chunk):
+            piece = query[..., i : i + chunk, :]
+            if serialize and outs:
+                piece = sequence_after(piece, outs[-1])
+            outs.append(op.apply(piece, key, value, scale, False))
         return torch.cat(outs, dim=-2)
 
     F.scaled_dot_product_attention = patched
@@ -120,6 +127,18 @@ def sdpa_as_onnx_attention(max_score_elements=DEFAULT_MAX_SCORE_ELEMENTS):
         yield
     finally:
         F.scaled_dot_product_attention = original
+
+
+def _align_function_opsets(model, version):
+    """ONNX requires a model-local function's default-domain opset to equal
+    the model's. Re-point onnxsim's own ``ISTFT`` function (whose body is valid
+    from opset 18 on) at ``version``."""
+    for fn in model.functions:
+        if fn.domain == "ai.onnxsim" and fn.name == "ISTFT":
+            for imp in fn.opset_import:
+                if imp.domain in ("", "ai.onnx"):
+                    imp.version = max(imp.version, version)
+    return model
 
 
 def upgrade_to_attention_opset(model, target: int = ATTENTION_OPSET):
@@ -147,7 +166,7 @@ def upgrade_to_attention_opset(model, target: int = ATTENTION_OPSET):
     if not parked:
         converted = version_converter.convert_version(model, target)
         converted.functions.extend(f for f in functions if f.name not in {g.name for g in converted.functions})
-        return converted
+        return _align_function_opsets(converted, target)
     model.opset_import.append(helper.make_opsetid(_PARK_DOMAIN, 1))
     converted = version_converter.convert_version(model, target)
     for node in converted.graph.node:
@@ -159,4 +178,4 @@ def upgrade_to_attention_opset(model, target: int = ATTENTION_OPSET):
     keep = [o for o in converted.opset_import if o.domain != _PARK_DOMAIN]
     del converted.opset_import[:]
     converted.opset_import.extend(keep)
-    return converted
+    return _align_function_opsets(converted, target)

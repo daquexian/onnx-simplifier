@@ -67,12 +67,18 @@ from onnxsim.deepseek_fp8 import apply_deepseek_fp8, quantize_dequantize_block_f
 from onnxsim.dequantize_matmul_nbits import fuse_dequantize_matmul_nbits
 from onnxsim.detectron_export import export_detectron_model
 from onnxsim.complex_lowering import (
+    attach_istft_function,
     export_deformer_onnx,
     patch_packed_stft,
     real_istft,
     real_stft,
 )
 from onnxsim.diffusion_export import export_diffusion_model
+from onnxsim.export_torch import (
+    chunk_module_batches,
+    export_torch_model,
+    lower_complex_stft,
+)
 from onnxsim.double_quantization import apply_double_quantization
 from onnxsim.drivetransformer_export import export_drivetransformer_model
 from onnxsim.drop_by_drop import (
@@ -848,7 +854,11 @@ __all__ = [
     "UnsupportedArchitectureError",
     "export_transformers_model",
     "export_causal_lm_static_cache",
+    "attach_istft_function",
+    "chunk_module_batches",
     "export_deformer_onnx",
+    "export_torch_model",
+    "lower_complex_stft",
     "export_diffusion_model",
     "patch_packed_stft",
     "real_istft",
