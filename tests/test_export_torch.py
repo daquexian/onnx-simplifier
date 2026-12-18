@@ -146,7 +146,9 @@ def test_istft_length_longer_than_the_transform_is_rejected(tmp_path):
             z = torch.stft(x, 64, 16, window=torch.ones(64), return_complex=True)
             return torch.istft(z, 64, 16, window=torch.ones(64), length=2000)
 
-    with pytest.raises(Exception, match="longer than"):
+    # Either our translation rejects it ("longer than ...") or, on some torch
+    # versions, torch.export itself fails first; the export must not succeed.
+    with pytest.raises(Exception, match="longer than|torch.export"):
         _export(M(), torch.randn(2, 400), tmp_path / "m.onnx")
 
 

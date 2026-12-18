@@ -464,6 +464,28 @@ def chunk_module_batches(
 # ---------------------------------------------------------------------------
 
 
+def _run_core_export(_core, model, args, *, opset_version, **kwargs):
+    """Call torch's private ``_core.export`` across torch versions: newer ones take
+    ``opset_version`` and ``optimize``; older ones (e.g. 2.10) do not, and leave the
+    opset conversion and the optimizer pass to the public wrapper -- so do them here."""
+    import inspect
+
+    params = inspect.signature(_core.export).parameters
+    extra = {}
+    if "opset_version" in params:
+        extra["opset_version"] = opset_version
+    if "optimize" in params:
+        extra["optimize"] = True
+    program = _core.export(model, args, None, **kwargs, **extra)
+    if "opset_version" not in params:
+        from torch.onnx._internal._lazy_import import onnxscript_apis
+
+        program.model = onnxscript_apis.convert_version(program.model, opset_version)
+    if "optimize" not in params:
+        program.optimize()
+    return program
+
+
 def export_torch_model(
     model,
     example_inputs: Sequence,
@@ -532,15 +554,14 @@ def export_torch_model(
                 )
             )
         stack.enter_context(torch.no_grad())
-        program = _core.export(
+        program = _run_core_export(
+            _core,
             model,
             example_inputs,
-            None,
             registry=registry,
             dynamic_shapes=dynamic_shapes,
             input_names=list(input_names),
             output_names=list(output_names),
-            optimize=True,
             opset_version=opset_version,
         )
 
