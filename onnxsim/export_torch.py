@@ -390,8 +390,10 @@ def chunk_module_batches(
     or ``"auto"`` for the largest non-feature dimension. Slicing is exact only
     along a dimension whose items are independent -- ``0`` for an attention block
     over a later axis, ``"auto"`` for position-wise modules (an MLP whose batch
-    dimension is 1 still has big token dimensions to slice). Nested matches are
-    not wrapped twice (the outermost one wins).
+    dimension is 1 still has big token dimensions to slice). Other positional
+    tensors whose size along that dimension equals the first argument's are sliced
+    alongside it (e.g. a skip connection paired row-for-row with ``x``). Nested
+    matches are not wrapped twice (the outermost one wins).
 
     ``serialize=True`` (default) chains the slices with :func:`sequence_after`
     so a runtime evaluates them one at a time; without it a breadth-first
@@ -429,10 +431,21 @@ def chunk_module_batches(
                 return orig(x, *args, **kwargs)
             outs = []
             for i in range(0, n, chunk):
-                piece = x.narrow(dim, i, min(chunk, n - i))
+                size = min(chunk, n - i)
+                piece = x.narrow(dim, i, size)
                 if serialize and outs:
                     piece = sequence_after(piece, outs[-1])
-                outs.append(orig(piece, *args, **kwargs))
+                # Other positional tensors with the same extent along `dim` (a skip
+                # connection paired row-for-row with x) are sliced alongside it.
+                rest = tuple(
+                    a.narrow(dim, i, size)
+                    if isinstance(a, torch.Tensor)
+                    and a.dim() > dim
+                    and a.shape[dim] == n
+                    else a
+                    for a in args
+                )
+                outs.append(orig(piece, *rest, **kwargs))
             return torch.cat(outs, dim=dim)
 
         return forward
@@ -464,7 +477,7 @@ def chunk_module_batches(
 # ---------------------------------------------------------------------------
 
 
-def _run_core_export(_core, model, args, *, opset_version, **kwargs):
+def _run_core_export(_core, model, args, *, opset_version, optimize=True, **kwargs):
     """Call torch's private ``_core.export`` across torch versions: newer ones take
     ``opset_version`` and ``optimize``; older ones (e.g. 2.10) do not, and leave the
     opset conversion and the optimizer pass to the public wrapper -- so do them here."""
@@ -475,13 +488,13 @@ def _run_core_export(_core, model, args, *, opset_version, **kwargs):
     if "opset_version" in params:
         extra["opset_version"] = opset_version
     if "optimize" in params:
-        extra["optimize"] = True
+        extra["optimize"] = optimize
     program = _core.export(model, args, None, **kwargs, **extra)
     if "opset_version" not in params:
         from torch.onnx._internal._lazy_import import onnxscript_apis
 
         program.model = onnxscript_apis.convert_version(program.model, opset_version)
-    if "optimize" not in params:
+    if "optimize" not in params and optimize:
         program.optimize()
     return program
 
@@ -500,6 +513,7 @@ def export_torch_model(
     max_activation_elements: Optional[int] = DEFAULT_MAX_ACTIVATION_ELEMENTS,
     serialize_chunks: bool = True,
     batch_loop: bool = False,
+    optimize: bool = True,
     simplify: bool = True,
     simplifier: Optional[Callable] = None,
     simplify_kwargs: Optional[dict] = None,
@@ -518,6 +532,12 @@ def export_torch_model(
     (:func:`onnxsim.wrap_in_batch_loop`): the result accepts any batch size and
     runs one sample at a time, so peak memory is that of a single sample instead
     of growing with the batch.
+
+    ``optimize`` is torch's own post-export graph optimizer (onnxscript rewrite
+    rules). Its pattern matching is roughly quadratic in graph size, so on a very
+    large graph -- e.g. DeFormer's real 4 s segment, tens of thousands of nodes
+    once chunked -- it dominates the export time (hours); pass ``optimize=False``
+    there and let ``simplify`` do the optimizing.
 
     ``simplify=True`` then runs onnxsim on the result
     (``simplifier(model_proto) -> (model_proto, ok)`` overrides the default
@@ -563,6 +583,7 @@ def export_torch_model(
             input_names=list(input_names),
             output_names=list(output_names),
             opset_version=opset_version,
+            optimize=optimize,
         )
 
     proto = attach_istft_function(program.model_proto)

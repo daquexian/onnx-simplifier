@@ -350,3 +350,60 @@ def test_chunked_export_matches_and_keeps_its_ordering_edges(tmp_path):
         np.testing.assert_allclose(
             _run(tmp_path / f"{name}.onnx", x), want, atol=1e-5, rtol=1e-5
         )
+
+
+def test_optimize_false_skips_torchs_graph_optimizer_but_stays_correct(tmp_path):
+    torch.manual_seed(9)
+    model, x = _Attn().eval(), torch.randn(2, 12, 16)
+    with torch.no_grad():
+        want = model(x).numpy()
+    on = _export(model, x, tmp_path / "on.onnx")
+    off = _export(model, x, tmp_path / "off.onnx", optimize=False)
+    assert len(off.graph.node) >= len(on.graph.node)  # nothing folded or rewritten
+    np.testing.assert_allclose(
+        _run(tmp_path / "off.onnx", x), want, atol=1e-5, rtol=1e-5
+    )
+
+
+class _Fuse(torch.nn.Module):
+    """forward(x, skip): rows of x and skip are paired (a skip connection)."""
+
+    def __init__(self, d=8):
+        super().__init__()
+        self.proj = torch.nn.Linear(2 * d, 4 * d)
+        self.out = torch.nn.Linear(4 * d, d)
+
+    def forward(self, x, skip, scale=1.0):
+        return self.out(torch.relu(self.proj(torch.cat([x, skip], dim=-1)))) * scale
+
+
+def test_paired_tensor_args_are_sliced_together():
+    torch.manual_seed(11)
+    net, shared = _Fuse().eval(), torch.randn(5, 8)  # shared: leading extent != n
+    x, skip = torch.randn(12, 6, 8), torch.randn(12, 6, 8)
+    with torch.no_grad():
+        want = net(x, skip, scale=2.0)
+    seen = []
+    orig = net.forward
+    net.forward = lambda a, b, scale=1.0: (
+        seen.append((a.shape[0], b.shape[0])),
+        orig(a, b, scale),
+    )[1]
+    # per-item 6 rows * 32 width = 192; budget 400 -> chunk of 2 items
+    with et.chunk_module_batches(_Holder(net), [("net", 0)], max_elements=400):
+        with torch.no_grad():
+            got = _Holder(net)(x, skip)
+    net.forward = orig
+    assert seen and all(a == b for a, b in seen) and max(a for a, _ in seen) == 2
+    torch.testing.assert_close(got, net(x, skip, scale=2.0), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-6)
+    assert shared.shape[0] == 5  # unused: a non-matching tensor would be passed whole
+
+
+class _Holder(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x, skip):
+        return self.net(x, skip, scale=2.0)
