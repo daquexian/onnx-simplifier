@@ -227,6 +227,17 @@ def _compile(rect: bool) -> str:
             value=helper.make_tensor("value", onnx.TensorProto.FLOAT, [1], [1.0]),
         )
         proto.node[idx].CopyFrom(ones)
+    # Attribute order within a node is a printer/version detail (observed:
+    # `<axis, reduction>` vs `<reduction, axis>` across onnx builds); sort it so
+    # the checked-in text is stable wherever it is regenerated.
+    for node in proto.node:
+        attrs = []
+        for attr in node.attribute:
+            copy = onnx.AttributeProto()
+            copy.CopyFrom(attr)
+            attrs.append(copy)
+        del node.attribute[:]
+        node.attribute.extend(sorted(attrs, key=lambda a: a.name))
     return _extract_body(onnx.printer.to_text(proto))
 
 

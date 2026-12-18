@@ -139,9 +139,28 @@ def test_python_function_copy_matches_cpp_header():
         assert [i for i in fn.input] == ["spec", "window"]
 
 
+def _canonical(body):
+    """The parsed function body with attributes sorted, as bytes -- compares what
+    the text *means*, so printer differences between onnx / onnxscript builds
+    (attribute order, float formatting) cannot fail the test while any real
+    change to the graph still does."""
+    fn = parser.parse_function(
+        f"""<domain: "{_DOMAIN}", opset_import: ["" : 18]>
+        ISTFT <n_fft, hop_length, normalized, center> (spec, window) => (output) {{
+        {body}
+        }}"""
+    )
+    for node in fn.node:
+        attrs = sorted((a.SerializeToString() for a in node.attribute))
+        del node.attribute[:]
+        node.attribute.extend(onnx.AttributeProto.FromString(a) for a in attrs)
+    return fn.SerializeToString()
+
+
 def test_generated_files_are_up_to_date():
-    """Regenerating from the onnxscript source reproduces the checked-in files
-    (skipped where onnxscript isn't installed -- it is not a build dependency)."""
+    """Regenerating from the onnxscript source gives the same function as the
+    checked-in files (skipped where onnxscript isn't installed -- it is not a
+    build dependency)."""
     pytest.importorskip("onnxscript")
     import importlib.util
 
@@ -153,7 +172,26 @@ def test_generated_files_are_up_to_date():
     sys.modules[spec.name] = gen  # onnxscript resolves the function's module by name
     spec.loader.exec_module(gen)
     cpp, py = gen.generate()
-    assert cpp == _GEN_H.read_text(), (
-        "run scripts/codegen/generate_istft_function_template.py"
-    )
-    assert py == (_ROOT / "onnxsim" / "istft_function.py").read_text()
+
+    def bodies(text):
+        return {
+            name: re.search(
+                r"constexpr const char\* "
+                + name
+                + r' = R"ISTFT_TPL\((.*?)\)ISTFT_TPL";',
+                text,
+                re.S,
+            )
+            .group(1)
+            .lstrip("\n")
+            for name in ("kISTFTBodyWindowed", "kISTFTBodyRect")
+        }
+
+    fresh, checked_in = bodies(cpp), bodies(_GEN_H.read_text())
+    for name in fresh:
+        assert _canonical(fresh[name]) == _canonical(checked_in[name]), (
+            f"{name} is stale: run scripts/codegen/generate_istft_function_template.py"
+        )
+    # The Python twin is regenerated alongside; the exact-text sync check above
+    # (test_python_function_copy_matches_cpp_header) pins it to the header.
+    assert 'BODY_WINDOWED = """' in py and 'BODY_RECT = """' in py
