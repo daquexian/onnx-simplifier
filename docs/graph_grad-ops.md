@@ -136,3 +136,8 @@ already eliminated by `onnxsim.onnx_simplifier.simplify()`'s own
 specifically paired with constant folding for this -- before `graph_grad`
 ever needs to see it. The refusal message says as much when the unsupported
 op is one of these three.
+
+## Proved rules
+
+A subset of these ops also has a machine-checked implementation, used
+through `onnxsim.proved_grad`: see [proved-grad.md](proved-grad.md).
