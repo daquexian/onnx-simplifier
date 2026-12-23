@@ -2822,6 +2822,9 @@ def test_reduce_sum_over_a_dynamic_axis_matches_finite_differences():
     np.testing.assert_allclose(float(analytic[i]), fd, rtol=1e-3)
 
 
+@pytest.mark.skipif(
+    proved_grad.enabled(), reason="the proved implementation differentiates it"
+)
 def test_reduce_mean_over_a_dynamic_axis_is_refused():
     """The one rule a dynamic axis genuinely breaks: ``ReduceMean``'s ``1/N``
     is a build-time Python float, which a size only known at ``Run()`` time

@@ -818,3 +818,257 @@ def test_unloadable_packaged_library_falls_back(tmp_path, monkeypatch):
     b, nodes, shapes = slice_()
     with pytest.raises(proved_grad.ProvedAutogradUnavailable):
         proved_grad.try_build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"])
+
+
+# --- Symbolic dimensions --------------------------------------------------
+#
+# A size only known when the graph runs (a batch, a sequence length). The
+# library proves the gradient program right for every assignment of sizes
+# (backward_correct_sym in nfcxx's lean/Autograd/Symbolic.lean); what is
+# checked here is this module's part: the gradient graph built once for the
+# symbolic slice has to give, at each size it is run at, what the graph built
+# for exactly that size gives -- and that one is checked against finite
+# differences above.
+
+
+def _symbolic_shapes(model):
+    inferred = onnx.shape_inference.infer_shapes(model)
+    shapes = {}
+    for value in (
+        list(inferred.graph.input)
+        + list(inferred.graph.output)
+        + list(inferred.graph.value_info)
+    ):
+        shapes[value.name] = [
+            d.dim_param
+            if d.dim_param
+            else (d.dim_value if d.HasField("dim_value") else None)
+            for d in value.type.tensor_type.shape.dim
+        ]
+    for initializer in inferred.graph.initializer:
+        shapes[initializer.name] = list(initializer.dims)
+    return shapes
+
+
+def _gradient_session(model, shapes, targets):
+    """The forward nodes of ``model`` and the proved gradient of its output
+    against ``targets``, as one runnable model with inputs ``dY`` and the
+    forward inputs."""
+    b = qat_graph.GraphBuilder("bw_")
+    b.initializer = list(model.graph.initializer)
+    output = model.graph.output[0].name
+    grads = proved_grad.build_backward_proved(
+        b, list(model.graph.node), shapes, {output: "dY"}, targets
+    )
+    for node in b.nodes:
+        assert node.op_type in graph_grad.BACKWARD_OPS, node.op_type
+    nodes = list(model.graph.node) + list(b.nodes)
+    outputs = []
+    for target in targets:
+        nodes.append(
+            onnx.helper.make_node("Identity", [grads[target]], [f"grad_{target}"])
+        )
+        outputs.append(
+            onnx.helper.make_tensor_value_info(
+                f"grad_{target}", onnx.TensorProto.FLOAT, None
+            )
+        )
+    graph = onnx.helper.make_graph(
+        nodes,
+        "backward",
+        list(model.graph.input)
+        + [onnx.helper.make_tensor_value_info("dY", onnx.TensorProto.FLOAT, None)],
+        outputs,
+        initializer=list(b.initializer),
+    )
+    built = onnx.helper.make_model(
+        graph, opset_imports=[onnx.helper.make_opsetid("", 17)]
+    )
+    built.ir_version = 8
+    return ort.InferenceSession(
+        built.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+
+
+# name: (model text with the symbols N and L, the output's shape, targets)
+_SYMBOLIC_CASES = {
+    "mlp": (
+        """
+        g (float[N,6] X, float[6,4] W, float[4] B, float[N,4] T) => (float[] Y) {
+          H = Gemm(X, W, B)
+          A = Tanh(H)
+          P = Softmax <axis = 1> (A)
+          D = Sub(P, T)
+          S = Mul(D, D)
+          Y = ReduceMean <keepdims = 0> (S)
+        }
+        """,
+        ["X", "W", "B"],
+    ),
+    "broadcast": (
+        """
+        g (float[N,3] X, float[3] B, float[1] C) => (float[N,3] Y) {
+          U = Add(X, B)
+          V = Mul(U, C)
+          M = ReduceMean <axes = [0], keepdims = 1> (V)
+          W = Sub(V, M)
+          Y = Sigmoid(W)
+        }
+        """,
+        ["X", "B", "C"],
+    ),
+    "attention": (
+        """
+        g (float[N,L,4] X, float[4,4] W) => (float[N,4] Y) {
+          Q = MatMul(X, W)
+          K = Transpose <perm = [0, 2, 1]> (Q)
+          A = MatMul(Q, K)
+          P = Softmax <axis = 2> (A)
+          O = MatMul(P, X)
+          Y = ReduceMean <axes = [1], keepdims = 0> (O)
+        }
+        """,
+        ["X", "W"],
+    ),
+    "layernorm": (
+        """
+        g (float[N,L,4] X, float[4] S, float[4] B) => (float[N,L,4] Y) {
+          Y = LayerNormalization <axis = -1> (X, S, B)
+        }
+        """,
+        ["X", "S", "B"],
+    ),
+    "conv_batch": (
+        """
+        g (float[N,2,6,6] X, float[3,2,3,3] K, float[3] B, float[3,2] W) => (float[N,2] Y) {
+          C = Conv <kernel_shape = [3, 3], pads = [1, 1, 1, 1]> (X, K, B)
+          R = Relu(C)
+          P = MaxPool <kernel_shape = [2, 2], strides = [2, 2]> (R)
+          A = AveragePool <kernel_shape = [3, 3]> (P)
+          F = Flatten(A)
+          Y = MatMul(F, W)
+        }
+        """,
+        ["X", "K", "B", "W"],
+    ),
+    "heads": (
+        """
+        g (float[N,3,2,4] X, float[N,2,3,4] Z) => (float[N,2,12] Y) {
+          T = Transpose <perm = [0, 2, 1, 3]> (X)
+          U = Mul(T, Z)
+          shape = Constant <value = int64[3] {0, 2, -1}> ()
+          Y = Reshape(U, shape)
+        }
+        """,
+        ["X", "Z"],
+    ),
+    "moves": (
+        """
+        g (float[N,5,4] X) => (float[N,6,2] Y) {
+          starts = Constant <value = int64[1] {1}> ()
+          ends = Constant <value = int64[1] {4}> ()
+          axes = Constant <value = int64[1] {1}> ()
+          S = Slice(X, starts, ends, axes)
+          idx = Constant <value = int64[2] {3, 0}> ()
+          G = Gather <axis = 2> (S, idx)
+          C = Concat <axis = 1> (G, G)
+          ax = Constant <value = int64[1] {1}> ()
+          U = Unsqueeze(C, ax)
+          Q = Squeeze(U, ax)
+          Y = Exp(Q)
+        }
+        """,
+        ["X"],
+    ),
+}
+
+
+@needs_library
+@pytest.mark.parametrize("case", sorted(_SYMBOLIC_CASES))
+def test_symbolic_gradient_is_the_static_one_at_every_size(case):
+    text, targets = _SYMBOLIC_CASES[case]
+    symbolic = _model(text)
+    session = _gradient_session(symbolic, _symbolic_shapes(symbolic), targets)
+    rng = np.random.default_rng(3)
+    for n, length in ((1, 2), (2, 3), (5, 1)):
+        static = _model(text.replace("N,", f"{n},").replace("L,", f"{length},"))
+        reference = _gradient_session(static, _static_shapes(static), targets)
+        feeds = {}
+        for value in static.graph.input:
+            dims = [d.dim_value for d in value.type.tensor_type.shape.dim]
+            feeds[value.name] = rng.standard_normal(dims).astype(np.float32)
+        out_dims = [
+            d.dim_value for d in static.graph.output[0].type.tensor_type.shape.dim
+        ]
+        feeds["dY"] = rng.standard_normal(out_dims).astype(np.float32)
+        got = session.run(None, feeds)
+        want = reference.run(None, feeds)
+        for target, g, w in zip(targets, got, want):
+            assert g.shape == w.shape, (case, target, n, length)
+            np.testing.assert_allclose(
+                g, w, rtol=2e-4, atol=2e-5, err_msg=f"{case} {target} N={n}"
+            )
+
+
+@needs_library
+def test_two_different_symbols_do_not_broadcast():
+    model = _model(
+        """
+        g (float[N,3] X, float[M,3] Z) => (float[N,3] Y) {
+          Y = Add(X, Z)
+        }
+        """
+    )
+    b = qat_graph.GraphBuilder("bw_")
+    with pytest.raises(graph_grad.UnsupportedOpError, match="broadcast"):
+        proved_grad.build_backward_proved(
+            b,
+            list(model.graph.node),
+            {"X": ["N", 3], "Z": ["M", 3]},
+            {"Y": "dY"},
+            ["X"],
+        )
+    assert b.nodes == []
+
+
+@needs_library
+def test_a_reshape_that_needs_an_unknown_size_is_refused():
+    # [N*L, 4] back to [N, L, 4]: neither size can be copied or worked out.
+    model = _model(
+        """
+        g (float[N,L,4] X) => (float[N,L,4] Y) {
+          merged = Constant <value = int64[2] {-1, 4}> ()
+          F = Reshape(X, merged)
+          E = Exp(F)
+          Y = Identity(E)
+        }
+        """
+    )
+    b = qat_graph.GraphBuilder("bw_")
+    with pytest.raises(
+        graph_grad.UnsupportedOpError, match="only known when the graph runs"
+    ):
+        proved_grad.build_backward_proved(
+            b, list(model.graph.node)[:3], {"X": ["N", "L", 4]}, {"E": "dY"}, ["X"]
+        )
+    assert b.nodes == []
+
+
+@needs_library
+def test_a_symbolic_spatial_size_under_a_convolution_is_refused():
+    model = _model(
+        """
+        g (float[2,2,H,6] X, float[3,2,3,3] K) => (float[2,3,H2,4] Y) {
+          Y = Conv <kernel_shape = [3, 3]> (X, K)
+        }
+        """
+    )
+    b = qat_graph.GraphBuilder("bw_")
+    with pytest.raises(graph_grad.UnsupportedOpError, match="symbolic"):
+        proved_grad.build_backward_proved(
+            b,
+            list(model.graph.node),
+            {"X": [2, 2, "H", 6], "K": [3, 2, 3, 3]},
+            {"Y": "dY"},
+            ["X"],
+        )

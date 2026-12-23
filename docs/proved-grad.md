@@ -230,15 +230,42 @@ and the larger CNN above builds in 0.31 s against 0.25 s. (Before the library
 kept its tables in arrays these were quadratic: 19 s for the 8000 nodes, 1.9 s
 for that CNN.)
 
+## Symbolic dimensions
+
+A shape may hold a size only known when the graph runs (a `str`, ONNX's
+`dim_param`): a batch, a sequence length. The same name is the same size.
+
+- **What is proved.** `backward_correct_sym`: for every assignment of sizes,
+  the gradient program built once for the symbolic slice is, with the sizes
+  put in, the one the proof is about in that run. The proved code only copies
+  dimensions, so nothing about it changed; the shape check became one that
+  holds for every assignment.
+- **What this module adds.** A tensor of ones and the count a mean divides by
+  cannot be initializers when a size is unknown. They are built from a tensor
+  the graph already has with that size along an axis (`x < x`, cast, summed
+  over the other axes, plus one), with ops of `BACKWARD_OPS` only -- no
+  `Shape`. A `Reshape` is told to copy a size (`0`) or work one out (`-1`).
+- **What is refused.** A symbolic channel or spatial size under `Conv` or a
+  pool, and anything else whose gradient is an index table along that axis (a
+  symbolic batch is fine: the tables are those of one sample); two different
+  symbols, or a symbol and a number, where sizes must agree; and a reshape
+  that would need a size it can neither copy nor work out (`[N*L, 4]` back to
+  `[N, L, 4]`).
+
+One gradient graph, run at several sizes, gives what the graph built for each
+size gives: `tests/test_proved_grad.py` checks that for an MLP, broadcasting,
+attention, `LayerNormalization`, a convolution with a symbolic batch, and
+permutations, slices, gathers and reshapes under one. This is more than the
+hand-written rules do with a `str` dimension: they refuse a `ReduceMean` over
+one, and fail on a `Reshape`.
+
 ## Why the hand-written rules are still there
 
 They cannot be deleted yet. What still runs on them:
 
 - **Slices the proved implementation refuses.** In this repository's own
-  tests 60 of 645 calls fall back. Leaving aside the ones both
-  implementations reject, the reasons are: a symbolic dimension anywhere in
-  the slice (the proof is about fixed shapes, and the index tables need
-  numbers); three spatial axes in `Conv` and the pools; `Cast` between float
+  tests 58 of 644 calls fall back. Leaving aside the ones both
+  implementations reject, the reasons are: three spatial axes in `Conv` and the pools; `Cast` between float
   types; `Max`/`Min` of more than two operands; `ceil_mode`, `auto_pad`;
   `Gather` indices or reduction axes that are not constants; and any slice
   with an op registered through `register_gradient`, whose rules are written
@@ -253,6 +280,6 @@ They cannot be deleted yet. What still runs on them:
 - **macOS and Windows** ship the library but it has not run there yet; until
   it has, the fallback is what makes that safe.
 
-Removing them means deciding each of these: support for symbolic shapes and
-custom rules dropped or reimplemented, the generated C shipped in the sdist,
+Removing them means deciding each of these: custom rules dropped or
+reimplemented, the generated C shipped in the sdist,
 and the bridge ported to C++ (or the C++ gradient engine dropped).

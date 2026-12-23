@@ -326,6 +326,91 @@ def _static(shapes: Dict[str, Sequence[Union[int, str]]], name: str) -> List[int
     return [int(d) for d in dims]
 
 
+def _shape(
+    shapes: Dict[str, Sequence[Union[int, str]]], name: str
+) -> List[Union[int, str]]:
+    """The shape of ``name``, where a dimension is a number or -- a size only
+    known when the graph runs -- a word: a symbol, or a product such as
+    ``8*s0*s1``. For what only needs the rank, or passes shapes on; what
+    computes with a size asks :func:`_static`."""
+    if name not in shapes or shapes[name] is None:
+        raise UnsupportedOpError(f"no static shape for {name!r}")
+    return list(shapes[name])
+
+
+def _mono(d: Union[int, str]):
+    """A dimension as (coefficient, sorted symbols)."""
+    if isinstance(d, (int, np.integer)):
+        return (int(d), ())
+    coefficient, symbols = 1, []
+    for part in str(d).split("*"):
+        if part.isdigit():
+            coefficient *= int(part)
+        else:
+            symbols.append(part)
+    return (coefficient, tuple(sorted(symbols)))
+
+
+def _dim(m) -> Union[int, str]:
+    """The dimension a monomial is: a number, or its text."""
+    coefficient, symbols = m
+    if not symbols:
+        return coefficient
+    return "*".join(([str(coefficient)] if coefficient != 1 else []) + list(symbols))
+
+
+def _word(text: str) -> Union[int, str]:
+    """A dimension as the library printed it."""
+    return int(text) if text.isdigit() else _dim(_mono(text))
+
+
+def _count(dims: Sequence[Union[int, str]]):
+    """The number of entries of a shape, as a monomial."""
+    coefficient, symbols = 1, []
+    for d in dims:
+        c, s = _mono(d)
+        coefficient *= c
+        symbols.extend(s)
+    return (coefficient, tuple(sorted(symbols)))
+
+
+def _divide(total, part):
+    """``total / part`` for monomials, or ``None`` when it is not one."""
+    symbols = list(total[1])
+    for symbol in part[1]:
+        if symbol not in symbols:
+            return None
+        symbols.remove(symbol)
+    if part[0] == 0 or total[0] % part[0]:
+        return None
+    return (total[0] // part[0], tuple(symbols))
+
+
+def _numbers(dims: Sequence[Union[int, str]]) -> bool:
+    return all(isinstance(d, (int, np.integer)) for d in dims)
+
+
+def _table(
+    source: Sequence[Union[int, str]], touched: Sequence[int], what: str, make
+) -> str:
+    """The ``Index`` operator for an op that moves entries around.
+
+    ``make(positions, shift)`` applies the op to the tensor of positions of a
+    source of that shape, with its axes counted from ``shift``. When the
+    leading axes are symbolic (a batch) and the op leaves them alone
+    (``touched`` are the axes it works on), the table is that of one entry of
+    the batch and the leading axes are kept (``Index:K|...``)."""
+    keep = 0
+    for i, d in enumerate(source):
+        if not isinstance(d, (int, np.integer)):
+            keep = i + 1
+    if keep == 0:
+        return _index_word(make(_positions(source), 0))
+    if any(axis < keep for axis in touched):
+        raise UnsupportedOpError(f"{what} along a symbolic axis of {list(source)}")
+    return _index_word(make(_positions(source[keep:]), keep), keep)
+
+
 def _axes(axes: Sequence[int], rank: int, what: str) -> List[int]:
     """``axes`` counted from 0, sorted, checked against ``rank``."""
     normalized = sorted({a + rank if a < 0 else a for a in axes})
@@ -342,11 +427,14 @@ def _positions(shape: Sequence[int]) -> np.ndarray:
     return np.arange(int(np.prod(shape, dtype=np.int64)), dtype=np.int64).reshape(shape)
 
 
-def _index_word(table: np.ndarray) -> str:
+def _index_word(table: np.ndarray, keep: int = 0) -> str:
     """The ``Index`` operator: the shape of the result, and for each of its
-    entries the position read (``-`` for none, where the table holds -1)."""
+    entries the position read (``-`` for none, where the table holds -1).
+    With ``keep``, the table is over the axes after the first ``keep``."""
     dims = ",".join(str(d) for d in table.shape)
     entries = ",".join("-" if v < 0 else str(v) for v in table.reshape(-1).tolist())
+    if keep:
+        return f"Index:{keep}|{dims}|{entries}"
     return f"Index:{dims}|{entries}"
 
 
@@ -424,8 +512,26 @@ def _translate(
         return [(node.output[0], "Where", [condition, node.input[1], node.input[2]])]
     if op == "Concat":
         attrs = _attrs(node, ["axis"])
-        sources = [_static(shapes, name) for name in node.input]
+        sources = [_shape(shapes, name) for name in node.input]
         (axis,) = _axes([int(attrs["axis"])], len(sources[0]), op)
+        # Leading symbolic axes (a batch) are kept; the operands must agree
+        # on them, and the tables are those of one entry of the batch.
+        keep = max(
+            [0]
+            + [
+                i + 1
+                for shape in sources
+                for i, d in enumerate(shape)
+                if not isinstance(d, int)
+            ]
+        )
+        if keep and (
+            axis < keep or any(shape[:keep] != sources[0][:keep] for shape in sources)
+        ):
+            raise UnsupportedOpError(
+                f"Concat along or across a symbolic axis of {sources}"
+            )
+        sources = [shape[keep:] for shape in sources]
         # Each operand lands in its own stretch of the result and reads
         # nothing elsewhere; the result is the sum of those.
         lines = []
@@ -435,7 +541,11 @@ def _translate(
                 for j, shape in enumerate(sources)
             ]
             lines.append(
-                (fresh(), _index_word(np.concatenate(parts, axis=axis)), [name])
+                (
+                    fresh(),
+                    _index_word(np.concatenate(parts, axis=axis - keep), keep),
+                    [name],
+                )
             )
         total = lines[0][0]
         pieces = list(lines)
@@ -447,8 +557,15 @@ def _translate(
         return lines
     if op == "Split":
         attrs = _attrs(node, ["axis", "split", "num_outputs"])
-        source = _static(shapes, node.input[0])
+        source = _shape(shapes, node.input[0])
         (axis,) = _axes([int(attrs.get("axis", 0))], len(source), op)
+        keep = max(
+            [0] + [i + 1 for i, d in enumerate(source) if not isinstance(d, int)]
+        )
+        if axis < keep:
+            raise UnsupportedOpError(f"Split along a symbolic axis of {source}")
+        source = source[keep:]
+        axis -= keep
         if len(node.input) > 1 and node.input[1]:
             sizes = _constant_ints(b, node.input[1], "Split's sizes")
         elif "split" in attrs:
@@ -465,7 +582,7 @@ def _translate(
             raise UnsupportedOpError(f"Split of {source} into {sizes}")
         pieces = np.split(_positions(source), np.cumsum(sizes)[:-1], axis=axis)
         return [
-            (name, _index_word(piece), [node.input[0]])
+            (name, _index_word(piece, keep), [node.input[0]])
             for name, piece in zip(node.output, pieces)
             if name
         ]
@@ -493,7 +610,12 @@ def _window_text(
         "MaxPool": ["ceil_mode", "storage_order"],
     }[op]
     attrs = _attrs(node, allowed)
-    source = _static(shapes, node.input[0])
+    source = _shape(shapes, node.input[0])
+    if not _numbers(source[1:]):
+        # The batch may be symbolic: the tables are those of one sample.
+        raise UnsupportedOpError(
+            f"{op} over a symbolic channel or spatial size {source} has no proved rule"
+        )
     if len(source) not in (3, 4):
         raise UnsupportedOpError(
             f"{op} over {len(source) - 2} spatial axes has no proved rule (one or two have)"
@@ -571,7 +693,7 @@ def _node_text(
     if op == "Transpose":
         # A swap of the last two axes is an instruction of its own; any other
         # permutation is an index table. Without a perm ONNX reverses the axes.
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         rank = len(source)
         perm = _attrs(node, ["perm"]).get("perm")
         perm = list(range(rank))[::-1] if perm is None else [int(a) for a in perm]
@@ -582,7 +704,14 @@ def _node_text(
         if rank >= 2 and perm == list(range(rank - 2)) + [rank - 1, rank - 2]:
             op = "Transpose" if rank == 2 else "Transpose:" + ",".join(map(str, perm))
         else:
-            op = _index_word(_positions(source).transpose(perm))
+            op = _table(
+                source,
+                [i for i, a in enumerate(perm) if a != i],
+                "Transpose",
+                lambda positions, shift: positions.transpose(
+                    [a - shift for a in perm[shift:]]
+                ),
+            )
     elif op in ("Abs", "Erf", "Softplus", "PRelu", "Max", "Min"):
         _attrs(node, [])
         if op in ("Max", "Min") and len(operands) != 2:
@@ -605,7 +734,7 @@ def _node_text(
         operands = [operands[0]] + [name for name in (low, high) if name]
     elif op == "Slice":
         _attrs(node, [])
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         starts = _constant_ints(b, operands[1], "Slice's starts")
         ends = _constant_ints(b, operands[2], "Slice's ends")
         axes = (
@@ -619,14 +748,18 @@ def _node_text(
             else [1] * len(starts)
         )
         cut = [slice(None)] * len(source)
-        for start, end, axis, step in zip(
-            starts, ends, _axes_any(axes, len(source), op), steps
-        ):
+        sliced = _axes_any(axes, len(source), op)
+        for start, end, axis, step in zip(starts, ends, sliced, steps):
             if step == 0:
                 raise UnsupportedOpError("Slice with a step of 0")
             # numpy clamps a slice the way ONNX specifies it.
             cut[axis] = slice(start, end, step)
-        op = _index_word(_positions(source)[tuple(cut)])
+        op = _table(
+            source,
+            sliced,
+            "Slice",
+            lambda positions, shift: positions[tuple(cut[shift:])],
+        )
         operands = operands[:1]
     elif op == "Pad":
         attrs = _attrs(node, ["mode"])
@@ -659,14 +792,24 @@ def _node_text(
         operands = operands[:1]
     elif op == "Gather":
         attrs = _attrs(node, ["axis"])
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         (axis,) = _axes([int(attrs.get("axis", 0))], len(source), op)
         indices = np.asarray(
             _constant_array(b, operands[1], "Gather's indices"), dtype=np.int64
         )
-        if ((indices < -source[axis]) | (indices >= source[axis])).any():
+        size = source[axis]
+        if not isinstance(size, int):
+            raise UnsupportedOpError(f"Gather along a symbolic axis of {source}")
+        if ((indices < -size) | (indices >= size)).any():
             raise UnsupportedOpError("Gather with an index out of range")
-        op = _index_word(np.take(_positions(source), indices % source[axis], axis=axis))
+        op = _table(
+            source,
+            [axis],
+            "Gather",
+            lambda positions, shift: np.take(
+                positions, indices % size, axis=axis - shift
+            ),
+        )
         operands = operands[:1]
     elif op == "DepthToSpace":
         attrs = _attrs(node, ["blocksize", "mode"])
@@ -706,17 +849,32 @@ def _node_text(
             op = f"Gemm:{flags}" if flags else "Gemm"
     elif op == "Expand":
         _attrs(node, [])
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         requested = _constant_ints(b, operands[1], "Expand's shape")
-        try:
-            target = np.broadcast_shapes(tuple(source), tuple(requested))
-        except ValueError as error:
-            raise UnsupportedOpError(f"Expand: {error}") from error
+        if _numbers(source):
+            try:
+                target = np.broadcast_shapes(tuple(source), tuple(requested))
+            except ValueError as error:
+                raise UnsupportedOpError(f"Expand: {error}") from error
+        else:
+            # The same rule by hand: a symbolic size is kept where 1 is
+            # requested, and matches nothing else.
+            rank = max(len(source), len(requested))
+            padded = [1] * (rank - len(source)) + source
+            wanted = [1] * (rank - len(requested)) + requested
+            target = []
+            for have, want in zip(padded, wanted):
+                if want == 1 or have == want:
+                    target.append(have)
+                elif have == 1:
+                    target.append(want)
+                else:
+                    raise UnsupportedOpError(f"Expand of {source} to {requested}")
         op = "Expand:" + ",".join(str(d) for d in target)
         operands = operands[:1]
     elif op in ("ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin"):
         attrs = _attrs(node, ["keepdims", "noop_with_empty_axes", "axes"])
-        rank = len(_static(shapes, operands[0]))
+        rank = len(_shape(shapes, operands[0]))
         if len(operands) > 1 and operands[1]:
             axes = _constant_ints(b, operands[1], f"{op}'s axes")
         else:
@@ -730,14 +888,14 @@ def _node_text(
         operands = operands[:1]
     elif op == "GlobalAveragePool":
         _attrs(node, [])
-        rank = len(_static(shapes, operands[0]))
+        rank = len(_shape(shapes, operands[0]))
         if rank < 3:
             raise UnsupportedOpError("GlobalAveragePool of a value of rank below 3")
         # Its definition: the mean over the spatial axes, which are kept.
         op = "ReduceMean:1," + ",".join(map(str, range(2, rank)))
     elif op in ("Squeeze", "Unsqueeze"):
         attrs = _attrs(node, ["axes"])
-        rank = len(_static(shapes, operands[0]))
+        rank = len(_shape(shapes, operands[0]))
         if len(operands) > 1 and operands[1]:
             axes = _constant_ints(b, operands[1], f"{op}'s axes")
         elif "axes" in attrs:
@@ -750,12 +908,12 @@ def _node_text(
     elif op in ("Softmax", "LogSoftmax"):
         # Along one axis, as from opset 13 on (before that the op flattened).
         attrs = _attrs(node, ["axis"])
-        rank = len(_static(shapes, operands[0]))
+        rank = len(_shape(shapes, operands[0]))
         (axis,) = _axes([int(attrs.get("axis", -1))], rank, op)
         op = f"{op}:{axis}"
     elif op == "LayerNormalization":
         attrs = _attrs(node, ["axis", "epsilon", "stash_type"])
-        rank = len(_static(shapes, operands[0]))
+        rank = len(_shape(shapes, operands[0]))
         (axis,) = _axes([int(attrs.get("axis", -1))], rank, op)
         op = f"{op}:{axis},{float(attrs.get('epsilon', 1e-5))!r}"
     elif op == "InstanceNormalization":
@@ -763,7 +921,7 @@ def _node_text(
         op = f"{op}:{float(attrs.get('epsilon', 1e-5))!r}"
     elif op == "Reshape":
         attrs = _attrs(node, ["allowzero"])
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         requested = _constant_ints(b, operands[1], "Reshape's shape")
         if attrs.get("allowzero", 0):
             raise UnsupportedOpError("Reshape with allowzero has no proved rule")
@@ -772,22 +930,22 @@ def _node_text(
             for i, d in enumerate(requested)
         ]
         if target.count(-1) == 1:
-            rest = int(np.prod([d for d in target if d != -1], dtype=np.int64))
-            total = int(np.prod(source, dtype=np.int64))
-            if rest == 0 or total % rest:
+            # The size worked out from the others: a division of monomials.
+            inferred = _divide(_count(source), _count([d for d in target if d != -1]))
+            if inferred is None:
                 raise UnsupportedOpError(f"Reshape of {source} to {requested}")
-            target[target.index(-1)] = total // rest
-        if any(d < 0 for d in target):
+            target[target.index(-1)] = _dim(inferred)
+        if any(isinstance(d, int) and d < 0 for d in target):
             raise UnsupportedOpError(f"Reshape of {source} to {requested}")
         op = "Reshape:" + ",".join(map(str, target))
         operands = operands[:1]
     elif op == "Flatten":
         attrs = _attrs(node, ["axis"])
-        source = _static(shapes, operands[0])
+        source = _shape(shapes, operands[0])
         axis = int(attrs.get("axis", 1))
         axis = axis + len(source) if axis < 0 else axis
-        head = int(np.prod(source[:axis], dtype=np.int64))
-        tail = int(np.prod(source[axis:], dtype=np.int64))
+        head = _dim(_count(source[:axis]))
+        tail = _dim(_count(source[axis:]))
         op = f"Reshape:{head},{tail}"
     elif op in ("Conv", "AveragePool", "MaxPool"):
         op = _window_text(node, shapes)
@@ -934,7 +1092,24 @@ def _plan(
     against ``targets``, all inputs of ``nodes``. Returns where each gradient
     lands (``None``: not reachable) and a function that adds the nodes they
     need to ``b``. Until that function is called ``b`` is untouched."""
-    shapes = dict(shapes)
+    # A size only known when the graph runs (a ``str``, ONNX's dim_param)
+    # becomes a symbol of the library's text: the same name is the same size.
+    # A dimension without a name is a size of its own.
+    symbols: Dict[str, str] = {}
+    unnamed = [0]
+
+    def normal(d):
+        if isinstance(d, (int, np.integer)) and d >= 0:
+            return int(d)
+        if isinstance(d, str) and d:
+            return symbols.setdefault(d, f"s{len(symbols)}")
+        unnamed[0] += 1
+        return f"u{unnamed[0]}"
+
+    shapes = {
+        name: None if dims is None else [normal(d) for d in dims]
+        for name, dims in shapes.items()
+    }
     # Constants: the builder's initializers and the Constant nodes of the
     # slice, with their shapes where the caller gave none.
     view = _with_constants(b, nodes)
@@ -973,8 +1148,10 @@ def _plan(
     # (unique in the graph being built) picks it.
     prefix = f"{b._prefix}proved_{number}_"
     lines = [f"prefix {_token(prefix)}"]
+    sizes = _Sizes(b)
     for name in inputs:
-        dims = _static(shapes, name)
+        dims = _shape(shapes, name)
+        sizes.learn(name, dims)
         lines.append(" ".join(["input", _token(name)] + [str(d) for d in dims]))
     for name, word, operands in texts:
         lines.append(
@@ -1003,8 +1180,14 @@ def _plan(
         elif kind == "shape":
             # What the proof was run for. A caller whose own shape for this
             # tensor differs is describing another graph.
+            derived = [_word(w) for w in words[2:]]
+            sizes.learn(words[1], derived)
             declared = shapes.get(words[1])
-            if declared is not None and [str(d) for d in declared] != words[2:]:
+            if (
+                declared is not None
+                and not any(str(d).startswith("u") for d in declared)
+                and [_dim(_mono(d)) for d in declared] != derived
+            ):
                 raise UnsupportedOpError(
                     f"the shape {list(declared)} given for {words[1]!r} does not follow from "
                     f"the slice, which gives [{', '.join(words[2:])}]"
@@ -1018,7 +1201,8 @@ def _plan(
                 lambda w=words, r=reads: _emit_node(b, w[2], r, w[1]),
             )
         elif kind in ("ones", "const"):
-            pending[words[1]] = ([], lambda w=words: _emit_constant(b, w))
+            sizes.need(words)
+            pending[words[1]] = ([], lambda w=words: _emit_constant(b, w, sizes))
         elif kind == "maxsel":
             reads = [src(words[2]), src(words[3])]
             pending[words[1]] = (
@@ -1041,6 +1225,18 @@ def _plan(
                     )
                 ),
             )
+        elif kind == "reshapes":
+            # Decided now, while the slice can still be refused.
+            bar = words.index("/")
+            steps = _reshape_steps(
+                [_word(w) for w in words[bar + 1 :]], [_word(w) for w in words[3:bar]]
+            )
+            pending[words[1]] = (
+                [src(words[2])],
+                lambda w=words, r=src(words[2]), st=steps: _emit_reshapes(
+                    b, st, r, w[1]
+                ),
+            )
         elif kind in (
             "expand",
             "sumto",
@@ -1050,14 +1246,16 @@ def _plan(
             "softmax",
             "logsoftmax",
         ):
+            sizes.need(words)
             pending[words[1]] = (
                 [src(words[2])],
-                lambda w=words, r=src(words[2]): _emit_shaped(b, w, r),
+                lambda w=words, r=src(words[2]): _emit_shaped(b, w, r, sizes),
             )
         elif line:
             raise RuntimeError(f"unexpected line from the proved autograd: {line!r}")
 
     wanted = {target: grads.get(target) for target in targets}
+    sizes.check()
 
     def commit() -> None:
         b.nodes.extend(prelude)
@@ -1130,8 +1328,8 @@ def _emit_maxsel(b: qat_graph.GraphBuilder, reads: List[str], words: List[str]) 
     comparison and cast BACKWARD_OPS has.
     """
     bar = words.index("/")
-    small = [int(d) for d in words[5:bar]]
-    full = [int(d) for d in words[bar + 1 :]]
+    small = [_word(d) for d in words[5:bar]]
+    full = [_word(d) for d in words[bar + 1 :]]
     axes = [i for i, (d, e) in enumerate(zip(small, full)) if d == 1 and e != 1]
     below = b.op("Cast", [b.op("Less", reads)], to=onnx.TensorProto.FLOAT)
     if not axes:
@@ -1203,13 +1401,212 @@ def _int64_array(b: qat_graph.GraphBuilder, values: np.ndarray) -> str:
     return name
 
 
-def _emit_constant(b: qat_graph.GraphBuilder, words: List[str]) -> None:
+class _Sizes:
+    """Sizes only known when the graph runs, as tensors.
+
+    The library's answer for a symbolic slice has shapes with symbols in
+    them, and three things in it need such a size as a value: a tensor of
+    ones (the seed of a broadcast), the count a mean divides by, and nothing
+    else. Neither can be an initializer. Both are built from a tensor the
+    graph already has with that size along an axis: ``x < x`` is false
+    everywhere, so its cast is zeros of the shape of ``x``; summed over the
+    other axes and one added, that is a vector of ones as long as the axis.
+    Everything here stays inside graph_grad.BACKWARD_OPS (no ``Shape``).
+    """
+
+    def __init__(self, b: qat_graph.GraphBuilder) -> None:
+        self.b = b
+        self.source: Dict[str, tuple] = {}
+        self.needed: set = set()
+        self.vectors: Dict[str, str] = {}
+
+    def learn(self, name: str, dims: Sequence[Union[int, str]]) -> None:
+        """``name`` is a tensor of the graph with shape ``dims``."""
+        for axis, d in enumerate(dims):
+            if isinstance(d, str) and "*" not in d:
+                self.source.setdefault(d, (name, axis, len(dims)))
+
+    def need(self, words: List[str]) -> None:
+        """Note the symbols a line will want as values (see ``check``)."""
+        kind = words[0]
+        if kind == "ones":
+            dims = [_word(w) for w in words[2:]]
+        elif kind == "const":
+            what, _, text = words[2].partition(":")
+            dims = [_word(text)] if what == "recip" else []
+        elif kind == "expand":
+            bar = words.index("/")
+            dims = [_word(w) for w in words[bar + 1 :]]
+        else:
+            return
+        for d in dims:
+            self.needed.update(_mono(d)[1])
+
+    def check(self) -> None:
+        missing = sorted(self.needed - set(self.source))
+        if missing:
+            raise UnsupportedOpError(
+                f"no tensor of the slice has the symbolic size {missing[0]} along an axis of its own"
+            )
+
+    def vector(self, symbol: str) -> str:
+        """Ones, one for each entry along the axis of that size."""
+        if symbol not in self.vectors:
+            b = self.b
+            name, axis, rank = self.source[symbol]
+            zeros = b.op(
+                "Cast", [b.op("Less", [name, name])], to=onnx.TensorProto.FLOAT
+            )
+            others = [a for a in range(rank) if a != axis]
+            if others:
+                zeros = b.op("ReduceSum", [zeros, _int64(b, others)], keepdims=0)
+            self.vectors[symbol] = b.op(
+                "Add", [zeros, b.shared_const(1.0, "proved_one")], "proved_size"
+            )
+        return self.vectors[symbol]
+
+    def line(self, d: str) -> str:
+        """Ones along one axis whose size is the monomial ``d``."""
+        b = self.b
+        coefficient, symbols = _mono(d)
+        result = self.vector(symbols[0])
+        factors = [self.vector(symbol) for symbol in symbols[1:]]
+        if coefficient != 1:
+            factors.append(
+                b.const(np.ones([coefficient], dtype=np.float32), "proved_ones")
+            )
+        for factor in factors:
+            grid = b.op(
+                "Mul",
+                [
+                    b.op("Reshape", [result, _int64(b, [-1, 1])]),
+                    b.op("Reshape", [factor, _int64(b, [1, -1])]),
+                ],
+            )
+            result = b.op("Reshape", [grid, _int64(b, [-1])])
+        return result
+
+    def ones(self, dims: Sequence[Union[int, str]], name: Optional[str] = None) -> str:
+        """A tensor of ones of shape ``dims``."""
+        b = self.b
+        rank = len(dims)
+        result = b.const(
+            np.ones([d if isinstance(d, int) else 1 for d in dims], dtype=np.float32),
+            "proved_ones",
+        )
+        for axis, d in enumerate(dims):
+            if isinstance(d, int):
+                continue
+            along = b.op(
+                "Reshape",
+                [self.line(d), _int64(b, [1] * axis + [-1] + [1] * (rank - axis - 1))],
+            )
+            result = b.op("Mul", [result, along])
+        if name is None:
+            return result
+        b.nodes.append(onnx.helper.make_node("Identity", [result], [name]))
+        return name
+
+    def reciprocal(self, d: str, name: str) -> None:
+        """``1 / d`` as a scalar named ``name``."""
+        b = self.b
+        coefficient, symbols = _mono(d)
+        total = b.shared_const(float(coefficient), "proved_const")
+        for symbol in symbols:
+            total = b.op(
+                "Mul", [total, b.op("ReduceSum", [self.vector(symbol)], keepdims=0)]
+            )
+        b.nodes.append(
+            onnx.helper.make_node(
+                "Div", [b.shared_const(1.0, "proved_one"), total], [name]
+            )
+        )
+
+
+def _reshape_steps(
+    source: List[Union[int, str]], target: List[Union[int, str]]
+) -> List[tuple]:
+    """How to take a tensor of shape ``source`` to shape ``target`` when
+    sizes in them are symbolic: ONNX ``Reshape`` steps (a shape of numbers,
+    where 0 copies the size at the same place of the input and one -1 is
+    worked out) and ``Transpose`` steps.
+
+    :raises UnsupportedOpError: when it cannot be done without knowing a size.
+    """
+
+    def shape_for(src, tgt):
+        shape = [d if isinstance(d, int) else None for d in tgt]
+        for i, d in enumerate(tgt):
+            if shape[i] is None and i < len(src) and src[i] == d:
+                shape[i] = 0
+        if shape.count(None) > 1:
+            return None
+        return [-1 if d is None else d for d in shape]
+
+    direct = shape_for(source, target)
+    if direct is not None:
+        return [("reshape", direct)]
+    # Only axes of size 1 come or go (a squeeze, an unsqueeze): move the 1s
+    # to the end, where the other sizes can be copied, and back.
+    core = [d for d in source if d != 1]
+    if core == [d for d in target if d != 1]:
+        steps = []
+        order = [i for i, d in enumerate(source) if d != 1] + [
+            i for i, d in enumerate(source) if d == 1
+        ]
+        if order != list(range(len(source))):
+            steps.append(("transpose", order))
+        ones = len(target) - len(core)
+        if ones != len(source) - len(core):
+            steps.append(("reshape", [0] * len(core) + [1] * ones))
+        # Now core ++ [1] * ones; the target has those in another order.
+        places = iter(range(len(core)))
+        spare = iter(range(len(core), len(target)))
+        back = [next(spare) if d == 1 else next(places) for d in target]
+        if back != list(range(len(target))):
+            steps.append(("transpose", back))
+        return steps
+    raise UnsupportedOpError(
+        f"a reshape of {source} to {target} needs a size that is only known when the graph runs"
+    )
+
+
+def _emit_reshapes(
+    b: qat_graph.GraphBuilder, steps: List[tuple], source: str, name: str
+) -> None:
+    if not steps:
+        b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
+        return
+    for i, (kind, value) in enumerate(steps):
+        out = name if i == len(steps) - 1 else b.name("proved_shape")
+        if kind == "reshape":
+            b.nodes.append(
+                onnx.helper.make_node("Reshape", [source, _int64(b, value)], [out])
+            )
+        else:
+            b.nodes.append(
+                onnx.helper.make_node("Transpose", [source], [out], perm=value)
+            )
+        source = out
+
+
+def _emit_constant(
+    b: qat_graph.GraphBuilder, words: List[str], sizes: "_Sizes"
+) -> None:
     if words[0] == "ones":
+        dims = [_word(w) for w in words[2:]]
+        if not _numbers(dims):
+            sizes.ones(dims, words[1])
+            return
         b.initializer.append(
             onnx.numpy_helper.from_array(
                 np.ones([int(d) for d in words[2:]], dtype=np.float32), words[1]
             )
         )
+        return
+    what, _, text = words[2].partition(":")
+    if what == "recip" and not text.isdigit():
+        sizes.reciprocal(_word(text), words[1])
         return
     b.initializer.append(
         onnx.numpy_helper.from_array(
@@ -1228,7 +1625,9 @@ def _constant_value(text: str) -> float:
     raise RuntimeError(f"unexpected constant from the proved autograd: {text!r}")
 
 
-def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> None:
+def _emit_shaped(
+    b: qat_graph.GraphBuilder, words: List[str], source: str, sizes: "_Sizes"
+) -> None:
     kind, name = words[0], words[1]
     if kind == "reshape":
         b.nodes.append(
@@ -1247,8 +1646,23 @@ def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> No
     # expand / sumto NAME SRC P D... / F-or-E...
     leading = int(words[3])
     bar = words.index("/")
-    small = [int(d) for d in words[4:bar]]
-    rest = [int(d) for d in words[bar + 1 :]]
+    small = [_word(d) for d in words[4:bar]]
+    rest = [_word(d) for d in words[bar + 1 :]]
+    symbolic = not (_numbers(small) and _numbers(rest))
+    if kind == "expand" and symbolic:
+        # As below, with the ones built from the sizes at run time. They have
+        # the rank of the result, so the new leading axes come with the
+        # multiplication and no Reshape has to be told a size.
+        ones = rest[:leading] + [
+            e if d == 1 and e != 1 else 1 for d, e in zip(small, rest[leading:])
+        ]
+        if not leading and all(d == 1 for d in ones):
+            b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
+        else:
+            b.nodes.append(
+                onnx.helper.make_node("Mul", [source, sizes.ones(ones)], [name])
+            )
+        return
     if kind == "expand":
         # SRC has shape D; the result has shape F = (P new axes) ++ E, and
         # axis i of D is repeated where D[i] is 1 and E[i] is not. A broadcast
@@ -1283,7 +1697,22 @@ def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> No
             else onnx.helper.make_node("Identity", [source], [name])
         )
         return
-    if not axes:
+    if leading and symbolic:
+        # The leading axes are summed away rather than reshaped away.
+        kept = [a for a in axes if a >= leading]
+        if kept:
+            source = b.op(
+                "ReduceSum", [source, _int64(b, kept)], "proved_sum", keepdims=1
+            )
+        b.nodes.append(
+            onnx.helper.make_node(
+                "ReduceSum",
+                [source, _int64(b, list(range(leading)))],
+                [name],
+                keepdims=0,
+            )
+        )
+    elif not axes:
         b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
     elif not leading:
         b.nodes.append(
