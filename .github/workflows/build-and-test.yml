@@ -48,7 +48,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     env:
       # Keep in step with .github/workflows/proved-grad.yml and onnxsim/proved_grad.py's text format.
-      NFCXX_REF: 7252ae698f74555852d58612175069753ce18854
+      NFCXX_REF: 22b9db3e3fc0288033b8cbb8a8407c602585e02e
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,6 +76,18 @@ jobs:
         with:
           name: proved-autograd-bundle-${{ matrix.os }}
           path: ${{ runner.temp }}/bundle
+      # The same module as portable C, for the wheels QBE's assembly does not serve: macOS, Windows (cross-built)
+      # and Pyodide. One bundle for all of them; it does not depend on the machine that writes it.
+      - name: Write the portable C bundle
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -c "$RUNNER_TEMP/cbundle" \
+            lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
+      - uses: actions/upload-artifact@v7
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          name: proved-autograd-cbundle
+          path: ${{ runner.temp }}/cbundle
 
   build_wheels:
     needs: proved_autograd_bundle
@@ -96,7 +108,9 @@ jobs:
       # of another version, so the action's post-job --show-stats fails the job
       # ("failed to fill whole buffer") after a successful build -- the same clash
       # the jobs below avoid. Use the action's binary on macOS.
-      CIBW_BEFORE_BUILD_MACOS: "python3 -m pip install --break-system-packages cmake ninja setuptools nanobind"
+      # ... and the proved gradient library from the portable C bundle, as on Linux: no bundle, or a build that
+      # fails, and the wheel goes without it.
+      CIBW_BEFORE_BUILD_MACOS: "python3 -m pip install --break-system-packages cmake ninja setuptools nanobind && (test ! -f {project}/_proved_cbundle/build.sh || bash {project}/scripts/build_proved_autograd.sh {project}/_proved_cbundle || echo 'no proved autograd library in this wheel')"
       # z3-solver is intentionally NOT installed on any of these per-platform/
       # per-Python legs: tests/test_formal_verify_*.py's own shared helper
       # (tests/_formal_verify_common.py) does `pytest.importorskip("z3")`, so
@@ -188,6 +202,13 @@ jobs:
       with:
         name: proved-autograd-bundle-${{ matrix.os }}
         path: _proved_bundle
+    - name: Proved autograd sources (portable C)
+      if: startsWith(matrix.os, 'macos')
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        name: proved-autograd-cbundle
+        path: _proved_cbundle
     - name: Build onnxsim wheels
       uses: pypa/cibuildwheel@v4.4.0
       env:
@@ -362,6 +383,10 @@ jobs:
   # wheel. See scripts/cross/README.md.
   build_wheels_windows_cross:
     name: Cross-build Windows wheel on Ubuntu (${{ matrix.artifact }}, llvm-mingw)
+    # The proved gradient library is cross-built from the portable C bundle (build_windows_wheel.sh, step 5b), when
+    # that job produced one.
+    needs: proved_autograd_bundle
+    if: ${{ !cancelled() }}
     env:
       # Cache C++ compilation across runs (host protoc, target abseil/protobuf,
       # onnx/onnxsim), matching the native build_wheels job.
@@ -394,6 +419,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install nanobind==2.12.0 wheel setuptools
+      - name: Proved autograd sources (portable C)
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: proved-autograd-cbundle
+          path: _proved_cbundle
       - name: Cross-build wheel (llvm-mingw)
         env:
           BACKEND: llvm-mingw
@@ -561,7 +592,8 @@ jobs:
   # 2025_0, which is what this pin matches -- see docs/wasm_pyodide.md.
   build_wheel_pyodide:
     name: Build wheel (wasm32, Pyodide)
-    if: ${{ github.event_name != 'pull_request' }}
+    needs: proved_autograd_bundle
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     env:
@@ -634,6 +666,22 @@ jobs:
         run: |
           . ./emsdk/emsdk_env.sh
           pyodide xbuildenv install "${PYODIDE_VERSION}"
+
+      # The proved gradient library as an Emscripten side module in the package (onnxsim.proved_grad loads it with
+      # ctypes), from the portable C bundle. Built with the emsdk activated above, the version Pyodide itself is
+      # built with. Without the bundle, or if it does not build, the wheel goes without it.
+      - name: Proved autograd sources (portable C)
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: proved-autograd-cbundle
+          path: _proved_cbundle
+      - name: Build the proved autograd side module
+        run: |
+          . ./emsdk/emsdk_env.sh
+          if [ -f _proved_cbundle/build.sh ]; then
+            bash scripts/build_proved_autograd.sh _proved_cbundle pyodide || echo "::warning::no proved autograd library in this wheel"
+          fi
 
       - name: Build the Pyodide wheel
         run: |

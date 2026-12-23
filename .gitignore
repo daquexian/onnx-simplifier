@@ -269,3 +269,6 @@ scripts/android/tinygrad_hexagon_bridge/topk/topk_kernel.h
 
 # The proved autograd sources a wheel build downloads (see build-and-test.yml).
 _proved_bundle/
+_proved_cbundle/
+onnxsim/onnx_autograd.dll
+onnxsim/libonnx_autograd.dylib

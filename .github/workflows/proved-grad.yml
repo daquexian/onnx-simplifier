@@ -8,6 +8,13 @@ name: Proved Gradients
 # The library job checks the proofs (lake build), builds the library, and runs
 # nfcxx's own comparison of it against Lean's compiler; the test job runs the
 # finite-difference experiment through onnxruntime on the wheel of this branch.
+#
+# The portable and pyodide jobs build the same module from its portable C form
+# with each platform's own compiler -- Linux, macOS, Windows, and Emscripten
+# for Pyodide -- and check that build against nfcxx's fixtures with ctypes. No
+# onnxsim wheel is involved: they answer "does the library work on this
+# platform" on every pull request, where the full wheel matrix (which ships it,
+# build-and-test.yml) runs the gradient tests on top.
 
 on:
   workflow_dispatch:
@@ -15,6 +22,8 @@ on:
     paths:
       - "onnxsim/proved_grad.py"
       - "scripts/build_proved_autograd.sh"
+      - "scripts/check_proved_autograd.py"
+      - "scripts/pyodide_proved_autograd_test.mjs"
       - "onnxsim/graph_grad.py"
       - "onnxsim/qat_graph.py"
       - "tests/test_proved_grad.py"
@@ -31,7 +40,7 @@ permissions:
 env:
   # The nfcxx commit lean/Autograd is taken from. Bump it together with
   # onnxsim/proved_grad.py when the library's text format changes.
-  NFCXX_REF: 7252ae698f74555852d58612175069753ce18854
+  NFCXX_REF: 22b9db3e3fc0288033b8cbb8a8407c602585e02e
 
 jobs:
   library:
@@ -66,6 +75,100 @@ jobs:
         with:
           name: proved-autograd-bundle
           path: ${{ runner.temp }}/bundle
+      - name: Write the portable C bundle
+        run: |
+          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -c "$RUNNER_TEMP/cbundle" \
+            lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
+          cp -r tests/lean-pathb/autograd/cases "$RUNNER_TEMP/cbundle/cases"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: proved-autograd-cbundle
+          path: ${{ runner.temp }}/cbundle
+
+  # The portable C bundle, built by each platform's own compiler and loaded
+  # with ctypes: the answers must be the ones Lean's compiler gives.
+  portable:
+    name: Portable C build on ${{ matrix.os }}
+    needs: library
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: proved-autograd-cbundle
+          path: _proved_cbundle
+      - name: Build the library
+        env:
+          # The Windows runner's MinGW-w64 gcc; elsewhere the system compiler.
+          CC: ${{ startsWith(matrix.os, 'windows') && 'gcc' || 'cc' }}
+          ONNXSIM_PROVED_AUTOGRAD_C: "1"
+        run: |
+          bash scripts/build_proved_autograd.sh _proved_cbundle
+          ls -la onnxsim/*autograd*
+      - name: Check it against the fixtures
+        run: python scripts/check_proved_autograd.py "$(ls "$PWD"/onnxsim/*autograd.* | head -1)" _proved_cbundle/cases
+
+  # ... and as an Emscripten side module inside Pyodide, with the toolchain
+  # pins of build-and-test.yml's build_wheel_pyodide job. Pyodide gives the
+  # call no stack of its own, so this also runs a 3000-node program and a
+  # 50000-entry table: too deep a recursion ends the interpreter.
+  pyodide:
+    name: Portable C build inside Pyodide
+    needs: library
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EMSCRIPTEN_VERSION: "4.0.9"
+      PYODIDE_VERSION: "0.29.4"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v8
+        with:
+          name: proved-autograd-cbundle
+          path: _proved_cbundle
+      - name: Install emsdk ${{ env.EMSCRIPTEN_VERSION }}
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+          ./emsdk/emsdk install "${EMSCRIPTEN_VERSION}"
+          ./emsdk/emsdk activate "${EMSCRIPTEN_VERSION}"
+      - name: Build the side module
+        run: |
+          . ./emsdk/emsdk_env.sh
+          bash scripts/build_proved_autograd.sh _proved_cbundle pyodide
+      - name: Run it inside Pyodide ${{ env.PYODIDE_VERSION }}
+        run: |
+          python3 - <<'PY'
+          lines = ["input x 4 4"]
+          prev = "x"
+          for i in range(3000):
+              lines.append("node t%d %s %s" % (i, "Tanh" if i % 2 else "Neg", prev))
+              prev = "t%d" % i
+          open("deep_chain.txt", "w").write("\n".join(lines + ["output " + prev, ""]))
+          n = 50000
+          table = ",".join("-" if i % 7 == 0 else str((i * 7919) % n) for i in range(n))
+          open("deep_table.txt", "w").write("input x %d\nnode t Index:%d|%s x\nnode u Tanh t\noutput u\n" % (n, n, table))
+          PY
+          mkdir -p "$RUNNER_TEMP/pyodide-env"
+          cp scripts/pyodide_proved_autograd_test.mjs "$RUNNER_TEMP/pyodide-env/"
+          cd "$RUNNER_TEMP/pyodide-env"
+          npm install --no-save "pyodide@${PYODIDE_VERSION}"
+          node ./pyodide_proved_autograd_test.mjs "$GITHUB_WORKSPACE/onnxsim/libonnx_autograd.so" \
+            "$GITHUB_WORKSPACE/_proved_cbundle/cases" "$GITHUB_WORKSPACE/scripts/check_proved_autograd.py" \
+            "$GITHUB_WORKSPACE/deep_chain.txt" "$GITHUB_WORKSPACE/deep_table.txt"
 
   # The wheel the way a release builds it: the library compiled from the
   # bundle inside the manylinux container and shipped in the package.

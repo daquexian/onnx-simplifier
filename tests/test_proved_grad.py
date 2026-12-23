@@ -14,6 +14,9 @@ skipped unless ``ONNXSIM_PROVED_AUTOGRAD`` names it; the refusals that do not
 need it always run.
 """
 
+import os
+import sys
+
 import numpy as np
 import onnx
 import pytest
@@ -768,3 +771,50 @@ def test_missing_library_is_an_error_not_a_fallback():
             library="/nonexistent/libonnx_autograd.so",
         )
     assert b.nodes == []
+
+
+def test_packaged_library_name_per_platform():
+    """Each platform's loader gets the file name it expects; Pyodide
+    (Emscripten) loads a side module under the Linux name."""
+    name = proved_grad._packaged_name
+    assert name("linux") == "libonnx_autograd.so"
+    assert name("emscripten") == "libonnx_autograd.so"
+    assert name("darwin") == "libonnx_autograd.dylib"
+    assert name("win32") == "onnx_autograd.dll"
+    assert os.path.basename(proved_grad.PACKAGED_LIBRARY) == name(sys.platform)
+
+
+def test_unloadable_packaged_library_falls_back(tmp_path, monkeypatch):
+    """A packaged library this machine cannot load must not take
+    build_backward down with it: one warning, then the hand-written rules.
+    (An explicitly configured one that cannot be loaded stays an error.)"""
+    broken = tmp_path / "libonnx_autograd.so"
+    broken.write_bytes(b"not a shared library")
+    monkeypatch.delenv(proved_grad.ENV_VAR, raising=False)
+    monkeypatch.delenv(proved_grad.ENV_STRICT, raising=False)
+    monkeypatch.setattr(proved_grad, "PACKAGED_LIBRARY", str(broken))
+    monkeypatch.setattr(proved_grad, "_unloadable", set())
+    assert proved_grad.enabled()
+
+    def slice_():
+        return _slice(
+            """
+            g (float[2] X) => (float[2] Y) {
+              Y = Neg(X)
+            }
+            """
+        )
+
+    b, nodes, shapes = slice_()
+    with pytest.warns(RuntimeWarning, match="hand-written"):
+        assert (
+            proved_grad.try_build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"]) is None
+        )
+    assert b.nodes == []
+    assert not proved_grad.enabled()
+
+    monkeypatch.setattr(proved_grad, "_unloadable", set())
+    monkeypatch.setenv(proved_grad.ENV_VAR, str(broken))
+    b, nodes, shapes = slice_()
+    with pytest.raises(proved_grad.ProvedAutogradUnavailable):
+        proved_grad.try_build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"])

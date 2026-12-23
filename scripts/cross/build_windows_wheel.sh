@@ -344,6 +344,27 @@ if [[ "${BACKEND}" == "llvm-mingw" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 5b. The machine-checked gradient library (docs/proved-grad.md), when its
+#     portable C sources are here: _proved_cbundle/, made by nfcxx's
+#     `scripts/lean-pathb-run.sh -c` (CI downloads it; see build-and-test.yml).
+#     Plain C, no Python: one DLL serves every Python version. Without it, or
+#     if it does not build, the wheel goes without and onnxsim uses the
+#     hand-written rules.
+# ---------------------------------------------------------------------------
+PROVED_CBUNDLE="${PROVED_CBUNDLE:-${REPO_ROOT}/_proved_cbundle}"
+rm -f "${REPO_ROOT}/onnxsim/onnx_autograd.dll"
+if [[ -f "${PROVED_CBUNDLE}/build.sh" ]]; then
+  echo "== [5b] proved autograd library =="
+  if [[ "${BACKEND}" == "llvm-mingw" ]]; then
+    proved_cc="${LLVM_MINGW_DIR}/bin/x86_64-w64-mingw32-clang"
+  else
+    proved_cc="x86_64-w64-mingw32-gcc"
+  fi
+  CC="${proved_cc}" bash "${REPO_ROOT}/scripts/build_proved_autograd.sh" "${PROVED_CBUNDLE}" windows \
+    || echo "warning: the proved autograd library did not build; the wheel goes without it"
+fi
+
+# ---------------------------------------------------------------------------
 # 6. Pack the wheel
 # ---------------------------------------------------------------------------
 echo "== [6/6] packing wheel =="

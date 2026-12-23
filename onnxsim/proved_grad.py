@@ -53,7 +53,9 @@ Without it :func:`build_backward_proved` raises
 
 import ctypes
 import os
+import sys
 import threading
+import warnings
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -168,13 +170,29 @@ _libraries: Dict[str, ctypes.CDLL] = {}
 _lock = threading.Lock()
 
 
-#: Where a wheel that ships the library keeps it (the Linux wheels do; see
-#: scripts/build_proved_autograd.sh).
+def _packaged_name(platform: str) -> str:
+    """The file name of the library inside the package, as that platform's
+    loader expects it."""
+    if platform.startswith("win") or platform == "cygwin":
+        return "onnx_autograd.dll"
+    if platform == "darwin":
+        return "libonnx_autograd.dylib"
+    # Linux, and Emscripten (Pyodide), where it is a side module.
+    return "libonnx_autograd.so"
+
+
+#: Where a wheel that ships the library keeps it (see
+#: scripts/build_proved_autograd.sh and docs/proved-grad.md, "Platforms").
 PACKAGED_LIBRARY = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "libonnx_autograd.so"
+    os.path.dirname(os.path.abspath(__file__)), _packaged_name(sys.platform)
 )
 
 _OFF = ("0", "off", "false", "no")
+
+#: The packaged library, once it has turned out not to load here (see
+#: :func:`try_build_backward`): it is then not in use for the rest of the
+#: process.
+_unloadable: set = set()
 
 
 def library_path() -> Optional[str]:
@@ -190,7 +208,9 @@ def library_path() -> Optional[str]:
         return None
     if configured:
         return configured
-    return PACKAGED_LIBRARY if os.path.exists(PACKAGED_LIBRARY) else None
+    if PACKAGED_LIBRARY in _unloadable or not os.path.exists(PACKAGED_LIBRARY):
+        return None
+    return PACKAGED_LIBRARY
 
 
 def enabled() -> bool:
@@ -1293,14 +1313,33 @@ def try_build_backward(
     a target that is not an input of the slice) returns ``None`` with ``b``
     untouched, and the caller falls back to the hand-written rules -- unless
     ``ONNXSIM_PROVED_AUTOGRAD_STRICT`` is set, in which case the refusal is
-    raised. A library that is configured but cannot be loaded is an error
-    either way.
+    raised. A library that ``ONNXSIM_PROVED_AUTOGRAD`` names but that cannot
+    be loaded is an error either way. The one shipped in the package is
+    different: nobody asked for it, so if this machine cannot load it (a
+    platform the build was never run on) that is a warning, once, and the
+    hand-written rules from then on -- again unless the strict variable is
+    set.
     """
     global last_refusal
     if not enabled():
         return None
     try:
         result = build_backward_proved(b, nodes, shapes, grad_outputs, targets)
+    except ProvedAutogradUnavailable as error:
+        strict = os.environ.get(ENV_STRICT, "0") not in ("", "0")
+        if os.environ.get(ENV_VAR) or strict:
+            raise
+        _unloadable.add(PACKAGED_LIBRARY)
+        warnings.warn(
+            f"{error}; using the hand-written gradient rules instead "
+            f"(set {ENV_VAR}=0 to silence this)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        engine_counts["handwritten"] += 1
+        last_refusal = str(error)
+        refusal_counts[last_refusal] = refusal_counts.get(last_refusal, 0) + 1
+        return None
     except ValueError as error:  # UnsupportedOpError is one
         if os.environ.get(ENV_STRICT, "0") not in ("", "0"):
             raise

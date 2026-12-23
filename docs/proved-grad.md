@@ -123,14 +123,14 @@ The signature is `graph_grad.build_backward`'s.
 asks the proved implementation first whenever it is in use
 (`proved_grad.enabled()`):
 
-- **The Linux wheels ship the library** (`onnxsim/libonnx_autograd.so`, built
-  from nfcxx's source bundle by `scripts/build_proved_autograd.sh` inside the
-  wheel's manylinux container), and there it is on by default.
+- **A wheel that ships the library has it on by default**: the Linux, macOS,
+  Windows and Pyodide wheels are all built to (see "Platforms" below).
 - `ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so` names another build
   of it; `ONNXSIM_PROVED_AUTOGRAD=0` switches it off.
-- The macOS, Windows and Pyodide wheels and the C++/browser path have no
-  library (the compiler behind it targets x86-64, arm64 and riscv64 through
-  QBE, and has only been run on Linux), and use the hand-written rules.
+- A packaged library that this machine cannot load is a warning, once, and
+  the hand-written rules from then on; one the variable names is an error.
+- The C++/browser path (`ported_graph_grad`) does not use it: it has the
+  hand-written rules only.
 
 What happens to a slice:
 
@@ -153,6 +153,49 @@ broadcast is a multiplication by a constant of ones over the repeated axes,
 `Sign` is two comparisons, a squeeze is a `Reshape`, and an index-table read
 is a `Gather` and a mask. Only the nodes the requested gradients depend on are
 added.
+
+## Platforms
+
+The library is one Lean module, compiled by nfcxx's Lean frontend, in two
+forms. `scripts/build_proved_autograd.sh` takes either:
+
+| wheel | library in the package | built from | checked how |
+|---|---|---|---|
+| Linux x86-64, arm64 | `libonnx_autograd.so` | assembly (QBE), in the manylinux container | the gradient tests, in CI and locally |
+| macOS | `libonnx_autograd.dylib` | portable C, by the runner's clang | CI only: never built or run outside it |
+| Windows | `onnx_autograd.dll` | portable C, cross-compiled with llvm-mingw | cross-built locally (imports: the UCRT and `KERNEL32` only); run in CI only |
+| Pyodide (wasm32) | `libonnx_autograd.so`, an Emscripten side module | portable C, by `emcc` | run locally inside Pyodide 0.29.4 with `ctypes`; CI |
+
+The portable C form (`lean-pathb-run.sh -c` in nfcxx) is the same lowered
+module written as C99 instead of assembly, with the runtime built without its
+POSIX-only parts. Built on Linux it answers every fixture as the assembly
+build does, and the whole gradient suite passes on it; built for wasm32 (WASI
+and Emscripten) it answers the same fixtures identically. `proved-grad.yml`'s
+`portable` and `pyodide` jobs build it with each platform's own compiler on
+every pull request and compare with the fixtures
+(`scripts/check_proved_autograd.py`, standard library only).
+
+Two things differ by platform:
+
+- **Where the call runs.** On Linux, macOS and Windows a call runs on a thread
+  of its own with a large stack. Pyodide has no threads, so there it runs on
+  the interpreter's stack, and WebAssembly's call stack is about a megabyte
+  that nobody can enlarge. The first Pyodide run ended the interpreter
+  ("Maximum call stack size exceeded") on a CNN with 96x96 feature maps. The
+  causes were fixed in nfcxx (tail-recursive list functions, the adjoints in a
+  list, the sweep as a proved loop); the build without threads is now held to
+  a 256 kB stack for 3000 nodes and a 50000-entry table, and inside Pyodide a
+  5000-node chain and a 200000-entry table go through. A graph deeper than
+  anything tried would still end the interpreter rather than raise.
+- **What has not been run.** macOS and Windows builds exist only as CI jobs
+  that have not run yet. Nothing in the C is specific to Linux, and the
+  Windows DLL links, but "it compiles" is all that is known until those jobs
+  do run.
+
+`ported_graph_grad` (the C++ port behind the browser build) has no proved
+counterpart. The same C could be linked into it, but the bridge that turns a
+graph into the library's text and its answer back into nodes exists in Python
+only (`proved_grad.py`), and porting that is not done.
 
 ## What it costs
 

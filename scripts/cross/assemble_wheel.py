@@ -130,6 +130,14 @@ def main() -> int:
     # the cross-compiled extension (Windows loads it as <name>.pyd)
     shutil.copy2(args.pyd, pkg_dir / "onnxsim_cpp2py_export.pyd")
 
+    # the machine-checked gradient library, when build_windows_wheel.sh built
+    # one (scripts/build_proved_autograd.sh DIR windows); onnxsim.proved_grad
+    # loads it with ctypes, and without it uses the hand-written rules
+    proved = src_pkg / "onnx_autograd.dll"
+    if proved.exists():
+        shutil.copy2(proved, pkg_dir / proved.name)
+        print(f"including {proved.name}")
+
     (dist_info / "METADATA").write_text(METADATA.format(version=version))
     (dist_info / "WHEEL").write_text(WHEEL.format(tag=tag))
     (dist_info / "entry_points.txt").write_text(ENTRY_POINTS)
