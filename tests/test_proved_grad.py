@@ -548,7 +548,8 @@ def test_a_shape_that_does_not_follow_from_the_slice_is_refused():
 def test_build_backward_uses_the_proved_rules_only_when_configured(monkeypatch):
     model = _model(_CASES["mlp"])
     shapes = _static_shapes(model)
-    monkeypatch.delenv(proved_grad.ENV_VAR, raising=False)
+    monkeypatch.setenv(proved_grad.ENV_VAR, "0")
+    assert not proved_grad.enabled()
     before = dict(proved_grad.engine_counts)
     graph_grad.build_backward(
         qat_graph.GraphBuilder("bw_"),

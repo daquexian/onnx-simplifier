@@ -13,8 +13,6 @@ Python rule walk (``build_backward`` with an explicit ``rules`` table never
 delegates) and, for the qat_graph emitters, the original Python emission
 transcribed below."""
 
-import os
-
 import numpy as np
 import onnx
 import onnx.inliner
@@ -23,7 +21,7 @@ from onnx import TensorProto, numpy_helper, parser
 from onnx.reference import ReferenceEvaluator
 
 import onnxsim
-from onnxsim import graph_grad, qat_graph
+from onnxsim import graph_grad, proved_grad, qat_graph
 
 RNG = np.random.default_rng(0)
 
@@ -32,7 +30,7 @@ RNG = np.random.default_rng(0)
 # (onnxsim.proved_grad), build_backward answers the slices it covers with
 # different nodes, so there is nothing to compare.
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    proved_grad.enabled(),
     reason="pins the hand-written rules' output; the proved implementation is configured",
 )
 

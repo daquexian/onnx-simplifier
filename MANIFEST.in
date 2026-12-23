@@ -23,3 +23,6 @@ include VERSION
 recursive-exclude third_party *.onnx *.pb
 recursive-exclude third_party *.zip
 recursive-exclude third_party *.so
+
+# The machine-checked gradient implementation, shipped inside the Linux wheels (scripts/build_proved_autograd.sh).
+include onnxsim/libonnx_autograd.so

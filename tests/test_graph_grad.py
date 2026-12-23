@@ -1477,7 +1477,7 @@ def test_a_variadic_max_is_refused_rather_than_guessed():
 
 
 @pytest.mark.skipif(
-    bool(os.environ.get(proved_grad.ENV_VAR)),
+    proved_grad.enabled(),
     reason="pins what the hand-written rule emits or refuses; the proved implementation is configured",
 )
 @pytest.mark.parametrize(
@@ -1534,7 +1534,6 @@ def test_the_new_rules_are_in_the_python_rule_table_and_the_cpp_port_agrees():
     graph_grad_test.cpp and qat_graph_parity_test.cpp check the C++ side the
     other way round, when the C++ is built; this is the check that runs with
     only Python."""
-    import os
     import re
 
     new = {"Abs", "Max", "Min", "Where"}
@@ -1911,7 +1910,7 @@ def test_the_emitted_backward_stays_inside_the_operator_allowlist():
     # proved implementation answering the slices it covers
     # (onnxsim.proved_grad) only the first half is checked: it writes a mean
     # as a sum times a constant, so nothing emits ReduceMean for those cases.
-    if os.environ.get(proved_grad.ENV_VAR):
+    if proved_grad.enabled():
         assert emitted <= set(graph_grad.BACKWARD_OPS)
     else:
         assert emitted == set(graph_grad.BACKWARD_OPS)
@@ -3195,7 +3194,7 @@ def _refused(body, fragment):
 
 
 @pytest.mark.skipif(
-    bool(os.environ.get(proved_grad.ENV_VAR)),
+    proved_grad.enabled(),
     reason="pins what the hand-written rule emits or refuses; the proved implementation is configured",
 )
 @pytest.mark.parametrize(

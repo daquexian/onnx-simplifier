@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:
       - "onnxsim/proved_grad.py"
+      - "scripts/build_proved_autograd.sh"
       - "onnxsim/graph_grad.py"
       - "onnxsim/qat_graph.py"
       - "tests/test_proved_grad.py"
@@ -30,39 +31,11 @@ permissions:
 env:
   # The nfcxx commit lean/Autograd is taken from. Bump it together with
   # onnxsim/proved_grad.py when the library's text format changes.
-  NFCXX_REF: 1a7caee3d238647e2b02445e75da710178b03cc8
+  NFCXX_REF: 7252ae698f74555852d58612175069753ce18854
 
 jobs:
-  build:
-    name: Build onnxsim wheel
-    runs-on: ubuntu-24.04
-    env:
-      SCCACHE_GHA_ENABLED: "on"
-      ACTIONS_CACHE_SERVICE_V2: "on"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          fetch-depth: 0
-      - uses: mozilla-actions/sccache-action@v0.0.11
-      - name: Build cp311 wheel
-        uses: pypa/cibuildwheel@v4.4.0
-        env:
-          CIBW_BUILD: "cp311-manylinux_x86_64"
-          CIBW_ARCHS: native
-          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_ENVIRONMENT_PASS_LINUX: CI SCCACHE_GHA_ENABLED ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_CACHE_SERVICE_V2
-          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind"
-          CIBW_ENVIRONMENT: CMAKE_ARGS="-DONNX_USE_PROTOBUF_SHARED_LIBS=OFF" CMAKE_GENERATOR=Ninja CMAKE_CXX_COMPILER_LAUNCHER=sccache CMAKE_LINKER_TYPE=LLD
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel} --strip"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: onnxsim-wheel
-          path: ./wheelhouse/*.whl
-
   library:
-    name: Check the proofs and build the library (nfcxx)
+    name: Check the proofs and write the source bundle (nfcxx)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -85,20 +58,55 @@ jobs:
         run: scripts/setup-qbe.sh
       - name: Proofs, and the library against Lean's own compiler
         run: bash tests/lean-pathb/autograd/run.sh
-      - name: Build the library
+      - name: Write the source bundle
         run: |
-          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -l "$RUNNER_TEMP/libonnx_autograd.so" \
+          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -s "$RUNNER_TEMP/bundle" \
             lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
       - uses: actions/upload-artifact@v7
         with:
-          name: onnx-autograd-library
-          path: ${{ runner.temp }}/libonnx_autograd.so
+          name: proved-autograd-bundle
+          path: ${{ runner.temp }}/bundle
+
+  # The wheel the way a release builds it: the library compiled from the
+  # bundle inside the manylinux container and shipped in the package.
+  build:
+    name: Build onnxsim wheel with the library
+    needs: library
+    runs-on: ubuntu-24.04
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+      ACTIONS_CACHE_SERVICE_V2: "on"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: proved-autograd-bundle
+          path: _proved_bundle
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Build cp311 wheel
+        uses: pypa/cibuildwheel@v4.4.0
+        env:
+          CIBW_BUILD: "cp311-manylinux_x86_64"
+          CIBW_ARCHS: native
+          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_ENVIRONMENT_PASS_LINUX: CI SCCACHE_GHA_ENABLED ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_CACHE_SERVICE_V2
+          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind && bash {project}/scripts/build_proved_autograd.sh {project}/_proved_bundle"
+          CIBW_ENVIRONMENT: CMAKE_ARGS="-DONNX_USE_PROTOBUF_SHARED_LIBS=OFF" CMAKE_GENERATOR=Ninja CMAKE_CXX_COMPILER_LAUNCHER=sccache CMAKE_LINKER_TYPE=LLD
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel} --strip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: onnxsim-wheel
+          path: ./wheelhouse/*.whl
 
   test:
-    name: Proved gradients against finite differences
-    needs: [build, library]
+    name: Proved gradients, as the wheel ships them
+    needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -108,10 +116,6 @@ jobs:
         with:
           name: onnxsim-wheel
           path: wheelhouse
-      - uses: actions/download-artifact@v8
-        with:
-          name: onnx-autograd-library
-          path: ${{ runner.temp }}/proved
       - name: Install onnxsim wheel and the test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -119,11 +123,12 @@ jobs:
           python -m pip install wheelhouse/*.whl
       # Run from a neutral directory so the repo root's ./onnxsim source package
       # (without the compiled extension) does not shadow the installed wheel.
+      - name: The wheel ships the library and uses it by default
+        working-directory: ${{ runner.temp }}
+        run: python -c "from onnxsim import proved_grad; assert proved_grad.enabled(), 'no library in the wheel'; print(proved_grad.library_path())"
       # -rs lists skips: with the library present there must be none.
       - name: Run the proved-gradient tests
         working-directory: ${{ runner.temp }}
-        env:
-          ONNXSIM_PROVED_AUTOGRAD: ${{ runner.temp }}/proved/libonnx_autograd.so
         run: |
           pytest -v -rs "$GITHUB_WORKSPACE/tests/test_proved_grad.py" | tee proved.log
           ! grep -q "SKIPPED" proved.log
@@ -132,6 +137,11 @@ jobs:
       # rules has to hold for it too.
       - name: Run the gradient suite through the proved implementation
         working-directory: ${{ runner.temp }}
-        env:
-          ONNXSIM_PROVED_AUTOGRAD: ${{ runner.temp }}/proved/libonnx_autograd.so
         run: pytest -q "$GITHUB_WORKSPACE/tests/test_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_graph_grad_registry.py"
+      # ... and switched off, the hand-written rules and their C++ port are
+      # byte for byte what they were.
+      - name: Run the hand-written rules' own suites with the library switched off
+        working-directory: ${{ runner.temp }}
+        env:
+          ONNXSIM_PROVED_AUTOGRAD: "0"
+        run: pytest -q "$GITHUB_WORKSPACE/tests/test_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_ported_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_qat_parity.py"

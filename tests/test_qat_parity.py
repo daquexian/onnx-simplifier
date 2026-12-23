@@ -28,6 +28,8 @@ import os
 
 import pytest
 
+from onnxsim import proved_grad
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _GENERATOR = os.path.join(_ROOT, "scripts", "make_qat_parity_fixtures.py")
 _FIXTURE = os.path.join(_ROOT, "onnxsim", "qat_parity_fixtures.txt")
@@ -44,7 +46,7 @@ _REGENERATE = (
 # (onnxsim.proved_grad), build_backward answers the slices it covers with
 # different nodes, so there is nothing to compare.
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    proved_grad.enabled(),
     reason="pins the hand-written rules' output; the proved implementation is configured",
 )
 

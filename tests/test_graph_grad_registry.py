@@ -25,12 +25,10 @@ against ``qat_parity_fixtures.txt``.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 from test_graph_grad import _away_from_zero, _check, _model
 
-from onnxsim import graph_grad, qat_graph
+from onnxsim import graph_grad, proved_grad, qat_graph
 
 
 def _grad_reciprocal(ctx, node, g):
@@ -54,7 +52,7 @@ def _grad_sin(ctx, node, g):
 
 
 @pytest.mark.skipif(
-    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    proved_grad.enabled(),
     reason="Reciprocal has a proved rule, so it is not refused when that is configured",
 )
 def test_an_unregistered_op_is_refused_same_as_ever():

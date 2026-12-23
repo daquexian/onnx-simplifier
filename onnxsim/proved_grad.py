@@ -23,27 +23,22 @@ semantics of an op is what a runtime computes for the ONNX op of the same
 name; floating-point rounding; and the derivative table the theorem is stated
 against (``Relu``'s derivative is 0 at 0, as in :mod:`onnxsim.graph_grad`).
 
-**Scope.** The table in ``docs/proved-grad.md``: the elementwise ops with
-ONNX broadcasting, the activations, ``Softmax``/``LogSoftmax``, ``MatMul``
-with batch axes, ``Gemm``, the shape ops (``Expand``, ``Squeeze``,
-``Unsqueeze``, ``Reshape``, ``Flatten``, ``Transpose`` of the last two axes),
-``ReduceSum``/``ReduceMean``, the normalizations in their inference form,
-``Conv`` over two spatial axes without groups, ``AveragePool``, ``MaxPool``
-and ``GlobalAveragePool``. A slice outside that is refused
+**Scope.** The table in ``docs/proved-grad.md``, which is nearly everything
+:mod:`onnxsim.graph_grad` has a rule for. A slice outside it is refused
 (:class:`~onnxsim.graph_grad.UnsupportedOpError`), never approximated.
 Tensors are float32, and ``Softmax`` is read as from opset 13 on.
 
-Most of those are rewritten before they reach the proof, and the rewriting is
-part of the model, not of what is proved: a broadcasting operand becomes an
+Most operators are rewritten before they reach the proof, and the rewriting
+is part of the model, not of what is proved: a broadcasting operand becomes an
 ``Expand`` of that operand, a normalization the means and division it is
 defined by, a convolution a read through the table of its windows and a
-matrix product. The gradient may read such an intermediate value; it is then
-emitted as a node of its own.
+matrix product, a slice or a pad an index table. The gradient may read such
+an intermediate value; it is then emitted as a node of its own.
 
 **Who calls this.** :func:`onnxsim.graph_grad.build_backward`, through
-:func:`try_build_backward`, whenever ``ONNXSIM_PROVED_AUTOGRAD`` is set: a
-slice the proof covers gets its gradient from here, any other one from the
-hand-written rules.
+:func:`try_build_backward`, whenever the proved implementation is in use
+(:func:`enabled`): the Linux wheels ship the library and use it by default,
+``ONNXSIM_PROVED_AUTOGRAD`` names another one or (``0``) switches it off.
 
 **Getting the library.** In an nfcxx checkout, with Lean 4 (elan) and QBE::
 
@@ -173,12 +168,43 @@ _libraries: Dict[str, ctypes.CDLL] = {}
 _lock = threading.Lock()
 
 
+#: Where a wheel that ships the library keeps it (the Linux wheels do; see
+#: scripts/build_proved_autograd.sh).
+PACKAGED_LIBRARY = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "libonnx_autograd.so"
+)
+
+_OFF = ("0", "off", "false", "no")
+
+
+def library_path() -> Optional[str]:
+    """The library the proved implementation would be loaded from, or
+    ``None`` when it is not in use.
+
+    ``ONNXSIM_PROVED_AUTOGRAD`` decides: a path names the library; ``0`` (or
+    ``off``) turns the proved implementation off; unset, the library shipped
+    inside the package is used when there is one.
+    """
+    configured = os.environ.get(ENV_VAR)
+    if configured is not None and configured.strip().lower() in _OFF:
+        return None
+    if configured:
+        return configured
+    return PACKAGED_LIBRARY if os.path.exists(PACKAGED_LIBRARY) else None
+
+
+def enabled() -> bool:
+    """Whether :func:`onnxsim.graph_grad.build_backward` asks the proved
+    implementation first."""
+    return library_path() is not None
+
+
 def _load(library: Optional[str]) -> ctypes.CDLL:
-    path = library or os.environ.get(ENV_VAR)
+    path = library or library_path()
     if not path:
         raise ProvedAutogradUnavailable(
-            f"no proved autograd library: set {ENV_VAR} or pass library= "
-            "(see onnxsim.proved_grad's docstring for how to build it)"
+            f"no proved autograd library: this build does not ship one, and {ENV_VAR} "
+            "names none (see onnxsim.proved_grad's docstring for how to build it)"
         )
     with _lock:
         lib = _libraries.get(path)
@@ -1261,8 +1287,8 @@ def try_build_backward(
 ) -> Optional[Dict[str, str]]:
     """What :func:`onnxsim.graph_grad.build_backward` asks first.
 
-    With ``ONNXSIM_PROVED_AUTOGRAD`` unset this returns ``None`` and nothing
-    changes. With it set, the slice goes to the proved implementation; a slice
+    Where the proved implementation is not in use (:func:`enabled`) this
+    returns ``None`` and nothing changes. Otherwise the slice goes to it; a slice
     it refuses (an op without a proved rule, a symbolic shape, several seeds,
     a target that is not an input of the slice) returns ``None`` with ``b``
     untouched, and the caller falls back to the hand-written rules -- unless
@@ -1271,7 +1297,7 @@ def try_build_backward(
     either way.
     """
     global last_refusal
-    if not os.environ.get(ENV_VAR):
+    if not enabled():
         return None
     try:
         result = build_backward_proved(b, nodes, shapes, grad_outputs, targets)
