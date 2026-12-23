@@ -46,11 +46,19 @@
 /* Every heap object starts with the count and the kind. A constructor keeps its field count and tag in the rest of
  * the kind's word (the lowered code writes and reads that word whole: kind | nfields << 16 | tag << 32), so its
  * fields start at 16 bytes, as Lean's 8-byte header plus a word would; other kinds leave those bits unused. */
+/* The lowered code reads kind, nfields and tag out of the 64-bit word at byte 8 (kind in its low 16 bits, the tag in
+ * its high 32): the fields are laid out so that word is the same on a big-endian machine. */
 typedef struct Hdr {
   int64_t rc;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  uint32_t tag;
+  uint16_t nfields;
+  uint16_t kind;
+#else
   uint16_t kind;
   uint16_t nfields;
   uint32_t tag;
+#endif
 } Hdr;
 
 typedef struct Ctor {

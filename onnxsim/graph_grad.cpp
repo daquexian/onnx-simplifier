@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "raw_data_le.h"
+
 // The gradient is not written here. It is emitted by the machine-checked
 // `backward` of nfcxx's lean/Autograd, compiled to C and linked into this
 // library (third_party/proved_autograd; docs/proved-grad.md says what is
@@ -131,39 +133,33 @@ std::vector<int64_t> IntegerValues(const onnx::TensorProto& tensor) {
     for (size_t at = 0; at + width <= raw.size(); at += width) {
       switch (type) {
         case onnx::TensorProto::INT64: {
-          int64_t v;
-          std::memcpy(&v, raw.data() + at, 8);
-          values.push_back(v);
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<int64_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::UINT64: {
-          uint64_t v;
-          std::memcpy(&v, raw.data() + at, 8);
-          values.push_back(static_cast<int64_t>(v));
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<uint64_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::INT32: {
-          int32_t v;
-          std::memcpy(&v, raw.data() + at, 4);
-          values.push_back(v);
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<int32_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::UINT32: {
-          uint32_t v;
-          std::memcpy(&v, raw.data() + at, 4);
-          values.push_back(v);
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<uint32_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::INT16: {
-          int16_t v;
-          std::memcpy(&v, raw.data() + at, 2);
-          values.push_back(v);
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<int16_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::UINT16: {
-          uint16_t v;
-          std::memcpy(&v, raw.data() + at, 2);
-          values.push_back(v);
+          values.push_back(
+              static_cast<int64_t>(onnxsim::LoadLE<uint16_t>(raw.data() + at)));
           break;
         }
         case onnx::TensorProto::INT8:
@@ -299,16 +295,20 @@ onnx::TensorProto ReadInitializer(const std::string& line, int32_t float_type) {
   if (kind == "i64") {
     tensor.set_data_type(onnx::TensorProto::INT64);
     for (const std::string& v : values) {
-      const int64_t n = std::stoll(v);
+      int64_t n = std::stoll(v);
+      // raw_data is little-endian whatever the host is.
+      if (!onnxsim::kHostIsLittleEndian) onnxsim::ReverseBytes(&n, sizeof(n));
       raw.append(reinterpret_cast<const char*>(&n), sizeof(n));
     }
   } else {
     tensor.set_data_type(float_type);
     const auto append = [&](float f) {
       if (float_type == onnx::TensorProto::DOUBLE) {
-        const double d = f;
+        double d = f;
+        if (!onnxsim::kHostIsLittleEndian) onnxsim::ReverseBytes(&d, sizeof(d));
         raw.append(reinterpret_cast<const char*>(&d), sizeof(d));
       } else {
+        if (!onnxsim::kHostIsLittleEndian) onnxsim::ReverseBytes(&f, sizeof(f));
         raw.append(reinterpret_cast<const char*>(&f), sizeof(f));
       }
     };
@@ -537,38 +537,45 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
   Plan plan;
   std::map<std::string, std::optional<std::string>> grads;
   for (const std::string& line : Differentiate(text)) {
-    if (line.rfind("grad ", 0) == 0) {
-      const std::vector<std::string> words = Words(line);
-      grads[words.at(1)] = words.at(2) == "-"
-                               ? std::optional<std::string>()
-                               : std::optional<std::string>(words.at(2));
-    } else if (line.rfind("assume ", 0) == 0) {
-      // A size is a product of symbols and numbers (`2*s0`).
-      const std::vector<std::string> words = Words(line);
-      std::vector<std::string> sides;
-      for (size_t i = 1; i < words.size(); ++i) {
-        std::string side;
-        std::istringstream factors(words[i]);
-        for (std::string factor; std::getline(factors, factor, '*');) {
-          const auto found = called.find(factor);
-          side += (side.empty() ? "" : "*") +
-                  (found == called.end() ? factor : found->second);
+    try {
+      if (line.rfind("grad ", 0) == 0) {
+        const std::vector<std::string> words = Words(line);
+        grads[words.at(1)] = words.at(2) == "-"
+                                 ? std::optional<std::string>()
+                                 : std::optional<std::string>(words.at(2));
+      } else if (line.rfind("assume ", 0) == 0) {
+        // A size is a product of symbols and numbers (`2*s0`).
+        const std::vector<std::string> words = Words(line);
+        std::vector<std::string> sides;
+        for (size_t i = 1; i < words.size(); ++i) {
+          std::string side;
+          std::istringstream factors(words[i]);
+          for (std::string factor; std::getline(factors, factor, '*');) {
+            const auto found = called.find(factor);
+            side += (side.empty() ? "" : "*") +
+                    (found == called.end() ? factor : found->second);
+          }
+          sides.push_back(side);
         }
-        sides.push_back(side);
+        plan.assumed.emplace_back(sides.at(0), sides.at(1));
+      } else if (line.rfind("init ", 0) == 0) {
+        Item item;
+        item.tensor = ReadInitializer(line, b.float_type());
+        plan.items.push_back(std::move(item));
+      } else if (line.rfind("node ", 0) == 0) {
+        Item item;
+        item.is_node = true;
+        item.node = ReadNode(line, b.float_type());
+        plan.items.push_back(std::move(item));
+      } else if (!line.empty()) {
+        throw std::runtime_error("unexpected line from the proved autograd: " +
+                                 line);
       }
-      plan.assumed.emplace_back(sides.at(0), sides.at(1));
-    } else if (line.rfind("init ", 0) == 0) {
-      Item item;
-      item.tensor = ReadInitializer(line, b.float_type());
-      plan.items.push_back(std::move(item));
-    } else if (line.rfind("node ", 0) == 0) {
-      Item item;
-      item.is_node = true;
-      item.node = ReadNode(line, b.float_type());
-      plan.items.push_back(std::move(item));
-    } else if (!line.empty()) {
-      throw std::runtime_error("unexpected line from the proved autograd: " +
-                               line);
+
+    } catch (const std::out_of_range&) {
+      // A line that does not have the words its kind has: say which.
+      throw std::runtime_error("malformed line from the proved autograd: '" +
+                               line + "'");
     }
   }
   for (const std::string& target : targets) {
