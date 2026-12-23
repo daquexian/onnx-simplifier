@@ -131,3 +131,12 @@ std::map<std::string, std::string> BuildBackwardSymbolic(
     const std::map<std::string, std::string>& grad_outputs,
     const std::vector<std::string>& targets,
     SizeAssumptions* assumptions = nullptr);
+
+// Whether the proved autograd is linked into this library (not under MSVC).
+bool HasProvedAutograd();
+
+// The proved autograd itself: a program in its text format in, its answer out
+// (nfcxx's lean/Autograd/Onnx.lean and Emit.lean; "ok" or "error: REASON" on
+// the first line). onnxsim/proved_grad.py calls it through the extension.
+// Throws std::runtime_error when there is none, or when it fails.
+std::string ProvedDifferentiateText(const std::string& text);

@@ -206,7 +206,7 @@ jobs:
       # (without the compiled extension) does not shadow the installed wheel.
       - name: The wheel ships the library
         working-directory: ${{ runner.temp }}
-        run: python -c "from onnxsim import proved_grad; assert proved_grad.available(), 'no library in the wheel'; print(proved_grad.library_path())"
+        run: python -c "from onnxsim import proved_grad; assert proved_grad.available(), 'no library in the wheel'; assert proved_grad.library_path() is None and proved_grad._linked(), 'the extension has it, once'"
       # -rs lists skips: with the library present there must be none.
       - name: Run the proved-gradient tests
         working-directory: ${{ runner.temp }}

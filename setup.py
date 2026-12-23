@@ -311,7 +311,14 @@ def build_proved_autograd():
     has no other implementation, so a build without it cannot differentiate;
     it can still simplify, which is why a failure here is a loud warning and
     not the end of the build.
+
+    Only where the extension does not serve: it has the library linked in
+    (CMakeLists.txt, ONNXSIM_PROVED_AUTOGRAD), except when MSVC compiled it,
+    and under Pyodide onnxsim.proved_grad uses the file.
     """
+    pyodide = sysconfig.get_platform().startswith('emscripten') or os.environ.get('PYODIDE')
+    if not (pyodide or sys.platform == 'win32'):
+        return
     names = ('libonnx_autograd.so', 'libonnx_autograd.dylib', 'onnx_autograd.dll')
     package = os.path.join(TOP_DIR, 'onnxsim')
     if any(os.path.exists(os.path.join(package, name)) for name in names):
@@ -323,7 +330,7 @@ def build_proved_autograd():
         print('warning: no proved autograd library in this build', file=sys.stderr)
         return
     command = ['bash', script, bundle]
-    if sysconfig.get_platform().startswith('emscripten') or os.environ.get('PYODIDE'):
+    if pyodide:
         command.append('pyodide')
     environment = dict(os.environ, PYTHON=sys.executable)
     try:

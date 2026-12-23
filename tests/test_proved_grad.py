@@ -1256,6 +1256,50 @@ _OPEN_AXIS_CASES = {
         """,
         ["X", "W"],
     ),
+    "last_places": (
+        """
+        g (float[N,L,4] X) => (float[N,2,4] Y) {
+          s1 = Constant <value = int64[1] {-2}> ()
+          e1 = Constant <value = int64[1] {9223372036854775807}> ()
+          s2 = Constant <value = int64[1] {0}> ()
+          e2 = Constant <value = int64[1] {2}> ()
+          ax = Constant <value = int64[1] {1}> ()
+          A = Slice(X, s1, e1, ax)
+          B = Slice(X, s2, e2, ax)
+          Y = Mul(A, B)
+        }
+        """,
+        ["X"],
+    ),
+    "prefix_and_suffix": (
+        """
+        g (float[N,2,4] P, float[N,L,4] X, float[N,1,4] Q) => (float[N,K,4] Y) {
+          C = Concat <axis = 1> (P, X, Q)
+          Y = Mul(C, C)
+        }
+        """,
+        ["P", "X", "Q"],
+    ),
+    "some_places": (
+        """
+        g (float[N,L,4] X) => (float[N,2,2,4] Y) {
+          i = Constant <value = int64[2,2] {-1, -2, -1, -1}> ()
+          G = Gather <axis = 1> (X, i)
+          Y = Mul(G, G)
+        }
+        """,
+        ["X"],
+    ),
+    "split_before": (
+        """
+        g (float[4,L] X) => (float[2,L] Y) {
+          sizes = Constant <value = int64[2] {2, 2}> ()
+          A, B = Split <axis = 0> (X, sizes)
+          Y = Mul(A, B)
+        }
+        """,
+        ["X"],
+    ),
     "pad_and_trim": (
         """
         g (float[N,L,4] X) => (float[N,K,5] Y) {
@@ -1290,7 +1334,7 @@ def test_slices_and_pads_along_a_symbolic_axis(case):
             .replace("L,", f"{length},")
             .replace("M]", f"{length - 1}]")
             .replace("M,", f"{length - 1},")
-            .replace("K,", f"{length + 1},")
+            .replace("K,", f"{length + (3 if case == 'prefix_and_suffix' else 1)},")
         )
         reference = _gradient_session(static, _static_shapes(static), targets)
         feeds = {

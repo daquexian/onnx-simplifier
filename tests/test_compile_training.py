@@ -18,8 +18,8 @@ import pytest
 from onnx import parser
 
 import onnxsim
-from onnxsim import backend, graph_grad
-from onnxsim.compile_training import CustomOptimizer
+from onnxsim import backend, compile_training, graph_grad
+from onnxsim.compile_training import CustomOptimizer, compile_training_loop
 
 ort = pytest.importorskip("onnxruntime")
 
@@ -576,3 +576,101 @@ def test_gradient_check_flags_underflow_only_in_fp16_backward():
     fp32 = onnxsim.compile_training_loop(model, "loss", ("w",), gradient_ranges=ranges)
     fp32.step_graph
     assert fp32.gradient_report.vanishing_free
+
+
+def _image_model(**dims):
+    """A small convolutional regressor with a pool and a global average, so
+    that no parameter depends on the size of the image."""
+    rng = np.random.default_rng(7)
+    size = {"n": "N", "h": "H", "w": "W", **dims}
+    model = _model(
+        f"""
+        agraph (float[{size["n"]},2,{size["h"]},{size["w"]}] x, float[{size["n"]},3] y) => (float loss)
+        {{
+            c = Conv<kernel_shape=[3,3], pads=[1,1,1,1]>(x, k)
+            r = Tanh(c)
+            p = MaxPool<kernel_shape=[2,2], strides=[2,2]>(r)
+            a = GlobalAveragePool(p)
+            f = Flatten<axis=1>(a)
+            diff = Sub(f, y)
+            sq = Mul(diff, diff)
+            loss = ReduceMean<keepdims=0>(sq)
+        }}
+        """,
+        initializer=[_f32(rng.standard_normal((3, 2, 3, 3)) * 0.3, "k")],
+    )
+    return model
+
+
+def _image_batch(rng, n, h, w):
+    return {
+        "x": rng.standard_normal((n, 2, h, w)).astype(np.float32),
+        "y": rng.standard_normal((n, 3)).astype(np.float32),
+    }
+
+
+@pytest.mark.parametrize("forward_providers", [None, ["CPUExecutionProvider"]])
+def test_images_of_varying_size(forward_providers):
+    """One loop over batches of different sizes does what a static loop of
+    each batch's size does, handed the state from one to the next."""
+    pytest.importorskip("onnxruntime")
+    rng = np.random.default_rng(3)
+    batches = [
+        _image_batch(rng, *size)
+        for size in ((2, 4, 4), (2, 6, 4), (1, 4, 4), (2, 4, 4), (2, 6, 4))
+    ]
+    loop = compile_training_loop(
+        _image_model(), "loss", ["k"], forward_providers=forward_providers
+    )
+    kernel = onnx.numpy_helper.to_array(_image_model().graph.initializer[0])
+    moments = None
+    for t, feeds in enumerate(batches):
+        n, _, h, w = feeds["x"].shape
+        static = compile_training_loop(_image_model(n=n, h=h, w=w), "loss", ["k"])
+        # The static loop of this size, in the state the sizes before left.
+        names = [name for name in static.initial_state if name != "k"]
+        state = dict(zip(names, moments or [np.zeros_like(kernel)] * len(names)))
+        state["k"] = kernel
+        static._state = {
+            name: compile_training.backend.as_ort_value(state[name])
+            for name in static._state
+        }
+        static._t = t
+        want = static(feeds, 0.05)
+        got = loop(feeds, 0.05)
+        assert got == pytest.approx(want, rel=1e-5)
+        kernel = static.parameters()["k"]
+        np.testing.assert_allclose(loop.parameters()["k"], kernel, rtol=1e-4, atol=1e-6)
+        moments = [compile_training._to_numpy(static._state[name]) for name in names]
+    # Three sizes, each compiled once.
+    assert len(loop._by_sizes) == 3
+
+
+def test_sizes_are_compiled_once_and_the_oldest_forgotten(monkeypatch):
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setattr(compile_training, "MAX_COMPILED_SIZES", 2)
+    rng = np.random.default_rng(3)
+    loop = compile_training_loop(_image_model(), "loss", ["k"])
+    seen = []
+    compile_ = loop._compile
+    loop._compile = lambda model: (seen.append(1), compile_(model))
+    for h, compilations in ((4, 1), (4, 1), (6, 2), (4, 2), (8, 3), (4, 3), (6, 4)):
+        loop(_image_batch(rng, 2, h, 4), 0.01)
+        assert len(seen) == compilations, h
+    assert loop._t == 7
+
+
+def test_feeds_that_contradict_the_model_are_refused():
+    rng = np.random.default_rng(3)
+    loop = compile_training_loop(_image_model(), "loss", ["k"])
+    feeds = _image_batch(rng, 2, 4, 4)
+    with pytest.raises(ValueError, match="'N' is 2 in 'x' and 3 in 'y'"):
+        loop({**feeds, "y": np.zeros((3, 3), np.float32)}, 0.1)
+    with pytest.raises(ValueError, match="the model says"):
+        loop({**feeds, "x": np.zeros((2, 5, 4, 4), np.float32)}, 0.1)
+    with pytest.raises(ValueError, match="no value for the model input 'y'"):
+        loop({"x": feeds["x"]}, 0.1)
+    with pytest.raises(RuntimeError, match="no step graph before the first call"):
+        loop.step_graph
+    with pytest.raises(ValueError, match="static input"):
+        compile_training_loop(_image_model(), "loss", ["k"], quantize_forward=True)

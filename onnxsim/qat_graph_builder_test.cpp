@@ -268,11 +268,12 @@ void EveryOpAnyBuilderMethodEmitsIsEpFriendly() {
 // only pins that the C++ copy says the same thing.
 void EpFriendlyOpsHasExactlyThePythonSetsMembers() {
   const std::set<std::string> expected = {
-      "Abs",     "Add",     "Cast",     "Clip",    "Div",        "Exp",
-      "Gather",  "Greater", "Identity", "Less",    "MatMul",     "Mul",
-      "Neg",     "Pad",     "Pow",      "Reshape", "ReduceMean", "ReduceSum",
-      "Sigmoid", "Sign",    "Slice",    "Sqrt",    "Sub",        "Transpose"};
-  CheckEqual(expected.size(), size_t{24}, "the Python set has 24 members");
+      "Abs",  "Add",     "Cast",       "Clip",      "Concat",
+      "Div",  "Exp",     "Gather",     "Greater",   "Identity",
+      "Less", "MatMul",  "Mul",        "Neg",       "Pad",
+      "Pow",  "Reshape", "ReduceMean", "ReduceSum", "Sigmoid",
+      "Sign", "Slice",   "Sqrt",       "Sub",       "Transpose"};
+  CheckEqual(expected.size(), size_t{25}, "the Python set has 25 members");
   Check(EpFriendlyOps() == expected, "EpFriendlyOps() equals EP_FRIENDLY_OPS");
   Check(EpFriendlyOps().count("Round") == 0,
         "Round stays out of EpFriendlyOps");

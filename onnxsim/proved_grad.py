@@ -31,9 +31,10 @@ defined by, a convolution a read through the table of its windows and a
 matrix product, a slice or a pad an index table. The gradient may read such
 an intermediate value; it is then emitted as a node of its own.
 
-**The library.** Built into the package from ``third_party/proved_autograd``
-by ``setup.py`` (``docs/proved-grad.md``, "Where the library comes from").
-``ONNXSIM_PROVED_AUTOGRAD`` names another build of it. Without one,
+**The library.** Linked into onnxsim's extension from
+``third_party/proved_autograd``, for the C++ API and this module both
+(``docs/proved-grad.md``, "Platforms"). ``ONNXSIM_PROVED_AUTOGRAD`` names
+another build of it, as a shared library. Without one,
 :func:`build_backward_proved` raises :class:`ProvedAutogradUnavailable`.
 """
 
@@ -75,7 +76,8 @@ def _packaged_name(platform: str) -> str:
     return "libonnx_autograd.so"
 
 
-#: Where a wheel that ships the library keeps it (see
+#: Where the library is as a file of its own, in builds whose extension does
+#: not have it or that do not use that copy: Windows with MSVC, Pyodide (see
 #: scripts/build_proved_autograd.sh and docs/proved-grad.md, "Platforms").
 PACKAGED_LIBRARY = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), _packaged_name(sys.platform)
@@ -83,9 +85,10 @@ PACKAGED_LIBRARY = os.path.join(
 
 
 def library_path() -> Optional[str]:
-    """The library the proved implementation is loaded from: the one
-    ``ONNXSIM_PROVED_AUTOGRAD`` names, else the one shipped inside the
-    package; ``None`` when there is neither."""
+    """The shared library the proved implementation would be loaded from: the
+    one ``ONNXSIM_PROVED_AUTOGRAD`` names, else the one shipped inside the
+    package; ``None`` when there is neither (the extension's own copy, which
+    is no file, is used then)."""
     configured = os.environ.get(ENV_VAR)
     if configured:
         return configured
@@ -125,10 +128,51 @@ def _load(library: Optional[str]) -> ctypes.CDLL:
     return lib
 
 
-def available(library: Optional[str] = None) -> bool:
-    """Whether the proved autograd's library can be loaded."""
+def _linked() -> Optional[Callable[[bytes], bytes]]:
+    """The copy of the library linked into onnxsim's own extension, which the
+    C++ API uses; ``None`` where there is none (an MSVC build), and under
+    Pyodide, where the library shipped beside it is the one that is tested."""
+    if sys.platform == "emscripten":
+        return None
     try:
-        _load(library)
+        from onnxsim import onnxsim_cpp2py_export as extension
+    except ImportError:
+        return None
+    if not getattr(extension, "_has_proved_autograd", lambda: False)():
+        return None
+    return extension._proved_differentiate
+
+
+def _call_library(library: Optional[str]) -> Callable[[bytes], bytes]:
+    """What runs a program: the library named (by the caller, or by
+    ``ONNXSIM_PROVED_AUTOGRAD``), else the one linked into the extension, else
+    the one shipped in the package."""
+    if not library and not os.environ.get(ENV_VAR):
+        linked = _linked()
+        if linked is not None:
+            return linked
+    lib = _load(library)
+
+    def call(data: bytes) -> bytes:
+        length = ctypes.c_size_t()
+        pointer = lib.leanrt_call_string(data, len(data), ctypes.byref(length))
+        if not pointer:
+            raise RuntimeError(
+                "the proved autograd failed: "
+                + (lib.leanrt_last_panic() or b"").decode("utf-8", "replace")
+            )
+        try:
+            return ctypes.string_at(pointer, length.value)
+        finally:
+            lib.leanrt_free_string(pointer)
+
+    return call
+
+
+def available(library: Optional[str] = None) -> bool:
+    """Whether there is a proved autograd to call."""
+    try:
+        _call_library(library)
     except ProvedAutogradUnavailable:
         return False
     return True
@@ -142,19 +186,7 @@ def differentiate_text(text: str, library: Optional[str] = None) -> List[str]:
     :raises UnsupportedOpError: when the program is refused -- an op without
             a rule, or operands whose shapes do not fit.
     """
-    lib = _load(library)
-    data = text.encode("utf-8")
-    length = ctypes.c_size_t()
-    pointer = lib.leanrt_call_string(data, len(data), ctypes.byref(length))
-    if not pointer:
-        raise RuntimeError(
-            "the proved autograd failed: "
-            + (lib.leanrt_last_panic() or b"").decode("utf-8", "replace")
-        )
-    try:
-        result = ctypes.string_at(pointer, length.value).decode("utf-8")
-    finally:
-        lib.leanrt_free_string(pointer)
+    result = _call_library(library)(text.encode("utf-8")).decode("utf-8")
     lines = result.split("\n")
     if lines[0] == "ok":
         return lines[1:]

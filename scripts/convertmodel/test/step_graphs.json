@@ -4,6 +4,7 @@
   "Add",
   "Cast",
   "Clip",
+  "Concat",
   "Div",
   "Exp",
   "Gather",
@@ -1449,17 +1450,21 @@
    "file": "step_next_token.onnx",
    "builder": "onnxsim.graph_grad.build_backward with a symbolic sequence length",
    "ops": {
-    "Add": 3,
+    "Add": 7,
+    "Cast": 2,
+    "Concat": 1,
     "Div": 1,
     "Identity": 1,
+    "Less": 2,
     "MatMul": 2,
-    "Mul": 12,
+    "Mul": 15,
     "Neg": 2,
     "Pad": 2,
     "ReduceMean": 1,
-    "ReduceSum": 1,
+    "ReduceSum": 4,
+    "Reshape": 2,
     "Sigmoid": 1,
-    "Slice": 2,
+    "Slice": 3,
     "Sqrt": 1,
     "Sub": 3,
     "Transpose": 1
@@ -1644,10 +1649,10 @@
    ],
    "perStep": [],
    "referenceLosses": [
-    0.05430850759148598,
-    0.045584727078676224,
-    0.03814425691962242,
-    0.03210029751062393
+    0.2962903082370758,
+    0.25262200832366943,
+    0.21382524073123932,
+    0.18068751692771912
    ]
   }
  ]

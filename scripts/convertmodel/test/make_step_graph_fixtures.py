@@ -32,8 +32,8 @@ so a fixture cannot drift into describing a step graph onnxsim does not emit:
     find a backend limit: int64 is exactly what onnxruntime-web's WebNN backend
     is known to reject.
   * ``step_next_token.onnx``   -- ``build_backward`` for a sequence length it
-    does not know, which is what ``Slice`` and ``Pad`` are in the allowlist
-    for.
+    does not know, which is what ``Slice``, ``Pad`` and ``Concat`` are in the
+    allowlist for.
 
 Between them they cover every operator in ``EP_FRIENDLY_OPS`` -- the
 script asserts that, so the set growing a member with no fixture behind it
@@ -410,11 +410,12 @@ def build_next_token(rng: np.random.Generator) -> Dict:
     """A next-token objective: ``logits[:, :-1]`` against a target one place
     shorter, with a gradient built for a sequence length it does not know.
 
-    This is what ``Slice`` and ``Pad`` are in ``EP_FRIENDLY_OPS`` for. With a
-    static length the backward of a slice is a ``Gather`` through an index
-    table; with a symbolic one it is a ``Pad``, and the backward of a pad a
-    ``Slice``, both with constant bounds. The forward pads and trims so that
-    the backward holds both.
+    This is what ``Slice``, ``Pad`` and ``Concat`` are in ``EP_FRIENDLY_OPS``
+    for. With a static length the backward of a slice is a ``Gather`` through
+    an index table; with a symbolic one it is a ``Pad`` (or, for the last
+    place alone, a ``Concat`` with zeros), and the backward of a pad a
+    ``Slice``. The forward pads, trims and reads the last place so that the
+    backward holds all three.
     """
     batch, length, kin, out = 2, 5, 4, 3
     b = qat_graph.GraphBuilder("nt_")
@@ -423,6 +424,8 @@ def build_next_token(rng: np.random.Generator) -> Dict:
         "nt_ends": [-1],
         "nt_axes": [1],
         "nt_pads": [0, 1, 0, 0, 0, 0],
+        "nt_last": [-1],
+        "nt_open": [np.iinfo(np.int64).max],
     }
     for name, values in ints.items():
         b.initializer.append(
@@ -436,7 +439,9 @@ def build_next_token(rng: np.random.Generator) -> Dict:
         onnx.helper.make_node("Identity", ["n"], ["h"]),
         onnx.helper.make_node("Pad", ["h", "nt_pads"], ["shifted"]),
         onnx.helper.make_node("Sigmoid", ["shifted"], ["s"]),
-        onnx.helper.make_node("Slice", ["s", "nt_starts", "nt_ends", "nt_axes"], ["y"]),
+        onnx.helper.make_node("Slice", ["s", "nt_starts", "nt_ends", "nt_axes"], ["cut"]),
+        onnx.helper.make_node("Slice", ["s", "nt_last", "nt_open", "nt_axes"], ["end"]),
+        onnx.helper.make_node("Add", ["cut", "end"], ["y"]),
     ]
     b.nodes.extend(forward)
     middle = ("N", "L", out)

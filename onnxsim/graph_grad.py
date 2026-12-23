@@ -37,13 +37,14 @@ from onnxsim import qat_graph
 # ``Where`` and boolean logic (a mask is a float 0/1 from
 # ``Cast(Greater(...))``, multiplied in), ``Expand`` (a broadcast is a multiply
 # by ones), ``Shape`` (a size only known at run time is read off a tensor that
-# has it), and anything resembling control flow. ``Slice`` and ``Pad`` are used
-# along an axis whose size is only known at run time, with constant bounds;
+# has it), and anything resembling control flow. ``Slice``, ``Pad`` and
+# ``Concat`` are used along an axis whose size is only known at run time;
 # along any other axis an index table does (qat_graph.py says why they pass).
 BACKWARD_OPS = frozenset(
     {
         "Add",
         "Cast",
+        "Concat",
         "Div",
         "Exp",
         "Gather",

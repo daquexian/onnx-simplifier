@@ -123,10 +123,11 @@ const std::set<std::string>& EpFriendlyOps() {
   // alias without an actual node). Not a coverage gap: Identity is a plain
   // copy with no arithmetic at all.
   static const std::set<std::string> kOps = {
-      "Abs",     "Add",     "Cast",     "Clip",    "Div",        "Exp",
-      "Gather",  "Greater", "Identity", "Less",    "MatMul",     "Mul",
-      "Neg",     "Pad",     "Pow",      "Reshape", "ReduceMean", "ReduceSum",
-      "Sigmoid", "Sign",    "Slice",    "Sqrt",    "Sub",        "Transpose"};
+      "Abs",  "Add",     "Cast",       "Clip",      "Concat",
+      "Div",  "Exp",     "Gather",     "Greater",   "Identity",
+      "Less", "MatMul",  "Mul",        "Neg",       "Pad",
+      "Pow",  "Reshape", "ReduceMean", "ReduceSum", "Sigmoid",
+      "Sign", "Slice",   "Sqrt",       "Sub",       "Transpose"};
   return kOps;
 }
 
