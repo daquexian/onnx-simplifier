@@ -1,0 +1,12 @@
+input x N L 8
+input w 8 8
+node q MatMul x w
+node qt Transpose:0,2,1 q
+node a MatMul q qt
+node p Softmax:2 a
+node o MatMul p x
+node f Reshape:N*L,8 o
+node m ReduceMean:1,0 f
+output m
+emit dY
+want x w

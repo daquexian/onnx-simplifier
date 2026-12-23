@@ -1,0 +1,13 @@
+node Mul grad_0 dY s|
+node Mul grad_1 dY t|
+node Mul grad_2 t t|
+node Mul grad_3 grad_0 grad_2|
+node Sub grad_4 grad_0 grad_3|
+node Transpose grad_5 w|perm=1,0
+node MatMul grad_6 grad_4 grad_5|
+node Transpose grad_7 x|perm=1,0
+node MatMul grad_8 grad_7 grad_4|
+grad x grad_6
+grad w grad_8
+grad s grad_1
+exit 0
