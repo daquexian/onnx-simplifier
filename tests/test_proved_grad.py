@@ -282,6 +282,127 @@ _CASES = {
           Y = Reshape(P, back)
         }
         """,
+    "piecewise": """
+        g (float[3,4] X, float[4] S) => (float[3,4] Y) {
+          A = Abs(X)
+          L = LeakyRelu <alpha = 0.2> (X)
+          E = Elu <alpha = 1.5> (X)
+          P = PRelu(X, S)
+          T = Softplus(X)
+          F = Erf(X)
+          U = Add(A, L)
+          V = Add(E, P)
+          W = Mul(T, F)
+          Q = Add(U, V)
+          Y = Add(Q, W)
+        }
+        """,
+    "extremes": """
+        g (float[3,4] X, float[4] B, float[3,1] C) => (float[3,4] Y)
+        <float lo = {-0.4}, float hi = {0.6}>
+        {
+          M0 = Max(X, B)
+          M = Max(M0, C)
+          N = Min(X, B)
+          K = Clip(X, lo, hi)
+          J = Clip(X, lo)
+          S = Add(M, N)
+          T = Add(K, J)
+          Y = Mul(S, T)
+        }
+        """,
+    "reduce_extremes": """
+        g (float[2,3,4] X, float[2,4] W) => (float[2,1,4] Y)
+        <int64[1] mid = {1}>
+        {
+          A = ReduceMax <axes = [1], keepdims = 0> (X)
+          B = ReduceMin <axes = [1], keepdims = 0> (X)
+          C = ReduceMax <axes = [1], keepdims = 1> (X)
+          D = ReduceMin <axes = [-2], keepdims = 1> (X)
+          E = Mul(A, W)
+          F = Sub(E, B)
+          G = Unsqueeze(F, mid)
+          H = Mul(C, D)
+          Y = Add(G, H)
+        }
+        """,
+    "where": """
+        g (float[3,4] X, float[4] Z) => (float[3,4] Y) {
+          C = Greater(X, Z)
+          N = IsNaN(X)
+          A = Where(C, X, Z)
+          Y = Where(N, Z, A)
+        }
+        """,
+    # Every operator that only moves entries around: each is one index table.
+    "moves": """
+        g (float[2,3,4] X, float[2,2,3] W) => (float[2,2,8] Y)
+        <int64[2] starts = {1, -3}, int64[2] ends = {3, 100}, int64[2] axes = {1, 2}, int64[2] steps = {1, 2},
+         int64[6] pads = {0, 1, 0, 0, 0, 1}, int64[2] picks = {2, 0}>
+        {
+          S = Slice(X, starts, ends, axes, steps)
+          C = Concat <axis = 2> (S, W, S)
+          P = Pad <mode = "reflect"> (C, pads)
+          T = Transpose <perm = [0, 2, 1]> (P)
+          Q = Transpose <perm = [2, 0, 1]> (T)
+          G = Gather <axis = 0> (Q, picks)
+          Y = Transpose <perm = [1, 0, 2]> (G)
+        }
+        """,
+    "split": """
+        g (float[2,6] X) => (float[2,3] Y)
+        <int64[2] sizes = {2, 4}, int64[4] pads = {0, 1, 0, 0}>
+        {
+          A, B = Split <axis = 1> (X, sizes)
+          D, M = Dropout(B)
+          L, R = Split <axis = 1> (D)
+          U = Mul(L, A)
+          V = Sub(U, R)
+          Y = Pad(V, pads)
+        }
+        """,
+    "depth_to_space": """
+        g (float[1,8,2,3] X, float[1,2,4,6] W) => (float[1,2,4,6] Y) {
+          A = DepthToSpace <blocksize = 2> (X)
+          B = DepthToSpace <blocksize = 2, mode = "CRD"> (X)
+          C = Mul(A, W)
+          Y = Add(C, B)
+        }
+        """,
+    "conv_groups": """
+        g (float[2,4,5,5] X, float[6,2,3,3] W, float[6] B, float[4,1,2,2] D) => (float[2,6,2,2] Y)
+        <int64[1] s0 = {0}, int64[1] s1 = {6}, int64[1] s2 = {1}>
+        {
+          C = Conv <group = 2, pads = [1, 1, 1, 1]> (X, W, B)
+          E = Conv <group = 4> (X, D)
+          P = MaxPool <kernel_shape = [3, 3], strides = [2, 2], pads = [1, 0, 0, 1]> (C)
+          Q = MaxPool <kernel_shape = [2, 2], strides = [2, 2]> (E)
+          F = Concat <axis = 1> (Q, Q)
+          G = Slice(F, s0, s1, s2)
+          Y = Mul(P, G)
+        }
+        """,
+    "one_spatial_axis": """
+        g (float[2,3,9] X, float[4,3,3] W, float[4] B) => (float[2,4,2] Y) {
+          C = Conv <strides = [2], pads = [1, 0]> (X, W, B)
+          A = AveragePool <kernel_shape = [2], pads = [1, 1]> (C)
+          Y = MaxPool <kernel_shape = [2], strides = [2], dilations = [2]> (A)
+        }
+        """,
+    "pool_variants": """
+        g (float[1,2,5,6] X) => (float[1,2,3,3] Y) {
+          A = AveragePool <kernel_shape = [3, 2], strides = [2, 2], pads = [1, 0, 1, 0], count_include_pad = 0> (X)
+          B = MaxPool <kernel_shape = [2, 2], strides = [1, 2], dilations = [2, 1]> (X)
+          Y = Mul(A, B)
+        }
+        """,
+    "gemm_scaled": """
+        g (float[3,4] A, float[4,2] W, float[2] C) => (float[3,2] Y) {
+          G = Gemm <alpha = 0.5, beta = 2.0> (A, W, C)
+          H = Gemm <alpha = 3.0, transB = 1> (G, G)
+          Y = MatMul(H, G)
+        }
+        """,
     "batchnorm_2d": """
         g (float[4,3] X, float[3] S, float[3] B, float[3] M, float[3] V) => (float[4,3] Y) {
           Y = BatchNormalization(X, S, B, M, V)
@@ -444,8 +565,8 @@ def test_build_backward_falls_back_for_a_slice_the_proof_does_not_cover(monkeypa
     covered = _model(_CASES["mlp"])
     uncovered = _model(
         """
-        g (float[2,3] X) => (float[2,3] Y) {
-          Y = Erf(X)
+        g (float[2,3] X) => (double[2,3] Y) {
+          Y = Cast <to = 11> (X)
         }
         """
     )
@@ -458,10 +579,10 @@ def test_build_backward_falls_back_for_a_slice_the_proof_does_not_cover(monkeypa
         assert target in grads
     assert proved_grad.engine_counts["proved"] == before["proved"] + 1
     assert proved_grad.engine_counts["handwritten"] == before["handwritten"] + 1
-    assert "Erf" in proved_grad.last_refusal
+    assert "Cast" in proved_grad.last_refusal
 
     monkeypatch.setenv(proved_grad.ENV_STRICT, "1")
-    with pytest.raises(graph_grad.UnsupportedOpError, match="Erf"):
+    with pytest.raises(graph_grad.UnsupportedOpError, match="Cast"):
         graph_grad.build_backward(
             qat_graph.GraphBuilder("bw_"),
             list(uncovered.graph.node),
@@ -504,30 +625,7 @@ def test_op_without_a_proved_rule_is_refused():
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
 
 
-@needs_library
-def test_a_general_permutation_is_refused():
-    b, nodes, shapes = _slice(
-        """
-        g (float[2,3,4] X) => (float[4,2,3] Y) {
-          Y = Transpose <perm = [2, 0, 1]> (X)
-        }
-        """
-    )
-    with pytest.raises(graph_grad.UnsupportedOpError, match="last two axes"):
-        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
-    assert b.nodes == []
-
-
 def test_forms_outside_the_proved_ones_are_refused():
-    b, nodes, shapes = _slice(
-        """
-        g (float[2,3] A, float[3,2] B, float[2] C) => (float[2,2] Y) {
-          Y = Gemm <alpha = 0.5> (A, B, C)
-        }
-        """
-    )
-    with pytest.raises(graph_grad.UnsupportedOpError, match="alpha"):
-        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["A"])
     # Training-mode batch normalization re-estimates its statistics (and has
     # three outputs): onnx's own checker wants the full form, so the node is
     # built directly.
@@ -539,6 +637,101 @@ def test_forms_outside_the_proved_ones_are_refused():
         proved_grad.build_backward_proved(
             qat_graph.GraphBuilder("bw_"), [node], shapes, {"Y": "dY"}, ["X"]
         )
+
+
+@needs_library
+def test_quantize_pair_is_straight_through_like_the_hand_written_rule():
+    """``DequantizeLinear(QuantizeLinear(X))`` is differentiated as the
+    identity: a training convention both implementations share, not a
+    derivative, so there is no finite difference to compare with."""
+    model = _model(
+        """
+        g (float[3,4] X, float[3,4] W) => (float[3,4] Y)
+        <float scale = {0.25}, int8 zp = {0}>
+        {
+          Q = QuantizeLinear(X, scale, zp)
+          D = DequantizeLinear(Q, scale, zp)
+          Y = Mul(D, W)
+        }
+        """
+    )
+    rng = np.random.default_rng(0)
+    feeds = _feeds(model, rng)
+    seed = rng.standard_normal([3, 4]).astype(np.float32)
+    proved = _run(
+        _backward_model(model, ["X", "W"], proved_grad.build_backward_proved),
+        feeds,
+        seed,
+    )
+    np.testing.assert_allclose(proved[0], seed * feeds["W"], rtol=1e-6)
+    np.testing.assert_allclose(
+        proved[1], seed * np.round(feeds["X"] / 0.25) * 0.25, rtol=1e-5
+    )
+
+
+@needs_library
+def test_several_seeds_and_a_target_inside_the_slice():
+    """Two seeded tensors add up, and the gradient against a tensor the slice
+    itself computes is the one a slice starting there would give -- the two
+    things graph_grad.build_backward allows beyond one seed and input
+    targets."""
+    model = _model(
+        """
+        g (float[2,3] X, float[3,4] W) => (float[2,4] Y) {
+          H = MatMul(X, W)
+          T = Tanh(H)
+          Y = Mul(T, T)
+        }
+        """
+    )
+    shapes = _static_shapes(model)
+    shapes["T"] = [2, 4]
+    shapes["H"] = [2, 4]
+    rng = np.random.default_rng(1)
+    feeds = _feeds(model, rng)
+    seeds = {
+        "dY": rng.standard_normal([2, 4]).astype(np.float32),
+        "dT": rng.standard_normal([2, 4]).astype(np.float32),
+    }
+    outputs = []
+    for build in (proved_grad.build_backward_proved, graph_grad.build_backward):
+        b = qat_graph.GraphBuilder("bw_")
+        grads = build(
+            b, list(model.graph.node), shapes, {"Y": "dY", "T": "dT"}, ["W", "H"]
+        )
+        nodes = list(model.graph.node) + list(b.nodes)
+        nodes += [
+            onnx.helper.make_node("Identity", [grads[t]], [f"grad_{t}"])
+            for t in ("W", "H")
+        ]
+        graph = onnx.helper.make_graph(
+            nodes,
+            "g",
+            list(model.graph.input)
+            + [
+                onnx.helper.make_tensor_value_info(n, onnx.TensorProto.FLOAT, [2, 4])
+                for n in seeds
+            ],
+            [
+                onnx.helper.make_tensor_value_info(
+                    "grad_W", onnx.TensorProto.FLOAT, [3, 4]
+                ),
+                onnx.helper.make_tensor_value_info(
+                    "grad_H", onnx.TensorProto.FLOAT, [2, 4]
+                ),
+            ],
+            initializer=list(b.initializer),
+        )
+        built = onnx.helper.make_model(
+            graph, opset_imports=[onnx.helper.make_opsetid("", 17)]
+        )
+        built.ir_version = 8
+        session = ort.InferenceSession(
+            built.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        outputs.append(session.run(None, dict(feeds, **seeds)))
+    for got, want in zip(*outputs):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
 
 
 @needs_library

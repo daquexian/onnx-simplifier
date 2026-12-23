@@ -1476,6 +1476,10 @@ def test_a_variadic_max_is_refused_rather_than_guessed():
         )
 
 
+@pytest.mark.skipif(
+    bool(os.environ.get(proved_grad.ENV_VAR)),
+    reason="pins what the hand-written rule emits or refuses; the proved implementation is configured",
+)
 @pytest.mark.parametrize(
     "op, expected",
     [
@@ -3190,6 +3194,10 @@ def _refused(body, fragment):
         )
 
 
+@pytest.mark.skipif(
+    bool(os.environ.get(proved_grad.ENV_VAR)),
+    reason="pins what the hand-written rule emits or refuses; the proved implementation is configured",
+)
 @pytest.mark.parametrize(
     "body, fragment",
     [

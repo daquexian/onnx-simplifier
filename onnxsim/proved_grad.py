@@ -103,6 +103,27 @@ SUPPORTED_OPS = frozenset(
         "Conv",
         "AveragePool",
         "MaxPool",
+        "Abs",
+        "Erf",
+        "Softplus",
+        "LeakyRelu",
+        "Elu",
+        "PRelu",
+        "Max",
+        "Min",
+        "Clip",
+        "ReduceMax",
+        "ReduceMin",
+        "Where",
+        "Dropout",
+        "Slice",
+        "Pad",
+        "Gather",
+        "Concat",
+        "Split",
+        "DepthToSpace",
+        "QuantizeLinear",
+        "DequantizeLinear",
         "MatMul",
         "Transpose",
         "Gemm",
@@ -120,6 +141,27 @@ ENV_STRICT = "ONNXSIM_PROVED_AUTOGRAD_STRICT"
 #: declined. For a caller that wants to know what it actually got.
 engine_counts = {"proved": 0, "handwritten": 0}
 last_refusal: Optional[str] = None
+#: Every reason the proved implementation declined a slice, with its count.
+refusal_counts: Dict[str, int] = {}
+
+
+#: Operators whose result is a boolean. They take part in a slice only as
+#: the condition of a ``Where``.
+_BOOLEAN_OPS = frozenset(
+    {
+        "Greater",
+        "Less",
+        "GreaterOrEqual",
+        "LessOrEqual",
+        "Equal",
+        "Not",
+        "And",
+        "Or",
+        "Xor",
+        "IsNaN",
+        "IsInf",
+    }
+)
 
 
 class ProvedAutogradUnavailable(RuntimeError):
@@ -246,6 +288,152 @@ def _axes(axes: Sequence[int], rank: int, what: str) -> List[int]:
     return normalized
 
 
+def _positions(shape: Sequence[int]) -> np.ndarray:
+    """The row-major position of every entry of a tensor of that shape, as a
+    tensor of that shape. Applying numpy's own slice, pad, take or transpose
+    to it gives, for each entry of the result, the entry of the source it
+    reads -- which is the index table the proved ``take`` instruction needs."""
+    return np.arange(int(np.prod(shape, dtype=np.int64)), dtype=np.int64).reshape(shape)
+
+
+def _index_word(table: np.ndarray) -> str:
+    """The ``Index`` operator: the shape of the result, and for each of its
+    entries the position read (``-`` for none, where the table holds -1)."""
+    dims = ",".join(str(d) for d in table.shape)
+    entries = ",".join("-" if v < 0 else str(v) for v in table.reshape(-1).tolist())
+    return f"Index:{dims}|{entries}"
+
+
+def _axes_any(axes: Sequence[int], rank: int, what: str) -> List[int]:
+    """``axes`` counted from 0, in the order given."""
+    normalized = [a + rank if a < 0 else a for a in axes]
+    if len(set(normalized)) != len(normalized) or any(
+        a < 0 or a >= rank for a in normalized
+    ):
+        raise UnsupportedOpError(f"{what}: axes {list(axes)} do not fit rank {rank}")
+    return normalized
+
+
+def _constant_array(b: qat_graph.GraphBuilder, name: str, what: str) -> np.ndarray:
+    for initializer in b.initializer:
+        if initializer.name == name:
+            return onnx.numpy_helper.to_array(initializer)
+    raise UnsupportedOpError(f"{what} {name!r} is not a constant of the builder")
+
+
+def _translate(
+    b: qat_graph.GraphBuilder,
+    node: onnx.NodeProto,
+    shapes: Dict[str, Sequence[Union[int, str]]],
+    fresh,
+    prelude: List,
+) -> List[tuple]:
+    """``node`` as lines of the library's text format: ``(name, operator word,
+    operands)`` each. Most nodes are one line. ``fresh()`` names a tensor the
+    caller's graph does not have; ``prelude`` collects the nodes that have to
+    be added to ``b`` for the gradient to be usable, ``shapes`` their shapes.
+    """
+    op = node.op_type
+    if node.domain in ("", "ai.onnx") and op in _BOOLEAN_OPS:
+        # A boolean, read by a Where (or another of these) only: nothing to
+        # differentiate, and no float operator can read it.
+        return []
+    if node.domain in ("", "ai.onnx") and op == "Constant":
+        # A tensor like any other the slice reads from outside; only its
+        # shape matters here.
+        for attribute in node.attribute:
+            if attribute.name == "value":
+                shapes[node.output[0]] = list(attribute.t.dims)
+            elif attribute.name in ("value_float", "value_int"):
+                shapes[node.output[0]] = []
+            elif attribute.name in ("value_floats", "value_ints"):
+                shapes[node.output[0]] = [
+                    len(onnx.helper.get_attribute_value(attribute))
+                ]
+        return []
+    if node.domain not in ("", "ai.onnx") or op not in SUPPORTED_OPS:
+        raise UnsupportedOpError(
+            f"no proved gradient rule for {node.domain or 'ai.onnx'}::{op}"
+        )
+    if op == "Dropout":
+        # In inference mode an identity; the optional mask is not a float.
+        _attrs(node, ["seed"])
+        if len(node.input) > 2 and node.input[2]:
+            flag = _constant_array(b, node.input[2], "Dropout's training_mode")
+            if flag.dtype.kind != "b" or flag.size != 1 or bool(flag.reshape(-1)[0]):
+                raise UnsupportedOpError("Dropout in training mode has no proved rule")
+        return [(node.output[0], "Identity", [node.input[0]])]
+    if op == "Where":
+        # The library takes the condition as a tensor of 0 and 1.
+        _attrs(node, [])
+        condition = fresh(real=True)
+        shapes[condition] = shapes.get(node.input[0])
+        if shapes[condition] is None:
+            raise UnsupportedOpError(f"no static shape for {node.input[0]!r}")
+        prelude.append(
+            onnx.helper.make_node(
+                "Cast", [node.input[0]], [condition], to=onnx.TensorProto.FLOAT
+            )
+        )
+        return [(node.output[0], "Where", [condition, node.input[1], node.input[2]])]
+    if op == "Concat":
+        attrs = _attrs(node, ["axis"])
+        sources = [_static(shapes, name) for name in node.input]
+        (axis,) = _axes([int(attrs["axis"])], len(sources[0]), op)
+        # Each operand lands in its own stretch of the result and reads
+        # nothing elsewhere; the result is the sum of those.
+        lines = []
+        for k, name in enumerate(node.input):
+            parts = [
+                _positions(shape) if j == k else np.full(shape, -1, dtype=np.int64)
+                for j, shape in enumerate(sources)
+            ]
+            lines.append(
+                (fresh(), _index_word(np.concatenate(parts, axis=axis)), [name])
+            )
+        total = lines[0][0]
+        pieces = list(lines)
+        for piece in pieces[1:]:
+            added = fresh()
+            lines.append((added, "Add", [total, piece[0]]))
+            total = added
+        lines[-1] = (node.output[0],) + lines[-1][1:]
+        return lines
+    if op == "Split":
+        attrs = _attrs(node, ["axis", "split", "num_outputs"])
+        source = _static(shapes, node.input[0])
+        (axis,) = _axes([int(attrs.get("axis", 0))], len(source), op)
+        if len(node.input) > 1 and node.input[1]:
+            sizes = _constant_ints(b, node.input[1], "Split's sizes")
+        elif "split" in attrs:
+            sizes = [int(v) for v in attrs["split"]]
+        else:
+            count = int(attrs.get("num_outputs", len(node.output)))
+            size = -(-source[axis] // count)
+            sizes = [size] * (count - 1) + [source[axis] - size * (count - 1)]
+        if (
+            sum(sizes) != source[axis]
+            or len(sizes) != len(node.output)
+            or min(sizes) < 0
+        ):
+            raise UnsupportedOpError(f"Split of {source} into {sizes}")
+        pieces = np.split(_positions(source), np.cumsum(sizes)[:-1], axis=axis)
+        return [
+            (name, _index_word(piece), [node.input[0]])
+            for name, piece in zip(node.output, pieces)
+            if name
+        ]
+    if op in ("QuantizeLinear", "DequantizeLinear"):
+        # The straight-through convention of graph_grad, kept as it is: the
+        # pair is differentiated as the identity on its first operand. This is
+        # a training convention, not the derivative (which is zero almost
+        # everywhere for the rounding), and the proof says nothing about it.
+        _attrs(node, ["axis", "saturate", "block_size", "output_dtype"])
+        return [(node.output[0], "Identity", [node.input[0]])]
+    words = _node_text(b, node, shapes)
+    return [(node.output[0], words[0], words[1:])]
+
+
 def _window_text(
     node: onnx.NodeProto, shapes: Dict[str, Sequence[Union[int, str]]]
 ) -> str:
@@ -260,31 +448,38 @@ def _window_text(
     }[op]
     attrs = _attrs(node, allowed)
     source = _static(shapes, node.input[0])
-    if len(source) != 4:
+    if len(source) not in (3, 4):
         raise UnsupportedOpError(
-            f"{op} of a value that is not (N, C, H, W) has no proved rule"
+            f"{op} over {len(source) - 2} spatial axes has no proved rule (one or two have)"
         )
-    if attrs.get("group", 1) != 1:
-        raise UnsupportedOpError("Conv with groups has no proved rule")
+    # One spatial axis is two with a first axis of size 1 (the caller of this
+    # function inserts and removes that axis): lift the attributes the same way.
+    lifted = len(source) == 3
+    if lifted:
+        source = source[:2] + [1] + source[2:]
     if attrs.get("ceil_mode", 0) or attrs.get("storage_order", 0):
         raise UnsupportedOpError(
             f"{op} with ceil_mode or storage_order has no proved rule"
         )
     if op == "Conv":
         kernel = list(attrs.get("kernel_shape", _static(shapes, node.input[1])[2:]))
+        kernel = [1] + kernel if lifted else kernel
     else:
         if "kernel_shape" not in attrs:
             raise UnsupportedOpError(f"{op} without kernel_shape")
-        kernel = list(attrs["kernel_shape"])
-    strides = list(attrs.get("strides", [1, 1]))
-    dilations = list(attrs.get("dilations", [1, 1]))
+        kernel = ([1] if lifted else []) + list(attrs["kernel_shape"])
+    spatial = 1 if lifted else 2
+    strides = ([1] if lifted else []) + list(attrs.get("strides", [1] * spatial))
+    dilations = ([1] if lifted else []) + list(attrs.get("dilations", [1] * spatial))
     if len(kernel) != 2 or len(strides) != 2 or len(dilations) != 2:
         raise UnsupportedOpError(f"{op}: only two spatial axes have a proved rule")
     auto_pad = attrs.get("auto_pad", b"NOTSET")
     auto_pad = auto_pad.decode() if isinstance(auto_pad, bytes) else auto_pad
     if auto_pad == "NOTSET":
         # ONNX orders pads (top, left, bottom, right) for two axes.
-        pads = list(attrs.get("pads", [0, 0, 0, 0]))
+        pads = list(attrs.get("pads", [0] * (2 * spatial)))
+        if lifted:
+            pads = [0, pads[0], 0, pads[1]]
     elif auto_pad == "VALID":
         pads = [0, 0, 0, 0]
     elif auto_pad in ("SAME_UPPER", "SAME_LOWER"):
@@ -299,19 +494,16 @@ def _window_text(
     else:
         raise UnsupportedOpError(f"{op} with auto_pad {auto_pad!r}")
     if op == "Conv":
-        numbers = kernel + strides + dilations + pads
-    elif dilations != [1, 1]:
-        raise UnsupportedOpError(f"{op} with dilations has no proved rule")
-    elif op == "AveragePool":
-        if any(pads) and not attrs.get("count_include_pad", 0):
-            raise UnsupportedOpError(
-                "AveragePool that leaves the padding out of the count has no proved rule"
-            )
-        numbers = kernel + strides + pads
+        numbers = kernel + strides + dilations + pads + [int(attrs.get("group", 1))]
     else:
-        if any(pads):
-            raise UnsupportedOpError("MaxPool with padding has no proved rule")
-        numbers = kernel + strides
+        # ... then the dilations, and whether an average counts the padding.
+        numbers = (
+            kernel
+            + strides
+            + pads
+            + dilations
+            + [int(bool(attrs.get("count_include_pad", 0)))]
+        )
     return f"{op}:" + ",".join(str(int(v)) for v in numbers)
 
 
@@ -331,26 +523,141 @@ def _node_text(
     op = node.op_type
     operands = list(node.input)
     if op == "Transpose":
-        # The proved Transpose swaps the last two axes. Without a perm ONNX
-        # reverses all of them, which is the same thing for a matrix only.
+        # A swap of the last two axes is an instruction of its own; any other
+        # permutation is an index table. Without a perm ONNX reverses the axes.
+        source = _static(shapes, operands[0])
+        rank = len(source)
         perm = _attrs(node, ["perm"]).get("perm")
-        if perm is None:
-            if len(_static(shapes, operands[0])) != 2:
-                raise UnsupportedOpError(
-                    "Transpose without perm of a value that is not a matrix"
-                )
-        elif list(perm) != [1, 0]:
-            op = "Transpose:" + ",".join(str(int(a)) for a in perm)
+        perm = list(range(rank))[::-1] if perm is None else [int(a) for a in perm]
+        if sorted(perm) != list(range(rank)):
+            raise UnsupportedOpError(
+                f"Transpose with perm {perm} of a value of rank {rank}"
+            )
+        if rank >= 2 and perm == list(range(rank - 2)) + [rank - 1, rank - 2]:
+            op = "Transpose" if rank == 2 else "Transpose:" + ",".join(map(str, perm))
+        else:
+            op = _index_word(_positions(source).transpose(perm))
+    elif op in ("Abs", "Erf", "Softplus", "PRelu", "Max", "Min"):
+        _attrs(node, [])
+        if op in ("Max", "Min") and len(operands) != 2:
+            # As in graph_grad: how a tie among three or more is shared is not
+            # something to guess.
+            raise UnsupportedOpError(
+                f"{op} of {len(operands)} operands has no proved rule"
+            )
+    elif op == "LeakyRelu":
+        op = f"LeakyRelu:{float(_attrs(node, ['alpha']).get('alpha', 0.01))!r}"
+    elif op == "Elu":
+        op = f"Elu:{float(_attrs(node, ['alpha']).get('alpha', 1.0))!r}"
+    elif op == "Clip":
+        # The bounds are tensors (from opset 11 on); either may be left out.
+        _attrs(node, [])
+        low = operands[1] if len(operands) > 1 and operands[1] else None
+        high = operands[2] if len(operands) > 2 and operands[2] else None
+        which = ("lo" if low else "") + ("hi" if high else "")
+        op = f"Clip:{which}" if which else "Identity"
+        operands = [operands[0]] + [name for name in (low, high) if name]
+    elif op == "Slice":
+        _attrs(node, [])
+        source = _static(shapes, operands[0])
+        starts = _constant_ints(b, operands[1], "Slice's starts")
+        ends = _constant_ints(b, operands[2], "Slice's ends")
+        axes = (
+            _constant_ints(b, operands[3], "Slice's axes")
+            if len(operands) > 3 and operands[3]
+            else list(range(len(starts)))
+        )
+        steps = (
+            _constant_ints(b, operands[4], "Slice's steps")
+            if len(operands) > 4 and operands[4]
+            else [1] * len(starts)
+        )
+        cut = [slice(None)] * len(source)
+        for start, end, axis, step in zip(
+            starts, ends, _axes_any(axes, len(source), op), steps
+        ):
+            if step == 0:
+                raise UnsupportedOpError("Slice with a step of 0")
+            # numpy clamps a slice the way ONNX specifies it.
+            cut[axis] = slice(start, end, step)
+        op = _index_word(_positions(source)[tuple(cut)])
+        operands = operands[:1]
+    elif op == "Pad":
+        attrs = _attrs(node, ["mode"])
+        source = _static(shapes, operands[0])
+        mode = attrs.get("mode", b"constant")
+        mode = mode.decode() if isinstance(mode, bytes) else mode
+        if mode not in ("constant", "reflect", "edge", "wrap"):
+            raise UnsupportedOpError(f"Pad with mode {mode!r}")
+        pads = _constant_ints(b, operands[1], "Pad's pads")
+        axes = (
+            _axes_any(_constant_ints(b, operands[3], "Pad's axes"), len(source), op)
+            if len(operands) > 3 and operands[3]
+            else list(range(len(source)))
+        )
+        if len(pads) != 2 * len(axes) or any(v < 0 for v in pads):
+            raise UnsupportedOpError(f"Pad with pads {pads}")
+        widths = [(0, 0)] * len(source)
+        for i, axis in enumerate(axes):
+            widths[axis] = (pads[i], pads[i + len(axes)])
+        # The padding of the constant mode reads nothing (whatever value it
+        # holds, it does not depend on the input); the other modes read the
+        # input again.
+        if mode == "constant":
+            table = np.pad(
+                _positions(source), widths, mode="constant", constant_values=-1
+            )
+        else:
+            table = np.pad(_positions(source), widths, mode=mode)
+        op = _index_word(table)
+        operands = operands[:1]
+    elif op == "Gather":
+        attrs = _attrs(node, ["axis"])
+        source = _static(shapes, operands[0])
+        (axis,) = _axes([int(attrs.get("axis", 0))], len(source), op)
+        indices = np.asarray(
+            _constant_array(b, operands[1], "Gather's indices"), dtype=np.int64
+        )
+        if ((indices < -source[axis]) | (indices >= source[axis])).any():
+            raise UnsupportedOpError("Gather with an index out of range")
+        op = _index_word(np.take(_positions(source), indices % source[axis], axis=axis))
+        operands = operands[:1]
+    elif op == "DepthToSpace":
+        attrs = _attrs(node, ["blocksize", "mode"])
+        source = _static(shapes, operands[0])
+        block = int(attrs["blocksize"])
+        mode = attrs.get("mode", b"DCR")
+        mode = mode.decode() if isinstance(mode, bytes) else mode
+        if (
+            len(source) != 4
+            or source[1] % (block * block)
+            or mode not in ("DCR", "CRD")
+        ):
+            raise UnsupportedOpError(
+                f"DepthToSpace of {source} with blocksize {block}, mode {mode}"
+            )
+        n, c, h, w = source
+        positions = _positions(source)
+        # The two rearrangements, exactly as the ONNX specification writes them.
+        if mode == "DCR":
+            moved = positions.reshape(n, block, block, c // block**2, h, w).transpose(
+                0, 3, 4, 1, 5, 2
+            )
+        else:
+            moved = positions.reshape(n, c // block**2, block, block, h, w).transpose(
+                0, 1, 4, 2, 5, 3
+            )
+        op = _index_word(moved.reshape(n, c // block**2, h * block, w * block))
     elif op == "Gemm":
         attrs = _attrs(node, ["alpha", "beta", "transA", "transB"])
-        if attrs.get("alpha", 1.0) != 1.0 or attrs.get("beta", 1.0) != 1.0:
-            raise UnsupportedOpError(
-                "Gemm with alpha or beta other than 1 has no proved rule"
-            )
         flags = ("tA" if attrs.get("transA", 0) else "") + (
             "tB" if attrs.get("transB", 0) else ""
         )
-        op = f"Gemm:{flags}" if flags else "Gemm"
+        alpha, beta = float(attrs.get("alpha", 1.0)), float(attrs.get("beta", 1.0))
+        if alpha != 1.0 or beta != 1.0:
+            op = f"Gemm:{flags};{alpha!r};{beta!r}"
+        else:
+            op = f"Gemm:{flags}" if flags else "Gemm"
     elif op == "Expand":
         _attrs(node, [])
         source = _static(shapes, operands[0])
@@ -361,7 +668,7 @@ def _node_text(
             raise UnsupportedOpError(f"Expand: {error}") from error
         op = "Expand:" + ",".join(str(d) for d in target)
         operands = operands[:1]
-    elif op in ("ReduceSum", "ReduceMean"):
+    elif op in ("ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin"):
         attrs = _attrs(node, ["keepdims", "noop_with_empty_axes", "axes"])
         rank = len(_static(shapes, operands[0]))
         if len(operands) > 1 and operands[1]:
@@ -487,44 +794,145 @@ def build_backward_proved(
     :raises ValueError: when a target is not reachable from the seed, or a
             shape is missing.
     """
-    if len(grad_outputs) != 1:
-        raise UnsupportedOpError(
-            f"the proved autograd takes exactly one seed, got {len(grad_outputs)}"
-        )
-    ((output, seed),) = grad_outputs.items()
+    produced = {name for node in nodes for name in node.output if name}
+    # One run of the library per seed, and within it one for the targets that
+    # are inputs of the slice plus one for each target the slice computes:
+    # the gradient against such a tensor is that of the slice with the node
+    # computing it taken out, where the tensor is an input.
+    runs = []
+    for output, seed in grad_outputs.items():
+        direct = [t for t in targets if t not in produced]
+        if direct:
+            runs.append((output, seed, list(nodes), direct))
+        for target in targets:
+            if target in produced:
+                rest = [node for node in nodes if target not in node.output]
+                runs.append((output, seed, rest, [target]))
+    counter = b._counter
+    plans = []
+    for output, seed, part, wanted in runs:
+        counter += 1
+        plans.append(_plan(b, part, shapes, output, seed, wanted, counter, library))
+    found: Dict[str, List[str]] = {target: [] for target in targets}
+    for grads, _ in plans:
+        for target, name in grads.items():
+            if name is not None:
+                found[target].append(name)
+    for target in targets:
+        if not found[target]:
+            raise ValueError(
+                f"target {target!r} is not reachable from "
+                f"{sorted(grad_outputs)} through the slice"
+            )
+    # Nothing can be refused from here on: the names under the prefixes are taken.
+    b._counter = counter
+    for _, commit in plans:
+        commit()
+    result = {}
+    for target in targets:
+        total = found[target][0]
+        for name in found[target][1:]:
+            total = b.op("Add", [total, name], "proved_sum")
+        result[target] = total
+    return result
+
+
+class _Constants:
+    """What the translation reads of a builder: its prefix and its constants,
+    here with the Constant nodes of the slice added."""
+
+    def __init__(
+        self, b: qat_graph.GraphBuilder, nodes: Sequence[onnx.NodeProto]
+    ) -> None:
+        self._prefix = b._prefix
+        self.initializer = list(b.initializer)
+        for node in nodes:
+            if node.op_type != "Constant" or node.domain not in ("", "ai.onnx"):
+                continue
+            for attribute in node.attribute:
+                value = onnx.helper.get_attribute_value(attribute)
+                if attribute.name == "value":
+                    tensor = onnx.TensorProto()
+                    tensor.CopyFrom(value)
+                    tensor.name = node.output[0]
+                elif attribute.name in ("value_int", "value_ints"):
+                    tensor = onnx.numpy_helper.from_array(
+                        np.asarray(value, dtype=np.int64), node.output[0]
+                    )
+                elif attribute.name in ("value_float", "value_floats"):
+                    tensor = onnx.numpy_helper.from_array(
+                        np.asarray(value, dtype=np.float32), node.output[0]
+                    )
+                else:
+                    continue
+                self.initializer.append(tensor)
+
+
+def _with_constants(
+    b: qat_graph.GraphBuilder, nodes: Sequence[onnx.NodeProto]
+) -> "_Constants":
+    return _Constants(b, nodes)
+
+
+def _plan(
+    b: qat_graph.GraphBuilder,
+    nodes: Sequence[onnx.NodeProto],
+    shapes: Dict[str, Sequence[Union[int, str]]],
+    output: str,
+    seed: str,
+    targets: Sequence[str],
+    number: int,
+    library: Optional[str],
+):
+    """One run of the library: the gradient of ``output`` (seeded by ``seed``)
+    against ``targets``, all inputs of ``nodes``. Returns where each gradient
+    lands (``None``: not reachable) and a function that adds the nodes they
+    need to ``b``. Until that function is called ``b`` is untouched."""
+    shapes = dict(shapes)
+    # Constants: the builder's initializers and the Constant nodes of the
+    # slice, with their shapes where the caller gave none.
+    view = _with_constants(b, nodes)
+    for initializer in view.initializer:
+        shapes.setdefault(initializer.name, list(initializer.dims))
+    prelude: List[onnx.NodeProto] = []
+    fresh_count = [0]
+
+    def fresh(real: bool = False) -> str:
+        # ``?...`` tells the library the tensor is not in the caller's graph;
+        # a real one (the cast of a Where's condition) gets a graph name.
+        fresh_count[0] += 1
+        if real:
+            return f"{b._prefix}pvin_{number}_{fresh_count[0]}"
+        return f"?{number}_{fresh_count[0]}"
 
     produced = set()
     inputs: List[str] = []
     texts = []
     for node in nodes:
-        words = _node_text(b, node, shapes)
-        texts.append(words)
-        for name in words[1:]:
-            if name not in produced and name not in inputs:
-                inputs.append(name)
-        produced.add(node.output[0])
+        for name, word, operands in _translate(view, node, shapes, fresh, prelude):
+            texts.append((name, word, operands))
+            for operand in operands:
+                if operand not in produced and operand not in inputs:
+                    inputs.append(operand)
+            produced.add(name)
     if output not in produced and output not in inputs:
         inputs.append(output)
     for target in targets:
         if target not in inputs:
-            raise UnsupportedOpError(f"target {target!r} is not an input of the slice")
+            # Not read by what is left of the slice.
+            return {t: None for t in targets}, lambda: None
 
     # Emitted tensors are named PREFIX0, PREFIX1, ...; the Lean side refuses a
     # prefix that some forward name starts with, so the builder's own counter
     # (unique in the graph being built) picks it.
-    # The counter is only advanced once the library has answered, so a refused
-    # slice leaves ``b`` exactly as it was.
-    prefix = f"{b._prefix}proved_{b._counter + 1}_"
+    prefix = f"{b._prefix}proved_{number}_"
     lines = [f"prefix {_token(prefix)}"]
     for name in inputs:
         dims = _static(shapes, name)
         lines.append(" ".join(["input", _token(name)] + [str(d) for d in dims]))
-    for node, words in zip(nodes, texts):
+    for name, word, operands in texts:
         lines.append(
-            " ".join(
-                ["node", _token(node.output[0]), words[0]]
-                + [_token(name) for name in words[1:]]
-            )
+            " ".join(["node", _token(name), word] + [_token(o) for o in operands])
         )
     lines.append(f"output {_token(output)}")
 
@@ -569,12 +977,23 @@ def build_backward_proved(
             reads = [src(words[2]), src(words[3])]
             pending[words[1]] = (
                 reads,
-                lambda w=words, r=reads: _emit_maxsel(b, r, w[1]),
+                lambda w=words, r=reads: _emit_maxsel(b, r, w),
             )
         elif kind in ("take", "put"):
             pending[words[1]] = (
                 [src(words[2])],
                 lambda w=words, r=src(words[2]): _emit_table(b, w, r),
+            )
+        elif kind in ("scale", "shift"):
+            pending[words[1]] = (
+                [src(words[2])],
+                lambda w=words, r=src(words[2]): b.nodes.append(
+                    onnx.helper.make_node(
+                        "Mul" if w[0] == "scale" else "Add",
+                        [r, b.shared_const(_constant_value(w[3]), "proved_const")],
+                        [w[1]],
+                    )
+                ),
             )
         elif kind in (
             "expand",
@@ -592,24 +1011,34 @@ def build_backward_proved(
         elif line:
             raise RuntimeError(f"unexpected line from the proved autograd: {line!r}")
 
-    for target in targets:
-        if grads.get(target) is None:
-            raise ValueError(
-                f"target {target!r} is not reachable from {output!r} through the slice"
-            )
-    # Nothing can be refused from here on: the names under the prefix are taken.
-    b._counter += 1
-    needed = set()
-    stack = [grads[target] for target in targets]
-    while stack:
-        name = stack.pop()
-        if name in pending and name not in needed:
-            needed.add(name)
-            stack.extend(pending[name][0])
-    for name, (_, emit) in pending.items():  # in the order the library gave
-        if name in needed:
-            emit()
-    return {target: grads[target] for target in targets}
+    wanted = {target: grads.get(target) for target in targets}
+
+    def commit() -> None:
+        b.nodes.extend(prelude)
+        # What the wanted gradients depend on, each tensor after the ones it
+        # reads (the library lists a value that is read back from a later one
+        # before it). An explicit stack: a chain can be as long as the slice.
+        done = set()
+        opened = set()
+        for root in wanted.values():
+            stack = [(root, False)]
+            while stack:
+                name, expanded = stack.pop()
+                if name is None or name not in pending or name in done:
+                    continue
+                if expanded:
+                    done.add(name)
+                    pending[name][1]()
+                elif name in opened:
+                    raise RuntimeError(
+                        f"the proved autograd defined {name!r} through itself"
+                    )
+                else:
+                    opened.add(name)
+                    stack.append((name, True))
+                    stack.extend((read, False) for read in pending[name][0])
+
+    return wanted, commit
 
 
 def _emit_node(b: qat_graph.GraphBuilder, op: str, reads: List[str], name: str) -> None:
@@ -625,18 +1054,50 @@ def _emit_node(b: qat_graph.GraphBuilder, op: str, reads: List[str], name: str) 
         )
         b.nodes.append(onnx.helper.make_node("Sub", [above, below], [name]))
         return
+    if op == "Reciprocal":
+        b.nodes.append(
+            onnx.helper.make_node(
+                "Div", [b.shared_const(1.0, "proved_one"), reads[0]], [name]
+            )
+        )
+        return
+    if op == "Relu":
+        # A Relu the library's rewriting added (the positive part in a Max, a
+        # Clip, a LeakyRelu): the input times its own "is positive" mask,
+        # which stays inside BACKWARD_OPS.
+        zero = b.shared_const(0.0, "proved_zero")
+        mask = b.op(
+            "Cast", [b.op("Greater", [reads[0], zero])], to=onnx.TensorProto.FLOAT
+        )
+        b.nodes.append(onnx.helper.make_node("Mul", [reads[0], mask], [name]))
+        return
     attrs = {"perm": [1, 0]} if op == "Transpose" else {}
     b.nodes.append(onnx.helper.make_node(op, reads, [name], **attrs))
 
 
-def _emit_maxsel(b: qat_graph.GraphBuilder, reads: List[str], name: str) -> None:
-    """1 where the first tensor equals the maximum held (broadcastably) by the
-    second, 0 elsewhere: nothing exceeds a maximum, so "not below it" is
-    "equal to it". From the comparison and cast BACKWARD_OPS has."""
+def _emit_maxsel(b: qat_graph.GraphBuilder, reads: List[str], words: List[str]) -> None:
+    """``maxsel NAME SRC MAX P D... / E...``: where SRC equals its maximum
+    MAX along the reduced axes, 1 over the number of places it does (so a tie
+    shares the adjoint evenly, as graph_grad's own rules have it); 0 elsewhere.
+
+    Nothing exceeds a maximum, so "not below it" is "equal to it": from the
+    comparison and cast BACKWARD_OPS has.
+    """
+    bar = words.index("/")
+    small = [int(d) for d in words[5:bar]]
+    full = [int(d) for d in words[bar + 1 :]]
+    axes = [i for i, (d, e) in enumerate(zip(small, full)) if d == 1 and e != 1]
     below = b.op("Cast", [b.op("Less", reads)], to=onnx.TensorProto.FLOAT)
-    b.nodes.append(
-        onnx.helper.make_node("Sub", [b.shared_const(1.0, "proved_one"), below], [name])
-    )
+    if not axes:
+        b.nodes.append(
+            onnx.helper.make_node(
+                "Sub", [b.shared_const(1.0, "proved_one"), below], [words[1]]
+            )
+        )
+        return
+    equal = b.op("Sub", [b.shared_const(1.0, "proved_one"), below])
+    count = b.op("ReduceSum", [equal, _int64(b, axes)], keepdims=1)
+    b.nodes.append(onnx.helper.make_node("Div", [equal, count], [words[1]]))
 
 
 def _emit_table(b: qat_graph.GraphBuilder, words: List[str], source: str) -> None:
@@ -704,19 +1165,21 @@ def _emit_constant(b: qat_graph.GraphBuilder, words: List[str]) -> None:
             )
         )
         return
-    # const NAME recip:N | float:TEXT -- a scalar.
-    what, _, text = words[2].partition(":")
-    if what == "recip":
-        value = 1.0 / int(text)
-    elif what == "float":
-        value = float(text)
-    else:
-        raise RuntimeError(
-            f"unexpected constant from the proved autograd: {words[2]!r}"
-        )
     b.initializer.append(
-        onnx.numpy_helper.from_array(np.asarray(value, dtype=np.float32), words[1])
+        onnx.numpy_helper.from_array(
+            np.asarray(_constant_value(words[2]), dtype=np.float32), words[1]
+        )
     )
+
+
+def _constant_value(text: str) -> float:
+    """``recip:N`` is 1/N and ``float:TEXT`` the number TEXT."""
+    what, _, number = text.partition(":")
+    if what == "recip":
+        return 1.0 / int(number)
+    if what == "float":
+        return float(number)
+    raise RuntimeError(f"unexpected constant from the proved autograd: {text!r}")
 
 
 def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> None:
@@ -817,6 +1280,7 @@ def try_build_backward(
             raise
         engine_counts["handwritten"] += 1
         last_refusal = str(error)
+        refusal_counts[last_refusal] = refusal_counts.get(last_refusal, 0) + 1
         return None
     engine_counts["proved"] += 1
     return result
