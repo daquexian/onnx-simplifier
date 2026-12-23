@@ -1,0 +1,9 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor A 2 3 4
+tensor S 4
+tensor Y 2 3 4
+onnx LayerNormalization 1 2 Y A S
+output Y
+emit dY
+want A S

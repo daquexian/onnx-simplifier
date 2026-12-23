@@ -2726,6 +2726,23 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
   return out;
 }
 
+/* Equality through an instance the lowering could not name (argv: the instance, then the two values). A derived
+ * DecidableEq is a closure and is called. An instance that was a constant where it was bound -- Nat's, String's,
+ * hoisted out of a lambda that was lifted afterwards -- has no value at run time, and what arrives in its place is
+ * not a closure: then the values are compared as what they are. */
+void leanrt_beq_via(LO *dst, LO *argv) {
+  LO inst = argv[0];
+  if (is_kind(inst, LEANRT_CLOSURE)) {
+    leanrt_apply(dst, &inst, 2, &argv[1]);
+    return;
+  }
+  if (is_kind(argv[1], LEANRT_STRING) && is_kind(argv[2], LEANRT_STRING)) {
+    leanrt_string_eq(dst, &argv[1]);
+    return;
+  }
+  leanrt_nat_eq(dst, &argv[1], &argv[2]);
+}
+
 void leanrt_free_string(char *s) { free(s); }
 
 const char *leanrt_last_panic(void) { return g_lib_panic; }

@@ -1,0 +1,8 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 2 8 3 3
+tensor Y 2 2 6 6
+onnx DepthToSpace 1 1 Y X blocksize=i:2 mode=s:DCR
+output Y
+emit dY
+want X

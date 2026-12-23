@@ -230,6 +230,14 @@ for one call (it used to replace the table); `pocketrl` passes its `Pow` and
 (`tests/test_formal_verify_grad_*.py`), the templated-rule comparison, and
 the Python half of the Python/C++ parity tests.
 
+The bridge itself is thin. `proved_grad.py` was 2020 lines of translation: it
+read each op's attributes and constant operands, built index tables, and
+turned the library's instructions into ONNX nodes. All of that now lives
+beside the proof, in nfcxx's `lean/Autograd/Onnx.lean` and `Emit.lean`, and
+the module (540 lines) serializes the slice as it is and writes down the
+nodes and initializers that come back. It is still not proved; it is in one
+place, for every caller.
+
 Two things are not done.
 
 - **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the

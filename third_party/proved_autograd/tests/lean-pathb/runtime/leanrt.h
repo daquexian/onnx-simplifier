@@ -274,4 +274,6 @@ void leanrt_string_toint(LO *dst, LO *argv);
 void leanrt_string_tonat(LO *dst, LO *argv);
 void leanrt_usize_repr(LO *dst, LO *argv);
 
+void leanrt_beq_via(LO *dst, LO *argv);
+
 #endif /* NFCXX_LEAN_LEANRT_H */

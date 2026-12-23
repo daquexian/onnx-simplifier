@@ -1,0 +1,44 @@
+node Mul bw_proved_1_0 dY Y|
+init bw_proved_1_e0 i64 4| 0 1 6 2
+node Reshape bw_proved_1_1 bw_proved_1_0 bw_proved_1_e0|
+init bw_proved_1_e1 i64 3| 0 6 2
+node Reshape bw_proved_1_2 bw_proved_1_1 bw_proved_1_e1|
+init bw_proved_1_e2 i64 2| 0 12
+node Reshape bw_proved_1_3 bw_proved_1_2 bw_proved_1_e2|
+init bw_proved_1_e3 i64 6,1| 6 7 8 9 10 11
+node Gather bw_proved_1_e4 bw_proved_1_3 bw_proved_1_e3|axis=-1
+init bw_proved_1_e5 i64 1| -1
+node ReduceSum bw_proved_1_4 bw_proved_1_e4 bw_proved_1_e5|keepdims=0
+init bw_proved_1_e6 i64 3| 0 3 2
+node Reshape bw_proved_1_5 bw_proved_1_4 bw_proved_1_e6|
+init bw_proved_1_e7 i64 2| 0 12
+node Reshape bw_proved_1_6 bw_proved_1_2 bw_proved_1_e7|
+init bw_proved_1_e8 i64 6,1| 0 1 2 3 4 5
+node Gather bw_proved_1_e9 bw_proved_1_6 bw_proved_1_e8|axis=-1
+init bw_proved_1_e10 i64 1| -1
+node ReduceSum bw_proved_1_7 bw_proved_1_e9 bw_proved_1_e10|keepdims=0
+init bw_proved_1_e11 i64 3| 0 3 2
+node Reshape bw_proved_1_8 bw_proved_1_7 bw_proved_1_e11|
+node Add bw_proved_1_9 bw_proved_1_5 bw_proved_1_8|
+init bw_proved_1_e12 i64 2| 0 6
+node Reshape bw_proved_1_10 bw_proved_1_9 bw_proved_1_e12|
+init bw_proved_1_e13 i64 12,1| 1 0 0 0 3 0 0 2 5 0 0 4
+node Gather bw_proved_1_e14 bw_proved_1_10 bw_proved_1_e13|axis=-1
+init bw_proved_1_e15 f32 12,1| 1 0 0 1 1 0 0 1 1 0 0 1
+node Mul bw_proved_1_e16 bw_proved_1_e14 bw_proved_1_e15|
+init bw_proved_1_e17 i64 1| -1
+node ReduceSum bw_proved_1_11 bw_proved_1_e16 bw_proved_1_e17|keepdims=0
+init bw_proved_1_e18 i64 3| 0 3 4
+node Reshape bw_proved_1_12 bw_proved_1_11 bw_proved_1_e18|
+init bw_proved_1_e19 i64 2| 0 12
+node Reshape bw_proved_1_13 bw_proved_1_12 bw_proved_1_e19|
+init bw_proved_1_e20 i64 20,1| 0 0 0 0 0 1 2 3 4 5 6 7 8 9 10 11 0 0 0 0
+node Gather bw_proved_1_e21 bw_proved_1_13 bw_proved_1_e20|axis=-1
+init bw_proved_1_e22 f32 20,1| 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0
+node Mul bw_proved_1_e23 bw_proved_1_e21 bw_proved_1_e22|
+init bw_proved_1_e24 i64 1| -1
+node ReduceSum bw_proved_1_14 bw_proved_1_e23 bw_proved_1_e24|keepdims=0
+init bw_proved_1_e25 i64 3| 0 5 4
+node Reshape bw_proved_1_15 bw_proved_1_14 bw_proved_1_e25|
+grad X bw_proved_1_15
+exit 0

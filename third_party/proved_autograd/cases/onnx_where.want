@@ -1,0 +1,15 @@
+node Cast bw_pvin_1_0 cond|to=1
+init bw_proved_1_e0 i64 2| 1 4
+node Reshape bw_proved_1_e1 bw_pvin_1_0 bw_proved_1_e0|
+init bw_proved_1_e2 ones 3,1
+node Mul bw_proved_1_h5 bw_proved_1_e1 bw_proved_1_e2|
+node Mul bw_proved_1_1 dY bw_proved_1_h5|
+node Neg bw_proved_1_3 bw_proved_1_1|
+node Add bw_proved_1_4 dY bw_proved_1_3|
+init bw_proved_1_e3 i64 1| 0
+node ReduceSum bw_proved_1_e4 bw_proved_1_1 bw_proved_1_e3|keepdims=1
+init bw_proved_1_e5 i64 1| 4
+node Reshape bw_proved_1_5 bw_proved_1_e4 bw_proved_1_e5|
+grad X bw_proved_1_5
+grad Y bw_proved_1_4
+exit 0

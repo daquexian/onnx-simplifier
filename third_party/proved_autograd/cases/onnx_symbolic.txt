@@ -1,0 +1,28 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor C s0 6 2
+tensor G s0 3 2
+tensor Q s0 6 2
+tensor S s0 3 4
+tensor U s0 1 6 2
+tensor X s0 5 4
+tensor Y s0 6 2
+tensor ax 1
+ints ax 1 1
+tensor axes 1
+ints axes 1 1
+tensor ends 1
+ints ends 1 4
+tensor idx 2
+ints idx 2 3 0
+tensor starts 1
+ints starts 1 1
+onnx Slice 1 4 S X starts ends axes
+onnx Gather 1 2 G S idx axis=i:2
+onnx Concat 1 2 C G G axis=i:1
+onnx Unsqueeze 1 2 U C ax
+onnx Squeeze 1 2 Q U ax
+onnx Exp 1 1 Y Q
+output Y
+emit dY
+want X

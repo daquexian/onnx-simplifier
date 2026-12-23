@@ -1,0 +1,14 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 4 6
+tensor Y 4 4
+tensor axes 1
+ints axes 1 1
+tensor ends 1
+ints ends 1 5
+tensor starts 1
+ints starts 1 1
+onnx Slice 1 4 Y X starts ends axes
+output Y
+emit dY
+want X
