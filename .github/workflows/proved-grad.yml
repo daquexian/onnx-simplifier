@@ -1,0 +1,129 @@
+name: Proved Gradients
+
+# tests/test_proved_grad.py against the real thing: the machine-checked
+# `backward` of nfcxx's lean/Autograd, compiled by nfcxx's Lean frontend to a
+# shared library (docs/proved-grad.md). The library is built outside this
+# repository, so without this workflow every test that needs it is skipped.
+#
+# The library job checks the proofs (lake build), builds the library, and runs
+# nfcxx's own comparison of it against Lean's compiler; the test job runs the
+# finite-difference experiment through onnxruntime on the wheel of this branch.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "onnxsim/proved_grad.py"
+      - "onnxsim/graph_grad.py"
+      - "onnxsim/qat_graph.py"
+      - "tests/test_proved_grad.py"
+      - "tests/test_graph_grad.py"
+      - ".github/workflows/proved-grad.yml"
+
+concurrency:
+  group: proved-grad-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The nfcxx commit lean/Autograd is taken from. Bump it together with
+  # onnxsim/proved_grad.py when the library's text format changes.
+  NFCXX_REF: a1893621c5d6cfe183cf0daafed8b8fcfbff513a
+
+jobs:
+  build:
+    name: Build onnxsim wheel
+    runs-on: ubuntu-24.04
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+      ACTIONS_CACHE_SERVICE_V2: "on"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Build cp311 wheel
+        uses: pypa/cibuildwheel@v4.4.0
+        env:
+          CIBW_BUILD: "cp311-manylinux_x86_64"
+          CIBW_ARCHS: native
+          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_ENVIRONMENT_PASS_LINUX: CI SCCACHE_GHA_ENABLED ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_CACHE_SERVICE_V2
+          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind"
+          CIBW_ENVIRONMENT: CMAKE_ARGS="-DONNX_USE_PROTOBUF_SHARED_LIBS=OFF" CMAKE_GENERATOR=Ninja CMAKE_CXX_COMPILER_LAUNCHER=sccache CMAKE_LINKER_TYPE=LLD
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel} --strip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: onnxsim-wheel
+          path: ./wheelhouse/*.whl
+
+  library:
+    name: Check the proofs and build the library (nfcxx)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: take-cheeze/nfcxx
+          ref: ${{ env.NFCXX_REF }}
+      - name: Submodule (QBE)
+        run: git submodule update --init --depth 1 3rd/qbe
+      - name: Install Ruby
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends ruby
+      - name: Install Lean (elan, the toolchain nfcxx pins)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build QBE
+        run: scripts/setup-qbe.sh
+      - name: Proofs, and the library against Lean's own compiler
+        run: bash tests/lean-pathb/autograd/run.sh
+      - name: Build the library
+        run: |
+          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -l "$RUNNER_TEMP/libonnx_autograd.so" \
+            lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
+      - uses: actions/upload-artifact@v7
+        with:
+          name: onnx-autograd-library
+          path: ${{ runner.temp }}/libonnx_autograd.so
+
+  test:
+    name: Proved gradients against finite differences
+    needs: [build, library]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v8
+        with:
+          name: onnxsim-wheel
+          path: wheelhouse
+      - uses: actions/download-artifact@v8
+        with:
+          name: onnx-autograd-library
+          path: ${{ runner.temp }}/proved
+      - name: Install onnxsim wheel and the test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest onnxruntime
+          python -m pip install wheelhouse/*.whl
+      # Run from a neutral directory so the repo root's ./onnxsim source package
+      # (without the compiled extension) does not shadow the installed wheel.
+      # -rs lists skips: with the library present there must be none.
+      - name: Run the proved-gradient tests
+        working-directory: ${{ runner.temp }}
+        env:
+          ONNXSIM_PROVED_AUTOGRAD: ${{ runner.temp }}/proved/libonnx_autograd.so
+        run: |
+          pytest -v -rs "$GITHUB_WORKSPACE/tests/test_proved_grad.py" | tee proved.log
+          ! grep -q "SKIPPED" proved.log

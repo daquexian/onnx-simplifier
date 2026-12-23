@@ -30,21 +30,39 @@ choice of the transcendental functions, and depends on no axiom beyond
 | --- | --- |
 | `Add`, `Sub`, `Neg`, `Identity` | `g`, `-g` |
 | `Mul` | `g * b`, `g * a` |
+| `Div` | `g / b`, `-(g / b) * y` |
 | `Exp` | `g * y` |
 | `Tanh` | `g * (1 - y * y)` |
 | `Sigmoid` | `g * (y * (1 - y))` |
 | `Relu` | `g * Sign(y)` |
+| `Reciprocal` | `-(g * (y * y))` |
+| `Sqrt` | `g / (y + y)` |
+| `Log` | `g / x` |
+| `Expand`, a broadcasting operand | `g` summed over the broadcast axes (`ReduceSum`) |
+| `ReduceSum` (`keepdims=1`, or over leading axes) | `g` broadcast back (`Expand`) |
 | `MatMul` (matrices) | `g @ b^T`, `a^T @ g` |
 | `Transpose` (matrices) | `g^T` |
+| `Gemm` (`alpha = beta = 1`) | as `MatMul`, `Transpose` and a broadcasting `Add` |
 
-Elementwise operands must have the same shape. A slice that needs
-broadcasting, another op, or an attribute is refused with
+The adjoint of broadcasting -- "the one subtlety worth naming up front" in
+`graph_grad.py`'s own words -- is proved for any rank: summing over the
+broadcast axes is the transpose of repeating along them.
+
+Not covered yet: `Softmax`, `ReduceMean` and the normalizations (they need
+constants), `Conv`, pooling, `MatMul` of rank above 2, `ReduceSum` with
+`keepdims=0` over an axis that is not leading. A slice with any of those, or
+with an attribute outside the forms above, is refused with
 `graph_grad.UnsupportedOpError`.
 
 ## What is not proved
 
 - `onnxsim/proved_grad.py` itself: the text it writes for the library and the
-  nodes it builds from the answer. `tests/test_proved_grad.py` covers that
+  nodes it builds from the answer.
+- The rewriting done before the proof applies: a broadcasting operand is
+  modelled as an `Expand` of that operand, `Gemm` as transposes, a `MatMul`
+  and an `Add`, and `ReduceSum` as the shape it sums down to. Each is what the
+  ONNX specification says the operator computes, but that is a reading of the
+  specification, not a theorem. `tests/test_proved_grad.py` covers that
   layer with the finite-difference experiment of `tests/test_graph_grad.py`.
 - That the Lean meaning of an op is what a runtime computes for the ONNX op
   of the same name.
@@ -61,7 +79,8 @@ Build the library in an nfcxx checkout (Lean 4 via elan, and QBE):
     scripts/lean-pathb-run.sh -l libonnx_autograd.so lean/AutogradMain.lean \
         Nfcxx.Autograd.differentiateText
 
-Then:
+`.github/workflows/proved-grad.yml` does this in CI, from the nfcxx commit it
+pins. Then:
 
     ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so pytest tests/test_proved_grad.py
 

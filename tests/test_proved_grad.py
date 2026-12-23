@@ -128,7 +128,91 @@ _CASES = {
           Y = MatMul(X, T)
         }
         """,
+    # A bias of shape [3] and a scale of shape [2,1] against a [2,3] matrix:
+    # their gradients are sums over the axes they were repeated along.
+    "broadcast": """
+        g (float[2,3] X, float[3] B, float[2,1] S) => (float[2,3] Y) {
+          P = Add(X, B)
+          Q = Mul(P, S)
+          Y = Sub(B, Q)
+        }
+        """,
+    "broadcast_rank": """
+        g (float[2,3,4] X, float[3,1] B, float[1] C) => (float[2,3,4] Y) {
+          P = Mul(X, B)
+          Y = Div(P, C)
+        }
+        """,
+    # A linear layer the way exporters write it.
+    "gemm": """
+        g (float[4,3] X, float[5,3] W, float[5] B) => (float[4,5] Y) {
+          H = Gemm <transB = 1> (X, W, B)
+          Y = Relu(H)
+        }
+        """,
+    "gemm_plain": """
+        g (float[3,4] A, float[2,4] W, float[3,3] C) => (float[2,3] Y) {
+          T = Gemm <transA = 1, transB = 1> (A, C)
+          Y = Gemm(W, T)
+        }
+        """,
+    # X / |X| along the last axis, with the pieces a normalization is made of.
+    "normalize": """
+        g (float[2,3] X) => (float[2,3] Y)
+        <int64[1] axes = {1}>
+        {
+          Q = Mul(X, X)
+          N = ReduceSum <keepdims = 1> (Q, axes)
+          R = Sqrt(N)
+          U = Div(X, R)
+          L = Log(R)
+          C = Reciprocal(L)
+          Y = Mul(U, C)
+        }
+        """,
+    "reduce_leading": """
+        g (float[4,3] X, float[3] V) => (float[4,3] Y)
+        <int64[1] axes = {0}, int64[2] shape = {4, 3}>
+        {
+          T = ReduceSum <keepdims = 0> (X, axes)
+          D = Sub(X, T)
+          E = Expand(V, shape)
+          Y = Mul(D, E)
+        }
+        """,
+    "reduce_all": """
+        g (float[2,3] X, float[2,3] W) => (float[1,1] Y) {
+          P = Mul(X, W)
+          Y = ReduceSum(P)
+        }
+        """,
 }
+
+# Inputs kept where the forward is smooth and well conditioned.
+_OVERRIDES = {
+    # Relu is not differentiable at 0.
+    "activations": {"X": "away_from_zero"},
+    "gemm": {"X": "positive", "W": "positive", "B": "positive"},
+    "broadcast_rank": {"C": "positive"},
+    # |X| stays above 1.5 per row, so its log stays away from 0.
+    "normalize": {"X": "large"},
+}
+
+
+def _override(kind):
+    def away_from_zero(rng, shape):
+        x = rng.standard_normal(shape)
+        return np.where(x >= 0, 1.0, -1.0) * (np.abs(x) + 0.5)
+
+    def positive(rng, shape):
+        return np.abs(rng.standard_normal(shape)) + 0.5
+
+    def large(rng, shape):
+        return positive(rng, shape) + 1.0
+
+    return {"away_from_zero": away_from_zero, "positive": positive, "large": large}[
+        kind
+    ]
 
 
 @needs_library
@@ -137,13 +221,7 @@ def test_proved_gradient_matches_finite_differences(name):
     model = _model(_CASES[name])
     rng = np.random.default_rng(0)
     targets = [value.name for value in model.graph.input]
-    # Relu is not differentiable at 0; keep its input away from the kink.
-    overrides = {}
-    if name == "activations":
-        overrides["X"] = lambda rng, shape: (
-            np.where(rng.standard_normal(shape) >= 0, 1.0, -1.0)
-            * (np.abs(rng.standard_normal(shape)) + 0.5)
-        )
+    overrides = {k: _override(v) for k, v in _OVERRIDES.get(name, {}).items()}
     feeds = _feeds(model, rng, overrides)
     output_shape = _static_shapes(model)[model.graph.output[0].name]
     seed = rng.standard_normal(output_shape).astype(np.float32)
@@ -159,7 +237,10 @@ def test_proved_gradient_matches_finite_differences(name):
         )
         np.testing.assert_allclose(got, expected, rtol=2e-3, atol=2e-4)
 
-    # And against the hand-written rules, on the same inputs in the same runtime.
+    # And against the hand-written rules, on the same inputs in the same runtime,
+    # where they cover the slice.
+    if not all(node.op_type in graph_grad.SUPPORTED_OPS for node in model.graph.node):
+        return
     handwritten = _run(
         _backward_model(model, targets, graph_grad.build_backward), feeds, seed
     )
@@ -172,20 +253,37 @@ def test_proved_emits_only_proved_ops():
     model = _model(_CASES["mlp"])
     built = _backward_model(model, ["W1", "W2"], proved_grad.build_backward_proved)
     emitted = {n.op_type for n in built.graph.node[len(model.graph.node) :]}
-    assert emitted <= proved_grad.SUPPORTED_OPS | {"Sign", "ConstantOfShape"}
+    assert emitted <= proved_grad.SUPPORTED_OPS | {"Sign", "ConstantOfShape", "Reshape"}
 
 
 @needs_library
-def test_broadcasting_is_refused_not_approximated():
-    model = _model(
-        """
-        g (float[2,3] X, float[3] B) => (float[2,3] Y) {
-          Y = Add(X, B)
-        }
-        """
-    )
+def test_gradient_reads_a_rewritten_forward_value():
+    """``Gemm <transB>`` is rewritten to ``Transpose`` + ``MatMul`` + ``Add``
+    before it is differentiated, and the gradient of ``X`` reads that
+    transposed weight: it has to be emitted, since the caller's graph has no
+    such tensor."""
+    model = _model(_CASES["gemm"])
+    built = _backward_model(model, ["X"], proved_grad.build_backward_proved)
+    emitted = built.graph.node[len(model.graph.node) :]
+    assert any(n.op_type == "Transpose" and list(n.input) == ["W"] for n in emitted)
+
+
+@needs_library
+def test_shapes_that_do_not_fit_are_refused():
+    # onnx's own shape inference would reject these models, so the slice is
+    # handed over directly, the way a caller with stale shapes would.
+    b = qat_graph.GraphBuilder("bw_")
+    node = onnx.helper.make_node("MatMul", ["A", "B"], ["Y"])
     with pytest.raises(graph_grad.UnsupportedOpError, match="shape does not fit"):
-        _backward_model(model, ["X", "B"], proved_grad.build_backward_proved)
+        proved_grad.build_backward_proved(
+            b, [node], {"A": [2, 3], "B": [4, 5]}, {"Y": "dY"}, ["A"]
+        )
+    node = onnx.helper.make_node("Add", ["A", "B"], ["Y"])
+    with pytest.raises(graph_grad.UnsupportedOpError, match="do not broadcast"):
+        proved_grad.build_backward_proved(
+            b, [node], {"A": [2, 3], "B": [2]}, {"Y": "dY"}, ["A"]
+        )
+    assert b.nodes == []
 
 
 @needs_library
@@ -204,7 +302,9 @@ def test_unreachable_target_raises():
 
 def _slice(body):
     model = _model(body)
-    return qat_graph.GraphBuilder("bw_"), list(model.graph.node), _static_shapes(model)
+    b = qat_graph.GraphBuilder("bw_")
+    b.initializer = list(model.graph.initializer)
+    return b, list(model.graph.node), _static_shapes(model)
 
 
 def test_op_without_a_proved_rule_is_refused():
@@ -229,6 +329,29 @@ def test_attribute_without_a_proved_rule_is_refused():
     )
     with pytest.raises(graph_grad.UnsupportedOpError, match="perm"):
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
+
+
+def test_reductions_and_gemm_outside_the_proved_forms_are_refused():
+    b, nodes, shapes = _slice(
+        """
+        g (float[2,3] X) => (float[2] Y)
+        <int64[1] axes = {1}>
+        {
+          Y = ReduceSum <keepdims = 0> (X, axes)
+        }
+        """
+    )
+    with pytest.raises(graph_grad.UnsupportedOpError, match="not leading"):
+        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
+    b, nodes, shapes = _slice(
+        """
+        g (float[2,3] A, float[3,2] B, float[2] C) => (float[2,2] Y) {
+          Y = Gemm <alpha = 0.5> (A, B, C)
+        }
+        """
+    )
+    with pytest.raises(graph_grad.UnsupportedOpError, match="alpha"):
+        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["A"])
 
 
 def test_missing_library_is_an_error_not_a_fallback():
