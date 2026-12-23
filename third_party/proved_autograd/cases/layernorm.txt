@@ -1,0 +1,7 @@
+# a transformer's tail: layer normalization over the last axis, then softmax
+input x 2 3 4
+input scale 4
+input bias 4
+node n LayerNormalization:2,1e-05 x scale bias
+node s Softmax:2 n
+output s

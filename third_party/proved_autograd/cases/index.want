@@ -1,0 +1,83 @@
+seed grad_seed 4
+shape t 3 2
+shape k 4
+shape y 4
+shape r 2
+shape q 1 1 2
+shape v 1 2 2
+shape g 1 4 1
+shape m 1 4 1
+shape z 4
+shape o 4
+node grad_h9 Sub k c
+node grad_h12 Neg t
+reshape grad_h13 grad_h14 1 2
+node grad_h14 Neg r
+reshape grad_h18 v 1 2 1 2
+reshape grad_h19 w 4 1 1 2
+reshape grad_h20 grad_h18 1 2 2
+take grad_h21 grad_h20 2 0 1
+reshape grad_h22 grad_h21 1 2 2 1
+reshape grad_h23 grad_h19 2 2 2
+expand grad_h24 grad_h23 1 2 2 2 / 1 2 2 2
+reshape grad_h27 g 1 4 1 1
+reshape grad_h28 grad_h27 1 4 1
+take grad_h29 grad_h28 1 - 0
+ones grad_h30 1 1 1
+take grad_h31 grad_h30 1 - 0
+shift grad_h32 grad_h31 float:-1
+scale grad_h33 grad_h32 float:3.4028234663852886e+38
+expand grad_h34 grad_h33 0 1 1 2 / 1 4 2
+node grad_h35 Add grad_h29 grad_h34
+reshape grad_h36 grad_h35 1 4 2 1
+reshape grad_h37 m 1 4 1 1
+node grad_0 Mul grad_seed z
+node grad_1 Mul grad_seed y
+reshape grad_2 grad_1 1 4 1
+reshape grad_3 grad_2 1 4 1 1
+maxsel grad_4 grad_h36 grad_h37 0 1 4 1 1 / 1 4 2 1
+expand grad_5 grad_3 0 1 4 1 1 / 1 4 2 1
+node grad_6 Mul grad_5 grad_4
+reshape grad_7 grad_6 1 4 2
+sumto grad_8 grad_7 0 1 1 2 / 1 4 2
+scale grad_9 grad_8 float:3.4028234663852886e+38
+put grad_10 grad_9 1 - 0
+put grad_11 grad_7 1 - 0
+reshape grad_12 grad_11 1 4 1 1
+reshape grad_13 grad_12 1 4 1
+reshape grad_14 grad_13 1 2 2 1
+swaplast grad_15 grad_h22 4
+node grad_16 MatMul grad_14 grad_15
+swaplast grad_17 grad_h24 4
+node grad_18 MatMul grad_17 grad_14
+sumto grad_19 grad_16 1 2 2 2 / 2 2 2
+reshape grad_20 grad_19 4 1 1 2
+reshape grad_21 grad_18 1 2 2
+put grad_22 grad_21 2 0 1
+reshape grad_23 grad_22 1 2 1 2
+reshape grad_24 grad_20 4 1 2
+reshape grad_25 grad_23 1 2 2
+sumto grad_26 grad_25 0 1 1 2 / 1 2 2
+reshape grad_27 grad_26 2
+node grad_28 Neg grad_27
+reshape grad_29 grad_28 1 2
+maxsel grad_30 grad_h12 grad_h13 0 1 2 / 3 2
+expand grad_31 grad_29 0 1 2 / 3 2
+node grad_32 Mul grad_31 grad_30
+node grad_33 Neg grad_32
+node grad_34 Mul grad_0 grad_h9
+node grad_35 Add grad_0 grad_34
+node grad_36 Mul grad_0 c
+node grad_37 Neg grad_36
+node grad_38 Add grad_35 grad_37
+reshape grad_39 grad_36 4
+put grad_40 grad_39 6 - 0 2 4
+reshape grad_41 grad_40 3 2
+node grad_42 Add grad_33 grad_41
+reshape grad_43 grad_42 6
+put grad_44 grad_43 6 0 3 1 4 2 5
+reshape grad_45 grad_44 2 3
+grad x grad_45
+grad c grad_38
+grad w grad_24
+exit 0

@@ -3,8 +3,12 @@
 # the package: onnxsim/libonnx_autograd.so (Linux, Pyodide), libonnx_autograd.dylib (macOS) or onnx_autograd.dll
 # (Windows). A wheel built with that file in place ships it, and graph_grad.build_backward then uses it by default.
 #
-# Usage: scripts/build_proved_autograd.sh DIR [TARGET]
+# Usage: scripts/build_proved_autograd.sh [DIR [TARGET]]
+#   Without DIR, the bundle this repository carries is built: third_party/proved_autograd, the portable C generated
+#   from the nfcxx commit named in its NFCXX_REF (scripts/update_proved_autograd.sh writes it, and CI checks that it
+#   is what that commit generates). setup.py does this for every build that does not find the library in place.
 #   DIR is one of
+#     - a C bundle whose module is compressed (module.c.xz), as third_party/proved_autograd is;
 #     - a C bundle (module.c + runtime + build.sh, made by nfcxx's `scripts/lean-pathb-run.sh -c`): portable C, for
 #       any target with a C compiler. This is what the macOS, Windows and Pyodide wheels use;
 #     - an assembly bundle (module.s + runtime + build.sh, `lean-pathb-run.sh -s`): Linux, for the architecture it
@@ -17,7 +21,7 @@
 #   CC, CFLAGS and LDFLAGS are passed on to the bundle's build.sh.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-src=${1:?usage: $0 BUNDLE_OR_NFCXX_DIR [windows|pyodide]}
+src=${1:-$root/third_party/proved_autograd}
 target=${2:-native}
 
 case "$target" in
@@ -42,7 +46,18 @@ case "$target" in
 esac
 out="$root/onnxsim/$name"
 
-if [ -f "$src/build.sh" ] && { [ -f "$src/module.c" ] || [ -f "$src/module.s" ]; }; then
+if [ -f "$src/build.sh" ] && [ -f "$src/module.c.xz" ] && [ ! -f "$src/module.c" ]; then
+  # Unpacked beside a copy of the runtime, so that the tree it came from stays as it is.
+  bundle=$(mktemp -d "${TMPDIR:-/tmp}/onnx-autograd-bundle-XXXXXX")
+  trap 'rm -rf "$bundle"' EXIT
+  cp -R "$src/build.sh" "$src/tests" "$src/tools" "$bundle/"
+  if command -v xz >/dev/null 2>&1; then
+    xz -dc "$src/module.c.xz" > "$bundle/module.c"
+  else
+    "${PYTHON:-python3}" -c 'import lzma, sys; sys.stdout.buffer.write(lzma.open(sys.argv[1]).read())' \
+      "$src/module.c.xz" > "$bundle/module.c"
+  fi
+elif [ -f "$src/build.sh" ] && { [ -f "$src/module.c" ] || [ -f "$src/module.s" ]; }; then
   bundle=$src
 elif [ -f "$src/scripts/lean-pathb-run.sh" ]; then
   bundle=$(mktemp -d "${TMPDIR:-/tmp}/onnx-autograd-bundle-XXXXXX")

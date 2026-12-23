@@ -1,0 +1,2 @@
+onnx_autograd: refused: a symbolic channel or spatial size under a window
+exit 1

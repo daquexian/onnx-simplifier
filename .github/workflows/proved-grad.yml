@@ -1,31 +1,31 @@
 name: Proved Gradients
 
-# tests/test_proved_grad.py against the real thing: the machine-checked
-# `backward` of nfcxx's lean/Autograd, compiled by nfcxx's Lean frontend to a
-# shared library (docs/proved-grad.md). The library is built outside this
-# repository, so without this workflow every test that needs it is skipped.
+# graph_grad.build_backward runs the machine-checked `backward` of nfcxx's
+# lean/Autograd (docs/proved-grad.md). This repository carries that code as
+# generated C (third_party/proved_autograd), which every build compiles into
+# the package. This workflow checks the three things that takes:
 #
-# The library job checks the proofs (lake build), builds the library, and runs
-# nfcxx's own comparison of it against Lean's compiler; the test job runs the
-# finite-difference experiment through onnxruntime on the wheel of this branch.
-#
-# The portable and pyodide jobs build the same module from its portable C form
-# with each platform's own compiler -- Linux, macOS, Windows, and Emscripten
-# for Pyodide -- and check that build against nfcxx's fixtures with ctypes. No
-# onnxsim wheel is involved: they answer "does the library work on this
-# platform" on every pull request, where the full wheel matrix (which ships it,
-# build-and-test.yml) runs the gradient tests on top.
+#   regenerate  the committed C is what nfcxx generates at the commit
+#               third_party/proved_autograd/NFCXX_REF names, where the proofs
+#               check and the library agrees with Lean's own compiler;
+#   portable    the C, built by each platform's own compiler (Linux, macOS,
+#               Windows) and inside Pyodide, answers nfcxx's fixtures;
+#   build/test  a wheel built the way a release builds it ships the library,
+#               and the gradient tests pass on it.
 
 on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "third_party/proved_autograd/**"
       - "onnxsim/proved_grad.py"
-      - "scripts/build_proved_autograd.sh"
-      - "scripts/check_proved_autograd.py"
-      - "scripts/pyodide_proved_autograd_test.mjs"
       - "onnxsim/graph_grad.py"
       - "onnxsim/qat_graph.py"
+      - "scripts/build_proved_autograd.sh"
+      - "scripts/update_proved_autograd.sh"
+      - "scripts/check_proved_autograd.py"
+      - "scripts/pyodide_proved_autograd_test.mjs"
+      - "setup.py"
       - "tests/test_proved_grad.py"
       - "tests/test_graph_grad.py"
       - ".github/workflows/proved-grad.yml"
@@ -37,22 +37,22 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # The nfcxx commit lean/Autograd is taken from. Bump it together with
-  # onnxsim/proved_grad.py when the library's text format changes.
-  NFCXX_REF: 84095c0a57b0ef3a91222b667f0a93340a3ff565
-
 jobs:
-  library:
-    name: Check the proofs and write the source bundle (nfcxx)
+  regenerate:
+    name: The committed C is what nfcxx generates
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
+      - uses: actions/checkout@v7
+      - id: ref
+        run: echo "nfcxx=$(cat third_party/proved_autograd/NFCXX_REF)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: take-cheeze/nfcxx
-          ref: ${{ env.NFCXX_REF }}
+          ref: ${{ steps.ref.outputs.nfcxx }}
+          path: nfcxx
       - name: Submodule (QBE)
+        working-directory: nfcxx
         run: git submodule update --init --depth 1 3rd/qbe
       - name: Install Ruby
         run: |
@@ -61,41 +61,33 @@ jobs:
       - name: Install Lean (elan, the toolchain nfcxx pins)
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
-          sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
+          sh elan-init.sh -y --default-toolchain "$(cat nfcxx/lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build QBE
+        working-directory: nfcxx
         run: scripts/setup-qbe.sh
       - name: Proofs, and the library against Lean's own compiler
+        working-directory: nfcxx
         run: bash tests/lean-pathb/autograd/run.sh
-      - name: Write the source bundle
+      - name: Regenerate and compare
         run: |
-          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -s "$RUNNER_TEMP/bundle" \
-            lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
-      - uses: actions/upload-artifact@v7
-        with:
-          name: proved-autograd-bundle
-          path: ${{ runner.temp }}/bundle
-      - name: Write the portable C bundle
-        run: |
-          LEANPATHB_SKIP_LAKE=1 bash scripts/lean-pathb-run.sh -c "$RUNNER_TEMP/cbundle" \
-            lean/AutogradMain.lean Nfcxx.Autograd.differentiateText
-          cp -r tests/lean-pathb/autograd/cases "$RUNNER_TEMP/cbundle/cases"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: proved-autograd-cbundle
-          path: ${{ runner.temp }}/cbundle
+          cp -R third_party/proved_autograd "$RUNNER_TEMP/committed"
+          bash scripts/update_proved_autograd.sh nfcxx
+          if ! diff -r "$RUNNER_TEMP/committed" third_party/proved_autograd; then
+            echo "::error::third_party/proved_autograd is not what nfcxx $(cat third_party/proved_autograd/NFCXX_REF) generates; run scripts/update_proved_autograd.sh"
+            exit 1
+          fi
 
-  # The portable C bundle, built by each platform's own compiler and loaded
-  # with ctypes: the answers must be the ones Lean's compiler gives.
+  # The C this repository carries, built by each platform's own compiler and
+  # loaded with ctypes: the answers must be the ones Lean's compiler gives.
   portable:
     name: Portable C build on ${{ matrix.os }}
-    needs: library
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     defaults:
       run:
         shell: bash
@@ -104,20 +96,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v8
-        with:
-          name: proved-autograd-cbundle
-          path: _proved_cbundle
       - name: Build the library
         env:
           # The Windows runner's MinGW-w64 gcc; elsewhere the system compiler.
           CC: ${{ startsWith(matrix.os, 'windows') && 'gcc' || 'cc' }}
-          ONNXSIM_PROVED_AUTOGRAD_C: "1"
+          PYTHON: python
         run: |
-          bash scripts/build_proved_autograd.sh _proved_cbundle
+          bash scripts/build_proved_autograd.sh
           ls -la onnxsim/*autograd*
       - name: Check it against the fixtures
-        run: python scripts/check_proved_autograd.py "$(ls "$PWD"/onnxsim/*autograd.* | head -1)" _proved_cbundle/cases
+        run: python scripts/check_proved_autograd.py "$(ls "$PWD"/onnxsim/*autograd.* | head -1)" third_party/proved_autograd/cases
 
   # ... and as an Emscripten side module inside Pyodide, with the toolchain
   # pins of build-and-test.yml's build_wheel_pyodide job. Pyodide gives the
@@ -125,7 +113,6 @@ jobs:
   # 50000-entry table: too deep a recursion ends the interpreter.
   pyodide:
     name: Portable C build inside Pyodide
-    needs: library
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -136,10 +123,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - uses: actions/download-artifact@v8
-        with:
-          name: proved-autograd-cbundle
-          path: _proved_cbundle
       - name: Install emsdk ${{ env.EMSCRIPTEN_VERSION }}
         run: |
           git clone --depth 1 https://github.com/emscripten-core/emsdk.git
@@ -148,7 +131,7 @@ jobs:
       - name: Build the side module
         run: |
           . ./emsdk/emsdk_env.sh
-          bash scripts/build_proved_autograd.sh _proved_cbundle pyodide
+          bash scripts/build_proved_autograd.sh third_party/proved_autograd pyodide
       - name: Run it inside Pyodide ${{ env.PYODIDE_VERSION }}
         run: |
           python3 - <<'PY'
@@ -167,14 +150,13 @@ jobs:
           cd "$RUNNER_TEMP/pyodide-env"
           npm install --no-save "pyodide@${PYODIDE_VERSION}"
           node ./pyodide_proved_autograd_test.mjs "$GITHUB_WORKSPACE/onnxsim/libonnx_autograd.so" \
-            "$GITHUB_WORKSPACE/_proved_cbundle/cases" "$GITHUB_WORKSPACE/scripts/check_proved_autograd.py" \
+            "$GITHUB_WORKSPACE/third_party/proved_autograd/cases" "$GITHUB_WORKSPACE/scripts/check_proved_autograd.py" \
             "$GITHUB_WORKSPACE/deep_chain.txt" "$GITHUB_WORKSPACE/deep_table.txt"
 
-  # The wheel the way a release builds it: the library compiled from the
-  # bundle inside the manylinux container and shipped in the package.
+  # The wheel the way a release builds it: setup.py compiles the library
+  # inside the manylinux container and ships it in the package.
   build:
-    name: Build onnxsim wheel with the library
-    needs: library
+    name: Build onnxsim wheel
     runs-on: ubuntu-24.04
     env:
       SCCACHE_GHA_ENABLED: "on"
@@ -184,10 +166,6 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
-        with:
-          name: proved-autograd-bundle
-          path: _proved_bundle
       - uses: mozilla-actions/sccache-action@v0.0.11
       - name: Build cp311 wheel
         uses: pypa/cibuildwheel@v4.4.0
@@ -197,7 +175,7 @@ jobs:
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_ENVIRONMENT_PASS_LINUX: CI SCCACHE_GHA_ENABLED ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN ACTIONS_CACHE_SERVICE_V2
-          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind && bash {project}/scripts/build_proved_autograd.sh {project}/_proved_bundle"
+          CIBW_BEFORE_BUILD: "python3 -m pip install --break-system-packages cmake ninja setuptools sccache nanobind"
           CIBW_ENVIRONMENT: CMAKE_ARGS="-DONNX_USE_PROTOBUF_SHARED_LIBS=OFF" CMAKE_GENERATOR=Ninja CMAKE_CXX_COMPILER_LAUNCHER=sccache CMAKE_LINKER_TYPE=LLD
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel} --strip"
       - uses: actions/upload-artifact@v7
@@ -206,7 +184,7 @@ jobs:
           path: ./wheelhouse/*.whl
 
   test:
-    name: Proved gradients, as the wheel ships them
+    name: Gradients, as the wheel ships them
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -226,25 +204,15 @@ jobs:
           python -m pip install wheelhouse/*.whl
       # Run from a neutral directory so the repo root's ./onnxsim source package
       # (without the compiled extension) does not shadow the installed wheel.
-      - name: The wheel ships the library and uses it by default
+      - name: The wheel ships the library
         working-directory: ${{ runner.temp }}
-        run: python -c "from onnxsim import proved_grad; assert proved_grad.enabled(), 'no library in the wheel'; print(proved_grad.library_path())"
+        run: python -c "from onnxsim import proved_grad; assert proved_grad.available(), 'no library in the wheel'; print(proved_grad.library_path())"
       # -rs lists skips: with the library present there must be none.
       - name: Run the proved-gradient tests
         working-directory: ${{ runner.temp }}
         run: |
           pytest -v -rs "$GITHUB_WORKSPACE/tests/test_proved_grad.py" | tee proved.log
           ! grep -q "SKIPPED" proved.log
-      # build_backward itself, with the proved implementation answering the
-      # slices it covers: the whole finite-difference suite of the hand-written
-      # rules has to hold for it too.
-      - name: Run the gradient suite through the proved implementation
+      - name: Run the gradient suite
         working-directory: ${{ runner.temp }}
         run: pytest -q "$GITHUB_WORKSPACE/tests/test_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_graph_grad_registry.py"
-      # ... and switched off, the hand-written rules and their C++ port are
-      # byte for byte what they were.
-      - name: Run the hand-written rules' own suites with the library switched off
-        working-directory: ${{ runner.temp }}
-        env:
-          ONNXSIM_PROVED_AUTOGRAD: "0"
-        run: pytest -q "$GITHUB_WORKSPACE/tests/test_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_ported_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_qat_parity.py"

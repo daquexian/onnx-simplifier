@@ -1,0 +1,16 @@
+# an index table (here: a 2x3 matrix transposed, then its first column padded with one zero), a Where on a 0/1
+# condition, a reduction to the minimum without keeping the axis, and a grouped 1-D convolution with a padded max pool
+input x 2 3
+input c 4
+input w 4 1 2
+node t Index:3,2|0,3,1,4,2,5 x
+node k Index:4|-,0,2,4 t
+node y Where c k c
+node r ReduceMin:0,0 t
+node q Unsqueeze:0,1 r
+node v Expand:1,2,2 q
+node g Conv:1,2,1,1,1,1,0,0,0,0,2 v w
+node m MaxPool:1,2,1,1,0,1,0,0,1,1,0 g
+node z Reshape:4 m
+node o Mul y z
+output o

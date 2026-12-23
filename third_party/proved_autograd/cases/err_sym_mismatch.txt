@@ -1,0 +1,4 @@
+input x N 8
+input y M 8
+node s Add x y
+output s

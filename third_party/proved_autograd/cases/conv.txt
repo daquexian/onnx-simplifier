@@ -1,0 +1,9 @@
+# a 3x3 convolution with stride 2 and padding 1, a bias, then average and max pooling
+input x 1 2 5 5
+input w 3 2 3 3
+input b 3
+node c Conv:3,3,2,2,1,1,1,1,1,1 x w b
+node a AveragePool:2,2,1,1,0,0,0,0 c
+node m MaxPool:2,2,1,1 a
+node f Reshape:1,3 m
+output f

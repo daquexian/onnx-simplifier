@@ -1,0 +1,12 @@
+seed grad_seed 2 2
+shape t 3 2
+shape p 2 2
+node grad_0 Transpose t
+node grad_1 MatMul grad_seed grad_0
+node grad_2 Transpose a
+node grad_3 MatMul grad_2 grad_seed
+node grad_4 Transpose grad_3
+node grad_5 Add grad_1 grad_4
+grad a grad_5
+grad unused -
+exit 0

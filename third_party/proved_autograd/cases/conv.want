@@ -1,0 +1,52 @@
+seed grad_seed 1 3
+shape c 1 3 3 3
+shape a 1 3 2 2
+shape m 1 3 1 1
+shape f 1 3
+reshape grad_h3 x 1 2 25
+take grad_h4 grad_h3 25 - - - - 6 8 - 16 18 - - - 5 7 9 15 17 19 - - - 6 8 - 16 18 - - 1 3 - 11 13 - 21 23 0 2 4 10 12 14 20 22 24 1 3 - 11 13 - 21 23 - - 6 8 - 16 18 - - - 5 7 9 15 17 19 - - - 6 8 - 16 18 - - - -
+reshape grad_h5 grad_h4 1 1 18 9
+reshape grad_h6 w 1 3 18
+expand grad_h7 grad_h6 1 1 3 18 / 1 1 3 18
+reshape grad_h13 c 1 3 9
+take grad_h14 grad_h13 9 0 1 3 4 1 2 4 5 3 4 6 7 4 5 7 8
+reshape grad_h15 grad_h14 1 3 4 4
+sumto grad_h16 grad_h15 0 1 3 1 4 / 1 3 4 4
+const grad_h17 recip:4
+expand grad_h18 grad_h17 4 / 1 3 1 4
+reshape grad_h21 a 1 3 4
+take grad_h22 grad_h21 4 0 1 2 3
+reshape grad_h23 grad_h22 1 3 4 1
+reshape grad_h24 m 1 3 1 1
+reshape grad_0 grad_seed 1 3 1 1
+reshape grad_1 grad_0 1 3 1 1
+maxsel grad_2 grad_h23 grad_h24 0 1 3 1 1 / 1 3 4 1
+expand grad_3 grad_1 0 1 3 1 1 / 1 3 4 1
+node grad_4 Mul grad_3 grad_2
+reshape grad_5 grad_4 1 3 4
+put grad_6 grad_5 4 0 1 2 3
+reshape grad_7 grad_6 1 3 2 2
+reshape grad_8 grad_7 1 3 1 4
+node grad_9 Mul grad_8 grad_h18
+node grad_10 Mul grad_8 grad_h16
+sumto grad_11 grad_10 4 /
+expand grad_12 grad_9 0 1 3 1 4 / 1 3 4 4
+reshape grad_13 grad_12 1 3 16
+put grad_14 grad_13 9 0 1 3 4 1 2 4 5 3 4 6 7 4 5 7 8
+reshape grad_15 grad_14 1 3 3 3
+sumto grad_16 grad_15 1 3 1 1 / 3 3 3
+reshape grad_17 grad_16 3
+reshape grad_18 grad_15 1 1 3 9
+swaplast grad_19 grad_h5 4
+node grad_20 MatMul grad_18 grad_19
+swaplast grad_21 grad_h7 4
+node grad_22 MatMul grad_21 grad_18
+sumto grad_23 grad_20 1 1 3 18 / 1 3 18
+reshape grad_24 grad_23 3 2 3 3
+reshape grad_25 grad_22 1 2 81
+put grad_26 grad_25 25 - - - - 6 8 - 16 18 - - - 5 7 9 15 17 19 - - - 6 8 - 16 18 - - 1 3 - 11 13 - 21 23 0 2 4 10 12 14 20 22 24 1 3 - 11 13 - 21 23 - - 6 8 - 16 18 - - - 5 7 9 15 17 19 - - - 6 8 - 16 18 - - - -
+reshape grad_27 grad_26 1 2 5 5
+grad x grad_27
+grad w grad_24
+grad b grad_17
+exit 0

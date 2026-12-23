@@ -1,0 +1,11 @@
+input x N 16
+input w 16 8
+input b 8
+input y N 8
+node h Gemm x w b
+node t Tanh h
+node s Softmax:1 t
+node d Sub s y
+node dd Mul d d
+node loss ReduceMean:0,0,1 dd
+output loss

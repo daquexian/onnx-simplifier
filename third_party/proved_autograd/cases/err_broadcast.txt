@@ -1,0 +1,4 @@
+input a 2 3
+input b 2
+node c Add a b
+output c

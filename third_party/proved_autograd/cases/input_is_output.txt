@@ -1,0 +1,3 @@
+input a 4 4
+node b Tanh a
+output a

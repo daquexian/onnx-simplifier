@@ -1,0 +1,8 @@
+# z = tanh(x · w) * s, differentiated against x, w and s
+input x 2 3
+input w 3 4
+input s 2 4
+node h MatMul x w
+node t Tanh h
+node z Mul t s
+output z

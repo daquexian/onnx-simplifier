@@ -344,14 +344,13 @@ if [[ "${BACKEND}" == "llvm-mingw" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5b. The machine-checked gradient library (docs/proved-grad.md), when its
-#     portable C sources are here: _proved_cbundle/, made by nfcxx's
-#     `scripts/lean-pathb-run.sh -c` (CI downloads it; see build-and-test.yml).
-#     Plain C, no Python: one DLL serves every Python version. Without it, or
-#     if it does not build, the wheel goes without and onnxsim uses the
-#     hand-written rules.
+# 5b. The machine-checked gradient library (docs/proved-grad.md), from the
+#     portable C this repository carries (third_party/proved_autograd).
+#     Plain C, no Python: one DLL serves every Python version. It is the only
+#     implementation graph_grad.build_backward has, so a wheel without it
+#     cannot differentiate.
 # ---------------------------------------------------------------------------
-PROVED_CBUNDLE="${PROVED_CBUNDLE:-${REPO_ROOT}/_proved_cbundle}"
+PROVED_CBUNDLE="${PROVED_CBUNDLE:-${REPO_ROOT}/third_party/proved_autograd}"
 rm -f "${REPO_ROOT}/onnxsim/onnx_autograd.dll"
 if [[ -f "${PROVED_CBUNDLE}/build.sh" ]]; then
   echo "== [5b] proved autograd library =="
@@ -360,8 +359,7 @@ if [[ -f "${PROVED_CBUNDLE}/build.sh" ]]; then
   else
     proved_cc="x86_64-w64-mingw32-gcc"
   fi
-  CC="${proved_cc}" bash "${REPO_ROOT}/scripts/build_proved_autograd.sh" "${PROVED_CBUNDLE}" windows \
-    || echo "warning: the proved autograd library did not build; the wheel goes without it"
+  CC="${proved_cc}" bash "${REPO_ROOT}/scripts/build_proved_autograd.sh" "${PROVED_CBUNDLE}" windows
 fi
 
 # ---------------------------------------------------------------------------

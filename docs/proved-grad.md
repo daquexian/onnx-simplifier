@@ -97,17 +97,20 @@ is run on concrete shapes), `Max`/`Min` of three or more, pooling with
 - The compiler. nfcxx's Lean frontend compiles the proved definition; the
   frontend is tested against Lean's own compiler, not verified.
 
-## Using it
+## Where the library comes from
 
-Build the library in an nfcxx checkout (Lean 4 via elan, and QBE):
+This repository carries the proved code as generated C:
+`third_party/proved_autograd` holds the module nfcxx's Lean frontend writes
+for `lean/Autograd` (`module.c.xz`, 1.4 MB), its runtime, the fixtures, and
+`NFCXX_REF`, the nfcxx commit it was generated from. `setup.py` compiles it
+into the package (`scripts/build_proved_autograd.sh`, about 40 s) for every
+build that does not find the library in place: a wheel, an sdist, an
+editable install. It takes a C compiler and a POSIX shell.
 
-    scripts/lean-pathb-run.sh -l libonnx_autograd.so lean/AutogradMain.lean \
-        Nfcxx.Autograd.differentiateText
-
-`.github/workflows/proved-grad.yml` does this in CI, from the nfcxx commit it
-pins. Then:
-
-    ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so pytest tests/test_proved_grad.py
+`scripts/update_proved_autograd.sh NFCXX_DIR` regenerates it (Lean and Ruby
+needed); `.github/workflows/proved-grad.yml` regenerates it from `NFCXX_REF`
+and fails if the result is not byte for byte what is committed, after
+checking the proofs there. Generation is deterministic.
 
 ```python
 from onnxsim import proved_grad
@@ -115,6 +118,7 @@ grads = proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["W"])
 ```
 
 The signature is `graph_grad.build_backward`'s.
+`ONNXSIM_PROVED_AUTOGRAD=/path/to/library` names another build of it.
 
 ## `build_backward` uses it
 
@@ -272,9 +276,6 @@ They cannot be deleted yet. What still runs on them:
   with indices only known at run time (as a one-hot matrix product, the way
   the hand-written rule does it) and windows over three spatial axes are
   written out in instructions the proof covers.
-- **Every install without the library.** An sdist or a source checkout builds
-  no library unless nfcxx's sources are at hand (Lean, or the 23 MB generated
-  C); there `build_backward` is the hand-written rules and nothing else.
 - **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the
   same rules in C++, behind the C++ API, the LoRA entry and the browser
   build, with parity tests that pin the Python rules to them byte for byte.
@@ -283,5 +284,4 @@ They cannot be deleted yet. What still runs on them:
   it has, the fallback is what makes that safe.
 
 Removing them means deciding each of these: custom rules reimplemented on
-the proved engine, the generated C shipped in the sdist,
-and the bridge ported to C++ (or the C++ gradient engine dropped).
+the proved engine, and the bridge ported to C++ (or the C++ gradient engine dropped).

@@ -1,0 +1,10 @@
+# batched q · kᵀ with a broadcast batch axis, a mean over the last axis without keepdims, and log-softmax
+input q 2 3 4
+input k 5 4
+node kt Transpose:1,0 k
+node a MatMul q kt
+node m ReduceMean:0,2 a
+node u Unsqueeze:2 m
+node c Sub a u
+node l LogSoftmax:1 c
+output l

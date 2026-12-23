@@ -1,0 +1,10 @@
+# x / sqrt(sum(x²) over the last axis), plus log and reciprocal
+input x 2 3
+node sq Mul x x
+node n SumTo:2,1 sq
+node r Sqrt n
+node u Div x r
+node l Log r
+node c Reciprocal l
+node o Mul u c
+output o

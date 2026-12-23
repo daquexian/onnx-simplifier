@@ -1,0 +1,41 @@
+seed grad_seed 1 8
+shape q N L 8
+shape qt N 8 L
+shape a N L L
+shape p N L L
+shape o N L 8
+shape f N*L 8
+shape m 1 8
+expand grad_h2 w 1 8 8 / N 8 8
+sumto grad_h9 f 0 1 8 / N*L 8
+const grad_h10 recip:N*L
+expand grad_h11 grad_h10 2 / 1 8
+node grad_0 Mul grad_seed grad_h11
+node grad_1 Mul grad_seed grad_h9
+sumto grad_2 grad_1 2 /
+expand grad_3 grad_0 0 1 8 / N*L 8
+reshapes grad_4 grad_3 N L 8 / N*L 8
+swaplast grad_5 x 3
+node grad_6 MatMul grad_4 grad_5
+swaplast grad_7 p 3
+node grad_8 MatMul grad_7 grad_4
+node grad_9 Mul grad_6 p
+sumto grad_10 grad_9 0 N L 1 / N L L
+expand grad_11 grad_10 0 N L 1 / N L L
+node grad_12 Sub grad_6 grad_11
+node grad_13 Mul p grad_12
+swaplast grad_14 qt 3
+node grad_15 MatMul grad_13 grad_14
+swaplast grad_16 q 3
+node grad_17 MatMul grad_16 grad_13
+swaplast grad_18 grad_17 3
+node grad_19 Add grad_15 grad_18
+swaplast grad_20 grad_h2 3
+node grad_21 MatMul grad_19 grad_20
+node grad_22 Add grad_8 grad_21
+swaplast grad_23 x 3
+node grad_24 MatMul grad_23 grad_19
+sumto grad_25 grad_24 1 8 8 / 8 8
+grad x grad_22
+grad w grad_25
+exit 0
