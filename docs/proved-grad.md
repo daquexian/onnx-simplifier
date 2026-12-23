@@ -263,13 +263,15 @@ one, and fail on a `Reshape`.
 
 They cannot be deleted yet. What still runs on them:
 
-- **Slices the proved implementation refuses.** In this repository's own
-  tests 58 of 644 calls fall back. Leaving aside the ones both
-  implementations reject, the reasons are: three spatial axes in `Conv` and the pools; `Cast` between float
-  types; `Max`/`Min` of more than two operands; `ceil_mode`, `auto_pad`;
-  `Gather` indices or reduction axes that are not constants; and any slice
-  with an op registered through `register_gradient`, whose rules are written
-  against the hand-written engine's interface.
+- **Custom rules.** A slice with an op registered through
+  `register_gradient` runs on the hand-written engine, whose interface those
+  rules are written against. Apart from that, nothing in this repository's
+  tests still needs the fallback: what the proved implementation refuses
+  there (an invalid `Conv`, a `ceil_mode` pool, a `Max` of three operands)
+  the hand-written rules refuse too. `Cast` between float types, `Gather`
+  with indices only known at run time (as a one-hot matrix product, the way
+  the hand-written rule does it) and windows over three spatial axes are
+  written out in instructions the proof covers.
 - **Every install without the library.** An sdist or a source checkout builds
   no library unless nfcxx's sources are at hand (Lean, or the 23 MB generated
   C); there `build_backward` is the hand-written rules and nothing else.
@@ -280,6 +282,6 @@ They cannot be deleted yet. What still runs on them:
 - **macOS and Windows** ship the library but it has not run there yet; until
   it has, the fallback is what makes that safe.
 
-Removing them means deciding each of these: custom rules dropped or
-reimplemented, the generated C shipped in the sdist,
+Removing them means deciding each of these: custom rules reimplemented on
+the proved engine, the generated C shipped in the sdist,
 and the bridge ported to C++ (or the C++ gradient engine dropped).

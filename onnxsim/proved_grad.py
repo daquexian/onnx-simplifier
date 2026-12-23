@@ -71,6 +71,7 @@ ENV_VAR = "ONNXSIM_PROVED_AUTOGRAD"
 #: The op types the proved implementation has a rule for.
 SUPPORTED_OPS = frozenset(
     {
+        "Cast",
         "Add",
         "Sub",
         "Mul",
@@ -593,8 +594,278 @@ def _translate(
         # everywhere for the rounding), and the proof says nothing about it.
         _attrs(node, ["axis", "saturate", "block_size", "output_dtype"])
         return [(node.output[0], "Identity", [node.input[0]])]
+    if op == "Cast":
+        # Between float types the value is the same number (the library has
+        # it as a multiplication by the constant 1), and the gradient is cast
+        # back. As in graph_grad: the operand is taken to be the builder's
+        # float32, which cannot be checked for a Cast to float32 itself.
+        to = _attrs(node, ["to", "saturate"]).get("to")
+        if to not in _FLOAT_TYPES or to == onnx.TensorProto.FLOAT:
+            raise UnsupportedOpError(
+                f"Cast to {to} is not differentiated (node {node.output[0]!r}): only a Cast "
+                "to a float type other than float32 is"
+            )
+        return [(node.output[0], f"Cast:{onnx.TensorProto.FLOAT}", [node.input[0]])]
+    if op == "Gather" and not _is_constant(b, node.input[1]):
+        return _gather_lines(node, shapes, fresh, prelude)
+    if (
+        op in ("Conv", "AveragePool", "MaxPool")
+        and len(_shape(shapes, node.input[0])) > 4
+    ):
+        return _window_lines(b, node, shapes, fresh, prelude)
     words = _node_text(b, node, shapes)
     return [(node.output[0], words[0], words[1:])]
+
+
+_FLOAT_TYPES = (
+    onnx.TensorProto.FLOAT,
+    onnx.TensorProto.DOUBLE,
+    onnx.TensorProto.FLOAT16,
+    onnx.TensorProto.BFLOAT16,
+)
+
+
+def _is_constant(b, name: str) -> bool:
+    return any(initializer.name == name for initializer in b.initializer)
+
+
+def _float(name: str, values: np.ndarray) -> onnx.TensorProto:
+    return onnx.numpy_helper.from_array(np.asarray(values, dtype=np.float32), name)
+
+
+def _gather_lines(node, shapes, fresh, prelude) -> List[tuple]:
+    """``Gather`` with indices only known when the graph runs (an embedding
+    lookup), as a matrix product: entry ``l`` of the result along the axis is
+    row ``indices[l]`` of the data, which is ``onehot @ data`` with
+    ``onehot[l, n] = 1`` where ``indices[l]`` is ``n``. The library
+    differentiates the product; its adjoint is the scatter-add a repeated
+    index needs. The one-hot matrix is built here from the indices, with
+    comparisons (the same way graph_grad builds it), and is to the library an
+    input like any other.
+
+    Its size is the number of lookups times the whole size of the axis.
+    """
+    attrs = _attrs(node, ["axis"])
+    data = _shape(shapes, node.input[0])
+    looked = _shape(shapes, node.input[1])
+    (axis,) = _axes([int(attrs.get("axis", 0))], len(data), "Gather")
+    size = data[axis]
+    if not isinstance(size, int):
+        raise UnsupportedOpError(f"Gather along a symbolic axis of {data}")
+    if len(looked) > 1:
+        raise UnsupportedOpError(
+            f"Gather with indices of rank {len(looked)} only known when the graph runs "
+            "(rank 0 or 1 has a proved rule)"
+        )
+    onehot = fresh(real=True)
+
+    def make(op_type, inputs, **attributes):
+        name = fresh(real=True)
+        prelude.append(onnx.helper.make_node(op_type, inputs, [name], **attributes))
+        return name
+
+    def constant(values, dtype=np.float32):
+        name = fresh(real=True)
+        prelude.append(
+            onnx.numpy_helper.from_array(np.asarray(values, dtype=dtype), name)
+        )
+        return name
+
+    one = constant(1.0)
+    places = constant(np.arange(size).reshape(1, size))
+    column = make(
+        "Reshape",
+        [
+            make("Cast", [node.input[1]], to=onnx.TensorProto.FLOAT),
+            constant([-1, 1], np.int64),
+        ],
+    )
+
+    def equal(value):
+        above = make(
+            "Cast", [make("Greater", [value, places])], to=onnx.TensorProto.FLOAT
+        )
+        below = make("Cast", [make("Less", [value, places])], to=onnx.TensorProto.FLOAT)
+        return make("Mul", [make("Sub", [one, above]), make("Sub", [one, below])])
+
+    # A negative index counts from the end: it is ``n`` where index + size is.
+    wrapped = make("Add", [column, constant(float(size))])
+    prelude.append(
+        onnx.helper.make_node("Add", [equal(column), equal(wrapped)], [onehot])
+    )
+    count = looked[0] if looked else 1
+    shapes[onehot] = [count, size]
+    before, after = data[:axis], data[axis + 1 :]
+    flat, product = fresh(), fresh()
+    result = before + ([count] if looked else []) + after
+    return [
+        (
+            flat,
+            f"Reshape:{_dim(_count(before))},{size},{_dim(_count(after))}",
+            [node.input[0]],
+        ),
+        (product, "MatMul", [onehot, flat]),
+        (node.output[0], "Reshape:" + ",".join(map(str, result)), [product]),
+    ]
+
+
+def _window_lines(b, node, shapes, fresh, prelude) -> List[tuple]:
+    """``Conv``, ``AveragePool`` and ``MaxPool`` over three or more spatial
+    axes, written out in instructions the library has: the windows are read
+    with an index table (one row of the table per kernel position, one column
+    per output position), and then a convolution is a matrix product with the
+    reshaped weight, an average a mean and a maximum a maximum over the
+    kernel positions. One and two spatial axes go to the library as they
+    are; this is the same construction, with the tables made here.
+    """
+    op = node.op_type
+    allowed = {
+        "Conv": ["kernel_shape", "strides", "pads", "auto_pad", "dilations", "group"],
+        "AveragePool": [
+            "kernel_shape",
+            "strides",
+            "pads",
+            "auto_pad",
+            "dilations",
+            "ceil_mode",
+            "count_include_pad",
+        ],
+        "MaxPool": [
+            "kernel_shape",
+            "strides",
+            "pads",
+            "auto_pad",
+            "dilations",
+            "ceil_mode",
+            "storage_order",
+        ],
+    }[op]
+    attrs = _attrs(node, allowed)
+    if len(node.output) != 1:
+        raise UnsupportedOpError(f"{op} with {len(node.output)} outputs")
+    source = _shape(shapes, node.input[0])
+    if not _numbers(source[1:]):
+        raise UnsupportedOpError(
+            f"{op} over a symbolic channel or spatial size {source} has no proved rule"
+        )
+    if attrs.get("ceil_mode", 0) or attrs.get("storage_order", 0):
+        raise UnsupportedOpError(
+            f"{op} with ceil_mode or storage_order has no proved rule"
+        )
+    batch, channels, spatial = source[0], source[1], source[2:]
+    rank = len(spatial)
+    if op == "Conv":
+        weight = _static(shapes, node.input[1])
+        kernel = list(attrs.get("kernel_shape", weight[2:]))
+        if len(weight) != rank + 2 or list(weight[2:]) != kernel:
+            raise UnsupportedOpError(f"Conv: the weight {weight} does not fit {source}")
+    else:
+        if "kernel_shape" not in attrs:
+            raise UnsupportedOpError(f"{op} without kernel_shape")
+        kernel = list(attrs["kernel_shape"])
+    strides = list(attrs.get("strides", [1] * rank))
+    dilations = list(attrs.get("dilations", [1] * rank))
+    if len(kernel) != rank or len(strides) != rank or len(dilations) != rank:
+        raise UnsupportedOpError(f"{op}: attributes do not fit {rank} spatial axes")
+    extent = [d * (k - 1) + 1 for k, d in zip(kernel, dilations)]
+    auto_pad = attrs.get("auto_pad", b"NOTSET")
+    auto_pad = auto_pad.decode() if isinstance(auto_pad, bytes) else auto_pad
+    if auto_pad == "NOTSET":
+        pads = list(attrs.get("pads", [0] * (2 * rank)))
+        if len(pads) != 2 * rank or min(pads) < 0:
+            raise UnsupportedOpError(f"{op} with pads {pads}")
+        begin, end = pads[:rank], pads[rank:]
+    elif auto_pad == "VALID":
+        begin, end = [0] * rank, [0] * rank
+    elif auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+        begin, end = [], []
+        for size, e, stride in zip(spatial, extent, strides):
+            total = max((-(-size // stride) - 1) * stride + e - size, 0)
+            small, large = total // 2, total - total // 2
+            begin.append(small if auto_pad == "SAME_UPPER" else large)
+            end.append(large if auto_pad == "SAME_UPPER" else small)
+    else:
+        raise UnsupportedOpError(f"{op} with auto_pad {auto_pad!r}")
+    padded = np.pad(_positions(spatial), list(zip(begin, end)), constant_values=-1)
+    if any(p < e for p, e in zip(padded.shape, extent)):
+        raise UnsupportedOpError(f"{op}: the kernel does not fit {source}")
+    # windows[p..., k...] is the position output place p reads at kernel place k.
+    windows = np.lib.stride_tricks.sliding_window_view(padded, extent)
+    windows = windows[
+        tuple(slice(None, None, s) for s in strides)
+        + tuple(slice(None, None, d) for d in dilations)
+    ]
+    out = list(windows.shape[:rank])
+    places, taps = int(np.prod(out)), int(np.prod(kernel))
+    table = np.moveaxis(windows.reshape(places, taps), 0, 1)
+    real = table >= 0
+    if not real.any(axis=0).all():
+        raise UnsupportedOpError("refused: a window lies entirely in the padding")
+    read = fresh()
+    lines = [(read, _index_word(table, keep=2), [node.input[0]])]
+    shaped = "Reshape:" + ",".join(map(str, [batch, "{c}"] + out))
+
+    def constant(values) -> str:
+        name = fresh(real=True)
+        prelude.append(_float(name, values))
+        shapes[name] = list(np.shape(values))
+        return name
+
+    if op == "Conv":
+        groups = int(attrs.get("group", 1))
+        made, per = weight[0], weight[1]
+        if groups < 1 or channels % groups or made % groups or per * groups != channels:
+            raise UnsupportedOpError(
+                "refused: the weight of Conv does not fit its input and group count"
+            )
+        columns, matrix, product = fresh(), fresh(), fresh()
+        lines.append(
+            (columns, f"Reshape:{batch},{groups},{per * taps},{places}", [read])
+        )
+        lines.append(
+            (matrix, f"Reshape:{groups},{made // groups},{per * taps}", [node.input[1]])
+        )
+        lines.append((product, "MatMul", [matrix, columns]))
+        if len(node.input) > 2 and node.input[2]:
+            if _static(shapes, node.input[2]) != [made]:
+                raise UnsupportedOpError("Conv: the bias does not fit the weight")
+            plain, bias = fresh(), fresh()
+            lines.append((plain, shaped.format(c=made), [product]))
+            lines.append(
+                (
+                    bias,
+                    "Reshape:" + ",".join(["1", str(made)] + ["1"] * rank),
+                    [node.input[2]],
+                )
+            )
+            lines.append((node.output[0], "Add", [plain, bias]))
+        else:
+            lines.append((node.output[0], shaped.format(c=made), [product]))
+        return lines
+    reduced = fresh()
+    if op == "MaxPool":
+        if real.all():
+            lines.append((reduced, "ReduceMax:1,2", [read]))
+        else:
+            # Padding must never be the maximum: it reads as 0 from the table,
+            # and gets the most negative float added instead.
+            low = np.where(real, 0.0, np.finfo(np.float32).min).reshape(
+                1, 1, taps, places
+            )
+            lifted = fresh()
+            lines.append((lifted, "Add", [read, constant(low)]))
+            lines.append((reduced, "ReduceMax:1,2", [lifted]))
+    elif attrs.get("count_include_pad", 0) or real.all():
+        lines.append((reduced, "ReduceMean:1,2", [read]))
+    else:
+        # The padded places read as 0, so the sum is right; each output place
+        # divides by the number of real places in its window.
+        total = fresh()
+        lines.append((total, "ReduceSum:1,2", [read]))
+        share = (1.0 / real.sum(axis=0)).reshape(1, 1, 1, places)
+        lines.append((reduced, "Mul", [total, constant(share)]))
+    lines.append((node.output[0], shaped.format(c=channels), [reduced]))
+    return lines
 
 
 def _window_text(
@@ -1218,7 +1489,12 @@ def _plan(
             pending[words[1]] = (
                 [src(words[2])],
                 lambda w=words, r=src(words[2]): b.nodes.append(
-                    onnx.helper.make_node(
+                    # ``scale ... cast:T`` is the gradient of a Cast: the
+                    # multiplication by 1 the library has, written as the
+                    # cast back to the operand's type.
+                    onnx.helper.make_node("Cast", [r], [w[1]], to=int(w[3][5:]))
+                    if w[3].startswith("cast:")
+                    else onnx.helper.make_node(
                         "Mul" if w[0] == "scale" else "Add",
                         [r, b.shared_const(_constant_value(w[3]), "proved_const")],
                         [w[1]],
@@ -1258,7 +1534,11 @@ def _plan(
     sizes.check()
 
     def commit() -> None:
-        b.nodes.extend(prelude)
+        for item in prelude:
+            if isinstance(item, onnx.TensorProto):
+                b.initializer.append(item)
+            else:
+                b.nodes.append(item)
         # What the wanted gradients depend on, each tensor after the ones it
         # reads (the library lists a value that is read back from a later one
         # before it). An explicit stack: a chain can be as long as the slice.

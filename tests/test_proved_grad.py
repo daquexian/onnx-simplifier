@@ -565,38 +565,6 @@ def test_build_backward_uses_the_proved_rules_only_when_configured(monkeypatch):
 
 
 @needs_library
-def test_build_backward_falls_back_for_a_slice_the_proof_does_not_cover(monkeypatch):
-    covered = _model(_CASES["mlp"])
-    uncovered = _model(
-        """
-        g (float[2,3] X) => (double[2,3] Y) {
-          Y = Cast <to = 11> (X)
-        }
-        """
-    )
-    before = dict(proved_grad.engine_counts)
-    for model, target in ((covered, "W1"), (uncovered, "X")):
-        b = qat_graph.GraphBuilder("bw_")
-        grads = graph_grad.build_backward(
-            b, list(model.graph.node), _static_shapes(model), {"Y": "dY"}, [target]
-        )
-        assert target in grads
-    assert proved_grad.engine_counts["proved"] == before["proved"] + 1
-    assert proved_grad.engine_counts["handwritten"] == before["handwritten"] + 1
-    assert "Cast" in proved_grad.last_refusal
-
-    monkeypatch.setenv(proved_grad.ENV_STRICT, "1")
-    with pytest.raises(graph_grad.UnsupportedOpError, match="Cast"):
-        graph_grad.build_backward(
-            qat_graph.GraphBuilder("bw_"),
-            list(uncovered.graph.node),
-            _static_shapes(uncovered),
-            {"Y": "dY"},
-            ["X"],
-        )
-
-
-@needs_library
 def test_unreachable_target_raises():
     model = _model(
         """
