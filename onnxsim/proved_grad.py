@@ -41,7 +41,7 @@ import ctypes
 import os
 import sys
 import threading
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import onnx
@@ -264,7 +264,7 @@ def build_backward_with_rules(
     shapes: Dict[str, Sequence[Union[int, str]]],
     grad_outputs: Dict[str, str],
     targets: Sequence[str],
-    rules: Dict[str, object],
+    rules: Mapping[str, Callable[..., List[Optional[str]]]],
     ctx: object,
     library: Optional[str] = None,
     assumptions: Optional[List[Tuple[str, str]]] = None,
@@ -326,13 +326,14 @@ def build_backward_with_rules(
         for name, contribution in zip(node.input, contributions):
             if name and contribution is not None:
                 seeds.setdefault(name, []).append(contribution)
-    result = pull(targets)
-    for target in targets:
-        if result[target] is None:
+    result: Dict[str, str] = {}
+    for target, gradient in pull(targets).items():
+        if gradient is None:
             raise ValueError(
                 f"target {target!r} is not reachable from "
                 f"{sorted(grad_outputs)} through the slice"
             )
+        result[target] = gradient
     return result
 
 
@@ -508,9 +509,10 @@ def _plan(
             grads[name] = None if where == "-" else where
         elif kind == "assume":
             # A size is a product of symbols and numbers (`2*s0`).
-            pair = tuple(
-                "*".join(called.get(factor, factor) for factor in size.split("*"))
-                for size in line.split(" ")[1:]
+            _, first, second = line.split(" ")
+            pair = (
+                "*".join(called.get(factor, factor) for factor in first.split("*")),
+                "*".join(called.get(factor, factor) for factor in second.split("*")),
             )
             if assumptions is not None and pair not in assumptions:
                 assumptions.append(pair)
