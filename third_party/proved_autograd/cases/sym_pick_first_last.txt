@@ -1,0 +1,13 @@
+prefix g_
+fresh f_
+tensor X N L 4
+ints first s 0
+ints last 1 -1
+onnx Gather 1 2 A X first axis=i:1
+onnx Gather 1 2 B0 X last axis=i:1
+ints sq 1 1
+onnx Squeeze 1 2 B B0 sq
+onnx Mul 1 2 Y A B
+output Y
+emit dY
+want X

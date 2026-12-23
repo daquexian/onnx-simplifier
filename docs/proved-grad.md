@@ -225,11 +225,31 @@ permutations, slices, gathers and reshapes under one. This is more than the
 hand-written rules did with a `str` dimension: they refused a `ReduceMean`
 over one, and failed on a `Reshape`.
 
-Sums of sizes (`N+1`) are not there, and would not help yet: every op that
-makes one (`Concat`, `Pad`, a convolution's output along that axis) has a
-gradient that is an index table along the axis, which needs numbers. That
-changes only when the gradient graph may hold `Slice`, `Pad` and
-`ConvTranspose`, which `BACKWARD_OPS` does not allow today.
+### Slices and pads along a symbolic axis
+
+`logits[:, :-1]` with an unknown length, a zero pad, `x[:, 0]` and `x[:, -1]`
+differentiate. With a known length the gradient of a slice is a `Gather`
+through an index table; no table can be written for an unknown one, so there
+it is a `Pad` with constant amounts, and the gradient of a pad is a `Slice`.
+That is why the two are in `BACKWARD_OPS`: the WebGPU and WebNN providers
+list both at any rank (`qat_graph.py` has the conditions), and
+`step_next_token.onnx` was run on WebGPU with every node placed there. They
+are emitted along a symbolic axis only, so no graph with static shapes
+changed.
+
+- **The size that is left** is `L-1`, which a shape may also say (`"L-1"`,
+  `"L - 1"`, `"L+2"`). The graph is right for lengths that have the places
+  left out: `L` of at least 1 here.
+- **Names shape inference makes up** (`unk__0`) need no assumption. A name
+  that no input of the slice has says nothing but "the size of this tensor",
+  and is read as what the program works out. A name an input has is a claim
+  about that input and is checked: `[N, L-1]` against an input `[N, M]` is
+  refused, or reported as `("L-1", "M")` with `assumptions=`.
+- **Still refused** along a symbolic axis: a fixed number of places other than
+  one (`x[:, -3:]`), a step, `Concat`, a table of several indices, and a
+  convolution or pool. The far side of such a slice is not a number, and the
+  providers want constant bounds; `Conv` and `ConvTranspose` stay out of the
+  set for the reason `qat_graph.py` gives.
 
 ## Rules registered by the caller
 

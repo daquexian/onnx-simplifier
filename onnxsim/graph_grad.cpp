@@ -416,6 +416,23 @@ std::vector<std::string> Differentiate(const std::string& text) {
 #endif
 }
 
+// A size that is another one plus or less a number (`L-1`, `L + 2`), as that
+// size and the rest without spaces (`-1`); any other name has no rest.
+std::pair<std::string, std::string> SplitShift(const std::string& size) {
+  const size_t digits = size.find_last_not_of("0123456789");
+  if (digits == std::string::npos || digits + 1 == size.size()) {
+    return {size, ""};
+  }
+  const size_t sign = size.find_last_not_of(" \t", digits);
+  if (sign == std::string::npos || sign == 0 ||
+      (size[sign] != '-' && size[sign] != '+')) {
+    return {size, ""};
+  }
+  const size_t end = size.find_last_not_of(" \t", sign - 1);
+  if (end == std::string::npos) return {size, ""};
+  return {size.substr(0, end + 1), size[sign] + size.substr(digits + 1)};
+}
+
 // One run of the library: the gradient of `output` (seeded by `seed`) against
 // `targets`, all inputs of `nodes`. Nothing is added to `b` here.
 Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
@@ -478,15 +495,15 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
                 !factor.empty() &&
                 factor.find_first_not_of("0123456789") == std::string::npos;
             if (!number) {
-              auto found = symbols.find(factor);
+              const auto [base, shift] = SplitShift(factor);
+              auto found = symbols.find(base);
               if (found == symbols.end()) {
                 found =
-                    symbols
-                        .emplace(factor, "s" + std::to_string(symbols.size()))
+                    symbols.emplace(base, "s" + std::to_string(symbols.size()))
                         .first;
-                called[found->second] = factor;
+                called[found->second] = base;
               }
-              factor = found->second;
+              factor = found->second + shift;
             }
             product += (product.empty() ? "" : "*") + factor;
           }
@@ -560,9 +577,10 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
           std::string side;
           std::istringstream factors(words[i]);
           for (std::string factor; std::getline(factors, factor, '*');) {
-            const auto found = called.find(factor);
+            const auto [base, shift] = SplitShift(factor);
+            const auto found = called.find(base);
             side += (side.empty() ? "" : "*") +
-                    (found == called.end() ? factor : found->second);
+                    (found == called.end() ? base : found->second) + shift;
           }
           sides.push_back(side);
         }
@@ -601,9 +619,9 @@ const std::set<std::string>& BackwardOps() {
   // writes everything with these (graph_grad.py's BACKWARD_OPS says why each
   // is there, and why Where, Expand, Shape and control flow are not).
   static const std::set<std::string>* ops = new std::set<std::string>{
-      "Add",       "Cast",    "Div",    "Exp", "Gather",   "Greater",
-      "Identity",  "Less",    "MatMul", "Mul", "Neg",      "ReduceMean",
-      "ReduceSum", "Reshape", "Sqrt",   "Sub", "Transpose"};
+      "Add",     "Cast",   "Div",  "Exp", "Gather",   "Greater",    "Identity",
+      "Less",    "MatMul", "Mul",  "Neg", "Pad",      "ReduceMean", "ReduceSum",
+      "Reshape", "Slice",  "Sqrt", "Sub", "Transpose"};
   return *ops;
 }
 

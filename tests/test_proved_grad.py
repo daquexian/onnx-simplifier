@@ -1192,3 +1192,191 @@ def test_build_backward_passes_assumptions_on():
         assumptions=assumed,
     )
     assert assumed == [("N", "M")]
+
+
+# Slices, pads and single places along an axis whose size is only known when
+# the graph runs. No index table can be written there; the gradient is a
+# ``Pad`` or a ``Slice`` with constant bounds.
+_OPEN_AXIS_CASES = {
+    "next_token": (
+        """
+        g (float[N,L,4] X, float[4,6] W) => (float[N,M,6] Y) {
+          H = MatMul(X, W)
+          starts = Constant <value = int64[1] {0}> ()
+          ends = Constant <value = int64[1] {-1}> ()
+          axes = Constant <value = int64[1] {1}> ()
+          S = Slice(H, starts, ends, axes)
+          Y = LogSoftmax <axis = 2> (S)
+        }
+        """,
+        ["X", "W"],
+    ),
+    "first_and_last": (
+        """
+        g (float[N,L,4] X) => (float[N,4] Y) {
+          first = Constant <value = int64 {0}> ()
+          last = Constant <value = int64 {-1}> ()
+          A = Gather <axis = 1> (X, first)
+          B = Gather <axis = 1> (X, last)
+          Y = Mul(A, B)
+        }
+        """,
+        ["X"],
+    ),
+    "one_place": (
+        """
+        g (float[N,L,4] X) => (float[N,1,4] Y) {
+          s1 = Constant <value = int64[1] {1}> ()
+          e1 = Constant <value = int64[1] {2}> ()
+          s2 = Constant <value = int64[1] {-2}> ()
+          e2 = Constant <value = int64[1] {-1}> ()
+          ax = Constant <value = int64[1] {1}> ()
+          A = Slice(X, s1, e1, ax)
+          B = Slice(X, s2, e2, ax)
+          C = Mul(A, B)
+          Y = Tanh(C)
+        }
+        """,
+        ["X"],
+    ),
+    "difference": (
+        """
+        g (float[N,L] X, float[1] W) => (float[N,M] Y) {
+          s0 = Constant <value = int64[1] {0}> ()
+          s1 = Constant <value = int64[1] {1}> ()
+          e1 = Constant <value = int64[1] {-1}> ()
+          big = Constant <value = int64[1] {9223372036854775807}> ()
+          ax = Constant <value = int64[1] {-1}> ()
+          A = Slice(X, s1, big, ax)
+          B = Slice(X, s0, e1, ax)
+          D = Sub(A, B)
+          E = Mul(D, W)
+          Y = Mul(E, D)
+        }
+        """,
+        ["X", "W"],
+    ),
+    "pad_and_trim": (
+        """
+        g (float[N,L,4] X) => (float[N,K,5] Y) {
+          pads = Constant <value = int64[6] {0, 1, 0, 0, 2, 1}> ()
+          P = Pad(X, pads)
+          T = Tanh(P)
+          starts = Constant <value = int64[1] {1}> ()
+          ends = Constant <value = int64[1] {-1}> ()
+          axes = Constant <value = int64[1] {1}> ()
+          S = Slice(T, starts, ends, axes)
+          Y = Mul(S, S)
+        }
+        """,
+        ["X"],
+    ),
+}
+
+
+@needs_library
+@pytest.mark.parametrize("case", sorted(_OPEN_AXIS_CASES))
+def test_slices_and_pads_along_a_symbolic_axis(case):
+    """One graph, run at several sizes, against the graph built for each size
+    -- which goes another way, through an index table."""
+    text, targets = _OPEN_AXIS_CASES[case]
+    symbolic = _model(text)
+    session = _gradient_session(symbolic, _open_shapes(symbolic), targets)
+    rng = np.random.default_rng(5)
+    for n, length in ((1, 2), (2, 3), (3, 7)):
+        static = _model(
+            text.replace("N,", f"{n},")
+            .replace("L]", f"{length}]")
+            .replace("L,", f"{length},")
+            .replace("M]", f"{length - 1}]")
+            .replace("M,", f"{length - 1},")
+            .replace("K,", f"{length + 1},")
+        )
+        reference = _gradient_session(static, _static_shapes(static), targets)
+        feeds = {
+            value.name: rng.standard_normal(
+                [d.dim_value for d in value.type.tensor_type.shape.dim]
+            ).astype(np.float32)
+            for value in static.graph.input
+        }
+        feeds["dY"] = rng.standard_normal(
+            [d.dim_value for d in static.graph.output[0].type.tensor_type.shape.dim]
+        ).astype(np.float32)
+        for target, g, w in zip(
+            targets, session.run(None, feeds), reference.run(None, feeds)
+        ):
+            assert g.shape == w.shape, (case, target, n, length)
+            np.testing.assert_allclose(
+                g, w, rtol=2e-4, atol=2e-5, err_msg=f"{case} {target} L={length}"
+            )
+
+
+def _open_shapes(model):
+    """What shape inference knows, without the sizes the text gives the output
+    (``M`` is ``L-1``, which ONNX has no way to say)."""
+    shapes = _symbolic_shapes(model)
+    output = model.graph.output[0].name
+    shapes[output] = [None if d in ("M", "K") else d for d in shapes[output]]
+    return shapes
+
+
+@needs_library
+@pytest.mark.parametrize("case", sorted(_OPEN_AXIS_CASES))
+def test_the_cpp_client_agrees_along_a_symbolic_axis(case):
+    text, targets = _OPEN_AXIS_CASES[case]
+    model = _model(text)
+    output = model.graph.output[0].name
+    results = []
+    for build in (proved_grad.build_backward_proved, _cpp_build_backward):
+        b = qat_graph.GraphBuilder("bw_")
+        shapes = _open_shapes(model)
+        grads = build(b, list(model.graph.node), shapes, {output: "dY"}, targets)
+        results.append((_builder_bytes(b), grads))
+    assert results[0] == results[1]
+    assert {n.op_type for n in b.nodes} <= graph_grad.BACKWARD_OPS
+
+
+@needs_library
+@pytest.mark.parametrize(
+    "build", [proved_grad.build_backward_proved, _cpp_build_backward]
+)
+def test_a_size_less_one_has_a_name(build):
+    """``L-1`` in a shape is one less than ``L``: the size a slice leaves
+    needs no assumption when the caller says it, spaces or not, and one that
+    contradicts it is refused."""
+    text, _ = _OPEN_AXIS_CASES["next_token"]
+    model = _model(
+        text.replace("Y = LogSoftmax <axis = 2> (S)", "Y = Mul(S, T)").replace(
+            "float[4,6] W)", "float[4,6] W, float[N,M,6] T)"
+        )
+    )
+    nodes = list(model.graph.node)
+    shapes = _open_shapes(model)
+
+    def run(size, assumptions=None):
+        b = qat_graph.GraphBuilder("bw_")
+        shapes["T"] = ["N", size, 6]
+        build(b, nodes, shapes, {"Y": "dY"}, ["X", "T"], assumptions=assumptions)
+        return _builder_bytes(b)
+
+    exact = run("L-1")
+    assert run("L - 1") == exact
+    with pytest.raises((graph_grad.UnsupportedOpError, ValueError), match="broadcast"):
+        run("L")
+    with pytest.raises((graph_grad.UnsupportedOpError, ValueError), match="broadcast"):
+        run("M")
+    assumed = []
+    assert run("M", assumed) == exact
+    assert assumed == [("L-1", "M")]
+
+
+@needs_library
+def test_a_static_slice_still_goes_through_a_table():
+    """``Slice`` and ``Pad`` are emitted along a symbolic axis only."""
+    text, targets = _OPEN_AXIS_CASES["pad_and_trim"]
+    model = _model(text.replace("N,", "2,").replace("L,", "3,").replace("K,", "4,"))
+    b = qat_graph.GraphBuilder("bw_")
+    proved_grad.build_backward_proved(
+        b, list(model.graph.node), _static_shapes(model), {"Y": "dY"}, targets
+    )
+    assert not {"Slice", "Pad"} & {n.op_type for n in b.nodes}

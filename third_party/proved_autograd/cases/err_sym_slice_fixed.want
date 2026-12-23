@@ -1,0 +1,2 @@
+onnx_autograd: Slice of a fixed number of places (more than one) along a symbolic axis
+exit 1

@@ -159,6 +159,17 @@ _IR_VERSION = 8
 # is rejected in :func:`run_step_graph`'s own docstring, where the trade-off
 # it loses is spelled out.
 #
+# ``Slice`` and ``Pad`` are here for sizes only known when the graph runs. The
+# gradient of ``logits[:, :-1]`` puts back the place left out, and with a known
+# length that is a ``Gather`` through an index table; with a symbolic one no
+# table can be written, and nothing else in this set changes the size of an
+# axis. Coverage, checked in onnxruntime's ``js/web/docs`` (December 2026):
+# the WebGPU EP lists both without a restriction, and the WebNN EP maps them
+# onto ``slice`` and ``pad`` at any rank, on two conditions the emitted nodes
+# meet -- a slice's bounds are constants, and the mode is not ``wrap``. They
+# are emitted along a symbolic axis only, so no graph with static shapes
+# changed when they were admitted.
+#
 # ``Conv`` and ``ConvTranspose`` were considered for this set and deliberately
 # left out, which is worth recording because the case for them looks strong:
 # the gradient of a convolution is built (:mod:`onnxsim.proved_grad`), and the
@@ -218,12 +229,14 @@ EP_FRIENDLY_OPS = frozenset(
         "MatMul",
         "Mul",
         "Neg",
+        "Pad",
         "Pow",
         "ReduceMean",
         "ReduceSum",
         "Reshape",
         "Sigmoid",
         "Sign",
+        "Slice",
         "Sqrt",
         "Sub",
         "Transpose",

@@ -39,6 +39,7 @@ by ``setup.py`` (``docs/proved-grad.md``, "Where the library comes from").
 
 import ctypes
 import os
+import re
 import sys
 import threading
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -337,6 +338,9 @@ def build_backward_with_rules(
     return result
 
 
+#: A size that is another one plus or less a number: ``L-1``, ``L + 2``.
+_SHIFTED_SIZE = re.compile(r"(.*\S)\s*([+-])\s*(\d+)")
+
 _INTEGER_TYPES = (
     onnx.TensorProto.INT64,
     onnx.TensorProto.INT32,
@@ -433,14 +437,33 @@ def _plan(
                 factor = factor.strip()
                 if factor.isdigit():
                     factors.append(factor)
-                else:
-                    symbol = symbols.setdefault(factor, f"s{len(symbols)}")
-                    called[symbol] = factor
-                    factors.append(symbol)
+                    continue
+                # One more or less than another size (`L-1`, `L + 2`) is that
+                # size's symbol and the number.
+                shifted = _SHIFTED_SIZE.fullmatch(factor)
+                base, shift = factor, ""
+                if shifted:
+                    base = shifted[1]
+                    shift = shifted[2] + shifted[3]
+                symbol = symbols.setdefault(base, f"s{len(symbols)}")
+                called[symbol] = base
+                factors.append(symbol + shift)
             return "*".join(factors)
         symbol = f"u{len(called) - len(symbols) + 1}"
         called[symbol] = where
         return symbol
+
+    def original(size: str) -> str:
+        """A size of the library's text, by the caller's names."""
+        parts = []
+        for factor in size.split("*"):
+            shifted = _SHIFTED_SIZE.fullmatch(factor)
+            if shifted:
+                base = called.get(shifted[1], shifted[1])
+                parts.append(base + shifted[2] + shifted[3])
+            else:
+                parts.append(called.get(factor, factor))
+        return "*".join(parts)
 
     touched = {output} | set(targets)
     for node in nodes:
@@ -510,10 +533,7 @@ def _plan(
         elif kind == "assume":
             # A size is a product of symbols and numbers (`2*s0`).
             _, first, second = line.split(" ")
-            pair = (
-                "*".join(called.get(factor, factor) for factor in first.split("*")),
-                "*".join(called.get(factor, factor) for factor in second.split("*")),
-            )
+            pair = (original(first), original(second))
             if assumptions is not None and pair not in assumptions:
                 assumptions.append(pair)
         elif kind == "init":

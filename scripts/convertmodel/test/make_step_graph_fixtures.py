@@ -31,8 +31,11 @@ so a fixture cannot drift into describing a step graph onnxsim does not emit:
     ``make_step_graph``'s ``per_step``), and therefore the one most likely to
     find a backend limit: int64 is exactly what onnxruntime-web's WebNN backend
     is known to reject.
+  * ``step_next_token.onnx``   -- ``build_backward`` for a sequence length it
+    does not know, which is what ``Slice`` and ``Pad`` are in the allowlist
+    for.
 
-Between them the three cover every operator in ``EP_FRIENDLY_OPS`` -- the
+Between them they cover every operator in ``EP_FRIENDLY_OPS`` -- the
 script asserts that, so the set growing a member with no fixture behind it
 fails here rather than going quietly unverified.
 
@@ -300,9 +303,8 @@ def build_qat_backward(rng: np.random.Generator) -> Dict:
 
     The forward is chosen for which *gradient rules* it exercises rather than
     for realism: the broadcast ``Add`` (whose VJP is the ``ReduceSum`` +
-    ``Reshape`` un-broadcast), ``Reshape``, ``Div`` (whose VJP is where ``Neg``
-    comes from), ``Transpose`` and ``ReduceSum`` are the three operators
-    neither rounding step graph above contains.
+    ``Reshape`` un-broadcast), ``Reshape``, ``Div``, ``Transpose`` and
+    ``ReduceSum``.
     """
     rows, kin, hidden = 4, 6, 5
     x_shape = (rows, kin)
@@ -397,6 +399,96 @@ def build_qat_backward(rng: np.random.Generator) -> Dict:
         "qat_backward",
         "step_qat_backward.onnx",
         "onnxsim.graph_grad.build_backward + qat_graph.adam_update/make_step_graph",
+        step,
+        constants,
+        state,
+        scalars,
+    )
+
+
+def build_next_token(rng: np.random.Generator) -> Dict:
+    """A next-token objective: ``logits[:, :-1]`` against a target one place
+    shorter, with a gradient built for a sequence length it does not know.
+
+    This is what ``Slice`` and ``Pad`` are in ``EP_FRIENDLY_OPS`` for. With a
+    static length the backward of a slice is a ``Gather`` through an index
+    table; with a symbolic one it is a ``Pad``, and the backward of a pad a
+    ``Slice``, both with constant bounds. The forward pads and trims so that
+    the backward holds both.
+    """
+    batch, length, kin, out = 2, 5, 4, 3
+    b = qat_graph.GraphBuilder("nt_")
+    ints = {
+        "nt_starts": [0],
+        "nt_ends": [-1],
+        "nt_axes": [1],
+        "nt_pads": [0, 1, 0, 0, 0, 0],
+    }
+    for name, values in ints.items():
+        b.initializer.append(
+            onnx.numpy_helper.from_array(np.asarray(values, np.int64), name)
+        )
+    forward = [
+        # A learned projection, a start place put before it, the last cut off.
+        # (Neg and Identity are here because no other fixture has them.)
+        onnx.helper.make_node("MatMul", ["x", "w"], ["p"]),
+        onnx.helper.make_node("Neg", ["p"], ["n"]),
+        onnx.helper.make_node("Identity", ["n"], ["h"]),
+        onnx.helper.make_node("Pad", ["h", "nt_pads"], ["shifted"]),
+        onnx.helper.make_node("Sigmoid", ["shifted"], ["s"]),
+        onnx.helper.make_node("Slice", ["s", "nt_starts", "nt_ends", "nt_axes"], ["y"]),
+    ]
+    b.nodes.extend(forward)
+    middle = ("N", "L", out)
+    shapes = {
+        "x": ("N", "L", kin),
+        "w": (kin, out),
+        "p": middle,
+        "n": middle,
+        "h": middle,
+    }
+
+    diff = b.sub("y", "teacher")
+    dl_dy = b.mul(diff, b.const(2.0 / float(batch * length * out)))
+    grads = graph_grad.build_backward(b, forward, shapes, {"y": dl_dy}, ["w"])
+    w_next, mw_next, vw_next = qat_graph.adam_update(
+        b, "w", grads["w"], "mw", "vw", "lr", "m_correction", "v_correction"
+    )
+    step = qat_graph.make_step_graph(
+        b,
+        constants={
+            "x": ([batch, length, kin], onnx.TensorProto.FLOAT),
+            "teacher": ([batch, length, out], onnx.TensorProto.FLOAT),
+        },
+        state={
+            "w": ([kin, out], w_next),
+            "mw": ([kin, out], mw_next),
+            "vw": ([kin, out], vw_next),
+        },
+        scalars=["lr", "m_correction", "v_correction"],
+        loss=b.mean_square(diff),
+        name="onnxsim_next_token_step",
+        # simplify=False: see _case_adaround's own note above.
+        simplify=False,
+    )
+    constants = {
+        "x": _f32(rng.normal(size=(batch, length, kin))),
+        "teacher": _f32(rng.uniform(0.2, 0.8, size=(batch, length, out))),
+    }
+    state = {
+        "w": _f32(rng.normal(scale=0.5, size=(kin, out))),
+        "mw": np.zeros((kin, out), np.float32),
+        "vw": np.zeros((kin, out), np.float32),
+    }
+    scalars = []
+    for t in range(NUM_STEPS):
+        values = {"lr": 0.1}
+        values.update(qat_graph.adam_bias_corrections(t))
+        scalars.append(values)
+    return _package(
+        "next_token",
+        "step_next_token.onnx",
+        "onnxsim.graph_grad.build_backward with a symbolic sequence length",
         step,
         constants,
         state,
@@ -923,6 +1015,7 @@ def main() -> None:
         build_adaquant(rng),
         build_qat_backward(rng),
         build_minibatch(rng),
+        build_next_token(rng),
     ]
 
     covered = set()

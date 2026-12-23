@@ -1,0 +1,8 @@
+assume L-1 K
+node Mul g_0 dY T|
+node Mul g_1 dY S|
+init g_e0 i64 6| 0 1 0 0 0 0
+node Pad g_2 g_0 g_e0|
+grad X g_2
+grad T g_1
+exit 0

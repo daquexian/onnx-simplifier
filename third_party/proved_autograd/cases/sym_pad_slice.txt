@@ -1,0 +1,14 @@
+prefix g_
+fresh f_
+tensor X N L 4
+ints pads 6 0 1 0 0 1 0
+ints s 1 1
+ints e 1 -1
+ints ax 1 1
+onnx Pad 1 2 P X pads
+onnx Tanh 1 1 T P
+onnx Slice 1 4 S T s e ax
+onnx Add 1 2 Y S X
+output Y
+emit dY
+want X

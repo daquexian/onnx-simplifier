@@ -1,0 +1,15 @@
+prefix g_
+fresh f_
+tensor X N L 4
+tensor W 4 6
+tensor s 1
+ints s 1 0
+tensor e 1
+ints e 1 -1
+tensor ax 1
+ints ax 1 1
+onnx MatMul 1 2 H X W
+onnx Slice 1 4 Y H s e ax
+output Y
+emit dY
+want X W
