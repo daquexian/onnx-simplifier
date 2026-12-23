@@ -19,6 +19,7 @@ import onnx
 import pytest
 from onnx.reference import ReferenceEvaluator
 from test_graph_grad import (
+    LayerNormalization,
     _as_double,
     _feeds,
     _finite_difference,
@@ -186,6 +187,68 @@ _CASES = {
           Y = ReduceSum(P)
         }
         """,
+    # keepdims=0 over axes in the middle, a mean, and the axes put back.
+    "reduce_middle": """
+        g (float[2,3,4] X, float[2,4] W) => (float[2,3,4] Y)
+        <int64[1] mid = {1}, int64[2] outer = {0, 2}>
+        {
+          S = ReduceSum <keepdims = 0> (X, mid)
+          P = Mul(S, W)
+          M = ReduceMean <axes = [0, 2], keepdims = 0> (X)
+          U = Unsqueeze(M, outer)
+          Q = Unsqueeze(P, mid)
+          V = Add(Q, U)
+          Z = Squeeze(U, outer)
+          T = Unsqueeze(Z, outer)
+          W2 = Mul(V, T)
+          Y = Mul(X, W2)
+        }
+        """,
+    "softmax": """
+        g (float[2,3,4] X, float[2,3,4] W) => (float[2,3,4] Y) {
+          S = Softmax(X)
+          T = Softmax <axis = 1> (W)
+          Y = Mul(S, T)
+        }
+        """,
+    "logsoftmax": """
+        g (float[3,5] X, float[3,5] W) => (float[3,5] Y) {
+          L = LogSoftmax <axis = 1> (X)
+          M = LogSoftmax <axis = 0> (W)
+          Y = Mul(L, M)
+        }
+        """,
+    # Batch axes [2] and [1] broadcast; the last two axes are swapped.
+    "batched_matmul": """
+        g (float[2,3,4] A, float[1,5,4] B, float[5,2] C) => (float[2,3,2] Y) {
+          T = Transpose <perm = [0, 2, 1]> (B)
+          P = MatMul(A, T)
+          Y = MatMul(P, C)
+        }
+        """,
+    "layernorm": """
+        g (float[2,3,4] X, float[4] S, float[4] B) => (float[2,3,4] Y) {
+          N = LayerNormalization <axis = -1, epsilon = 1e-3> (X, S, B)
+          Y = Softmax(N)
+        }
+        """,
+    "layernorm_two_axes": """
+        g (float[2,3,4] X, float[3,4] S) => (float[2,3,4] Y) {
+          Y = LayerNormalization <axis = 1> (X, S)
+        }
+        """,
+    "batchnorm": """
+        g (float[2,3,4,4] X, float[3] S, float[3] B, float[3] M, float[3] V) => (float[2,3,1,1] Y) {
+          N = BatchNormalization <epsilon = 1e-3> (X, S, B, M, V)
+          I = InstanceNormalization <epsilon = 1e-2> (N, S, B)
+          Y = GlobalAveragePool(I)
+        }
+        """,
+    "batchnorm_2d": """
+        g (float[4,3] X, float[3] S, float[3] B, float[3] M, float[3] V) => (float[4,3] Y) {
+          Y = BatchNormalization(X, S, B, M, V)
+        }
+        """,
 }
 
 # Inputs kept where the forward is smooth and well conditioned.
@@ -196,6 +259,17 @@ _OVERRIDES = {
     "broadcast_rank": {"C": "positive"},
     # |X| stays above 1.5 per row, so its log stays away from 0.
     "normalize": {"X": "large"},
+    # A variance is positive.
+    "batchnorm": {"V": "positive"},
+    "batchnorm_2d": {"V": "positive"},
+}
+
+# Looser where a normalization divides by a small spread: the finite
+# difference of the float64 forward is still the reference.
+_TOLERANCE = {
+    "batchnorm": (5e-3, 5e-4),
+    "layernorm": (5e-3, 5e-4),
+    "layernorm_two_axes": (5e-3, 5e-4),
 }
 
 
@@ -229,13 +303,14 @@ def test_proved_gradient_matches_finite_differences(name):
     proved = _run(
         _backward_model(model, targets, proved_grad.build_backward_proved), feeds, seed
     )
-    evaluator = ReferenceEvaluator(_as_double(model))
+    evaluator = ReferenceEvaluator(_as_double(model), new_ops=[LayerNormalization])
     feeds64 = {k: v.astype(np.float64) for k, v in feeds.items()}
     for target, got in zip(targets, proved):
         expected = _finite_difference(
             evaluator, feeds64, target, seed.astype(np.float64)
         )
-        np.testing.assert_allclose(got, expected, rtol=2e-3, atol=2e-4)
+        rtol, atol = _TOLERANCE.get(name, (2e-3, 2e-4))
+        np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol)
 
     # And against the hand-written rules, on the same inputs in the same runtime,
     # where they cover the slice.
@@ -253,7 +328,8 @@ def test_proved_emits_only_proved_ops():
     model = _model(_CASES["mlp"])
     built = _backward_model(model, ["W1", "W2"], proved_grad.build_backward_proved)
     emitted = {n.op_type for n in built.graph.node[len(model.graph.node) :]}
-    assert emitted <= proved_grad.SUPPORTED_OPS | {"Sign", "ConstantOfShape", "Reshape"}
+    # ... and inside the allowlist the execution providers implement.
+    assert emitted <= graph_grad.BACKWARD_OPS
 
 
 @needs_library
@@ -311,15 +387,16 @@ def test_op_without_a_proved_rule_is_refused():
     b, nodes, shapes = _slice(
         """
         g (float[2,3] X) => (float[2,3] Y) {
-          Y = Softmax(X)
+          Y = Cos(X)
         }
         """
     )
-    with pytest.raises(graph_grad.UnsupportedOpError, match="Softmax"):
+    with pytest.raises(graph_grad.UnsupportedOpError, match="Cos"):
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
 
 
-def test_attribute_without_a_proved_rule_is_refused():
+@needs_library
+def test_a_general_permutation_is_refused():
     b, nodes, shapes = _slice(
         """
         g (float[2,3,4] X) => (float[4,2,3] Y) {
@@ -327,22 +404,12 @@ def test_attribute_without_a_proved_rule_is_refused():
         }
         """
     )
-    with pytest.raises(graph_grad.UnsupportedOpError, match="perm"):
+    with pytest.raises(graph_grad.UnsupportedOpError, match="last two axes"):
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
+    assert b.nodes == []
 
 
-def test_reductions_and_gemm_outside_the_proved_forms_are_refused():
-    b, nodes, shapes = _slice(
-        """
-        g (float[2,3] X) => (float[2] Y)
-        <int64[1] axes = {1}>
-        {
-          Y = ReduceSum <keepdims = 0> (X, axes)
-        }
-        """
-    )
-    with pytest.raises(graph_grad.UnsupportedOpError, match="not leading"):
-        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["X"])
+def test_forms_outside_the_proved_ones_are_refused():
     b, nodes, shapes = _slice(
         """
         g (float[2,3] A, float[3,2] B, float[2] C) => (float[2,2] Y) {
@@ -352,6 +419,32 @@ def test_reductions_and_gemm_outside_the_proved_forms_are_refused():
     )
     with pytest.raises(graph_grad.UnsupportedOpError, match="alpha"):
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["A"])
+    # Training-mode batch normalization re-estimates its statistics (and has
+    # three outputs): onnx's own checker wants the full form, so the node is
+    # built directly.
+    node = onnx.helper.make_node(
+        "BatchNormalization", ["X", "S", "B", "M", "V"], ["Y"], training_mode=1
+    )
+    shapes = {"X": [4, 3], "S": [3], "B": [3], "M": [3], "V": [3]}
+    with pytest.raises(graph_grad.UnsupportedOpError, match="training mode"):
+        proved_grad.build_backward_proved(
+            qat_graph.GraphBuilder("bw_"), [node], shapes, {"Y": "dY"}, ["X"]
+        )
+
+
+@needs_library
+def test_only_what_the_targets_need_is_emitted():
+    """The library emits the adjoint of every input; asking for one of them
+    must not leave the others' nodes in the graph."""
+    model = _model(_CASES["mlp"])
+    one = _backward_model(model, ["W2"], proved_grad.build_backward_proved)
+    both = _backward_model(model, ["W1", "W2"], proved_grad.build_backward_proved)
+    assert len(one.graph.node) < len(both.graph.node)
+    produced = {name for node in one.graph.node for name in node.output}
+    read = {name for node in one.graph.node for name in node.input}
+    read |= {value.name for value in one.graph.output}
+    emitted = {name for name in produced if name.startswith("bw_")}
+    assert emitted <= read
 
 
 def test_missing_library_is_an_error_not_a_fallback():

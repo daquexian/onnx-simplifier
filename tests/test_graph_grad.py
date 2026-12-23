@@ -22,6 +22,7 @@ skipped.
 """
 
 import math
+import os
 
 import numpy as np
 import onnx
@@ -33,7 +34,7 @@ from onnx import numpy_helper
 from onnx.reference import ReferenceEvaluator
 from onnx.reference.op_run import OpRun
 
-from onnxsim import graph_grad, qat_graph
+from onnxsim import graph_grad, proved_grad, qat_graph
 
 ort = pytest.importorskip("onnxruntime")
 
@@ -1902,8 +1903,14 @@ def test_the_emitted_backward_stays_inside_the_operator_allowlist():
         } - forward_ops
 
     # Exact equality, both ways: nothing escapes the allowlist, and the
-    # allowlist is not padded with ops no rule can actually produce.
-    assert emitted == set(graph_grad.BACKWARD_OPS)
+    # allowlist is not padded with ops no rule can actually produce. With the
+    # proved implementation answering the slices it covers
+    # (onnxsim.proved_grad) only the first half is checked: it writes a mean
+    # as a sum times a constant, so nothing emits ReduceMean for those cases.
+    if os.environ.get(proved_grad.ENV_VAR):
+        assert emitted <= set(graph_grad.BACKWARD_OPS)
+    else:
+        assert emitted == set(graph_grad.BACKWARD_OPS)
 
     # And this module's own allowlist has to sit inside the package-wide one a
     # step graph is held to -- an emitted backward is appended to the same

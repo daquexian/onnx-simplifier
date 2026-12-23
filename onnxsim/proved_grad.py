@@ -82,11 +82,32 @@ SUPPORTED_OPS = frozenset(
         "Log",
         "Expand",
         "ReduceSum",
+        "ReduceMean",
+        "GlobalAveragePool",
+        "Squeeze",
+        "Unsqueeze",
+        "Softmax",
+        "LogSoftmax",
+        "LayerNormalization",
+        "InstanceNormalization",
+        "BatchNormalization",
         "MatMul",
         "Transpose",
         "Gemm",
     }
 )
+
+
+#: Set to a non-empty value other than ``0`` to make
+#: :func:`onnxsim.graph_grad.build_backward` fail on a slice the proved
+#: implementation refuses, instead of using the hand-written rules for it.
+ENV_STRICT = "ONNXSIM_PROVED_AUTOGRAD_STRICT"
+
+#: How many calls of :func:`onnxsim.graph_grad.build_backward` each
+#: implementation answered in this process, and why the proved one last
+#: declined. For a caller that wants to know what it actually got.
+engine_counts = {"proved": 0, "handwritten": 0}
+last_refusal: Optional[str] = None
 
 
 class ProvedAutogradUnavailable(RuntimeError):
@@ -198,11 +219,19 @@ def _constant_ints(b: qat_graph.GraphBuilder, name: str, what: str) -> List[int]
 
 def _static(shapes: Dict[str, Sequence[Union[int, str]]], name: str) -> List[int]:
     if name not in shapes:
-        raise ValueError(f"no static shape for {name!r}")
+        raise UnsupportedOpError(f"no static shape for {name!r}")
     dims = list(shapes[name])
     if not all(isinstance(d, (int, np.integer)) and d >= 0 for d in dims):
         raise UnsupportedOpError(f"{name!r} has a symbolic shape {dims}")
     return [int(d) for d in dims]
+
+
+def _axes(axes: Sequence[int], rank: int, what: str) -> List[int]:
+    """``axes`` counted from 0, sorted, checked against ``rank``."""
+    normalized = sorted({a + rank if a < 0 else a for a in axes})
+    if len(normalized) != len(axes) or any(a < 0 or a >= rank for a in normalized):
+        raise UnsupportedOpError(f"{what}: axes {list(axes)} do not fit rank {rank}")
+    return normalized
 
 
 def _node_text(
@@ -221,13 +250,16 @@ def _node_text(
     op = node.op_type
     operands = list(node.input)
     if op == "Transpose":
-        # The proved Transpose swaps the two axes of a matrix, which is what
-        # ONNX's default perm does for rank 2; an explicit [1, 0] says the same.
+        # The proved Transpose swaps the last two axes. Without a perm ONNX
+        # reverses all of them, which is the same thing for a matrix only.
         perm = _attrs(node, ["perm"]).get("perm")
-        if perm is not None and list(perm) != [1, 0]:
-            raise UnsupportedOpError(
-                f"Transpose with perm {list(perm)} has no proved rule"
-            )
+        if perm is None:
+            if len(_static(shapes, operands[0])) != 2:
+                raise UnsupportedOpError(
+                    "Transpose without perm of a value that is not a matrix"
+                )
+        elif list(perm) != [1, 0]:
+            op = "Transpose:" + ",".join(str(int(a)) for a in perm)
     elif op == "Gemm":
         attrs = _attrs(node, ["alpha", "beta", "transA", "transB"])
         if attrs.get("alpha", 1.0) != 1.0 or attrs.get("beta", 1.0) != 1.0:
@@ -248,33 +280,60 @@ def _node_text(
             raise UnsupportedOpError(f"Expand: {error}") from error
         op = "Expand:" + ",".join(str(d) for d in target)
         operands = operands[:1]
-    elif op == "ReduceSum":
+    elif op in ("ReduceSum", "ReduceMean"):
         attrs = _attrs(node, ["keepdims", "noop_with_empty_axes", "axes"])
-        source = _static(shapes, operands[0])
-        rank = len(source)
+        rank = len(_static(shapes, operands[0]))
         if len(operands) > 1 and operands[1]:
-            axes = _constant_ints(b, operands[1], "ReduceSum's axes")
+            axes = _constant_ints(b, operands[1], f"{op}'s axes")
         else:
             axes = [int(a) for a in attrs.get("axes", [])]
-        axes = sorted({a + rank if a < 0 else a for a in axes})
         if not axes:
             if attrs.get("noop_with_empty_axes", 0):
-                raise UnsupportedOpError("ReduceSum as a no-op has no proved rule")
+                raise UnsupportedOpError(f"{op} as a no-op has no proved rule")
             axes = list(range(rank))
-        if any(a < 0 or a >= rank for a in axes):
-            raise UnsupportedOpError(
-                f"ReduceSum axes {axes} out of range for rank {rank}"
-            )
-        if attrs.get("keepdims", 1):
-            target = [1 if i in axes else d for i, d in enumerate(source)]
-        elif axes == list(range(len(axes))):
-            target = source[len(axes) :]
-        else:
-            raise UnsupportedOpError(
-                "ReduceSum with keepdims=0 over an axis that is not leading has no proved rule"
-            )
-        op = "SumTo:" + ",".join(str(d) for d in target)
+        axes = _axes(axes, rank, op)
+        op = f"{op}:{int(bool(attrs.get('keepdims', 1)))}," + ",".join(map(str, axes))
         operands = operands[:1]
+    elif op == "GlobalAveragePool":
+        _attrs(node, [])
+        rank = len(_static(shapes, operands[0]))
+        if rank < 3:
+            raise UnsupportedOpError("GlobalAveragePool of a value of rank below 3")
+        # Its definition: the mean over the spatial axes, which are kept.
+        op = "ReduceMean:1," + ",".join(map(str, range(2, rank)))
+    elif op in ("Squeeze", "Unsqueeze"):
+        attrs = _attrs(node, ["axes"])
+        rank = len(_static(shapes, operands[0]))
+        if len(operands) > 1 and operands[1]:
+            axes = _constant_ints(b, operands[1], f"{op}'s axes")
+        elif "axes" in attrs:
+            axes = [int(a) for a in attrs["axes"]]
+        else:
+            raise UnsupportedOpError(f"{op} without axes has no proved rule")
+        axes = _axes(axes, rank + len(axes) if op == "Unsqueeze" else rank, op)
+        op = f"{op}:" + ",".join(map(str, axes))
+        operands = operands[:1]
+    elif op in ("Softmax", "LogSoftmax"):
+        # Along one axis, as from opset 13 on (before that the op flattened).
+        attrs = _attrs(node, ["axis"])
+        rank = len(_static(shapes, operands[0]))
+        (axis,) = _axes([int(attrs.get("axis", -1))], rank, op)
+        op = f"{op}:{axis}"
+    elif op == "LayerNormalization":
+        attrs = _attrs(node, ["axis", "epsilon", "stash_type"])
+        rank = len(_static(shapes, operands[0]))
+        (axis,) = _axes([int(attrs.get("axis", -1))], rank, op)
+        op = f"{op}:{axis},{float(attrs.get('epsilon', 1e-5))!r}"
+    elif op == "InstanceNormalization":
+        attrs = _attrs(node, ["epsilon"])
+        op = f"{op}:{float(attrs.get('epsilon', 1e-5))!r}"
+    elif op == "BatchNormalization":
+        attrs = _attrs(node, ["epsilon", "momentum", "training_mode"])
+        if attrs.get("training_mode", 0):
+            raise UnsupportedOpError(
+                "BatchNormalization in training mode has no proved rule"
+            )
+        op = f"{op}:{float(attrs.get('epsilon', 1e-5))!r}"
     else:
         _attrs(node, [])
     return [op] + operands
@@ -342,7 +401,9 @@ def build_backward_proved(
     # Emitted tensors are named PREFIX0, PREFIX1, ...; the Lean side refuses a
     # prefix that some forward name starts with, so the builder's own counter
     # (unique in the graph being built) picks it.
-    prefix = b.name("proved") + "_"
+    # The counter is only advanced once the library has answered, so a refused
+    # slice leaves ``b`` exactly as it was.
+    prefix = f"{b._prefix}proved_{b._counter + 1}_"
     lines = [f"prefix {_token(prefix)}"]
     for name in inputs:
         dims = _static(shapes, name)
@@ -356,86 +417,198 @@ def build_backward_proved(
         )
     lines.append(f"output {_token(output)}")
 
+    answer = differentiate_text("\n".join(lines) + "\n", library)
+    b._counter += 1
+
+    # Each line defines one tensor from others. They are collected first, so
+    # that only what the requested gradients depend on is added to ``b``: the
+    # library also emits the adjoints of inputs nobody asked about (and of the
+    # constants a rewriting introduced).
     grads: Dict[str, Optional[str]] = {}
     rename: Dict[str, str] = {}
-    for line in differentiate_text("\n".join(lines) + "\n", library):
+    pending: Dict[str, tuple] = {}
+
+    def src(name: str) -> str:
+        return rename.get(name, name)
+
+    for line in answer:
         words = line.split(" ")
         kind = words[0]
         if kind == "seed":
             rename[words[1]] = seed
-        elif kind == "node":
-            attrs = {"perm": [1, 0]} if words[2] == "Transpose" else {}
-            b.nodes.append(
-                onnx.helper.make_node(
-                    words[2],
-                    [rename.get(name, name) for name in words[3:]],
-                    [words[1]],
-                    **attrs,
-                )
-            )
-        elif kind == "ones":
-            b.nodes.append(
-                onnx.helper.make_node(
-                    "ConstantOfShape",
-                    [_int64(b, words[2:])],
-                    [words[1]],
-                    value=onnx.helper.make_tensor(
-                        "value", onnx.TensorProto.FLOAT, [1], [1.0]
-                    ),
-                )
-            )
-        elif kind == "expand":
-            b.nodes.append(
-                onnx.helper.make_node(
-                    "Expand",
-                    [rename.get(words[2], words[2]), _int64(b, words[3:])],
-                    [words[1]],
-                )
-            )
-        elif kind == "sumto":
-            # sumto NAME SRC P D... / E...: SRC has shape (P leading axes) ++ E;
-            # sum over the leading axes and over each axis where D is 1 and E
-            # is not, keeping those, then drop the leading ones.
-            leading = int(words[3])
-            bar = words.index("/")
-            target = [int(d) for d in words[4:bar]]
-            full = [int(d) for d in words[bar + 1 :]]
-            axes = list(range(leading)) + [
-                leading + i
-                for i, (d, e) in enumerate(zip(target, full))
-                if d == 1 and e != 1
-            ]
-            source = rename.get(words[2], words[2])
-            if not axes:
-                b.nodes.append(onnx.helper.make_node("Identity", [source], [words[1]]))
-            elif not leading:
-                b.nodes.append(
-                    onnx.helper.make_node(
-                        "ReduceSum", [source, _int64(b, axes)], [words[1]], keepdims=1
-                    )
-                )
-            else:
-                summed = b.op(
-                    "ReduceSum", [source, _int64(b, axes)], "proved_sum", keepdims=1
-                )
-                b.nodes.append(
-                    onnx.helper.make_node(
-                        "Reshape", [summed, _int64(b, target)], [words[1]]
-                    )
-                )
         elif kind == "grad":
-            grads[words[1]] = (
-                None if words[2] == "-" else rename.get(words[2], words[2])
+            grads[words[1]] = None if words[2] == "-" else src(words[2])
+        elif kind == "node":
+            reads = [src(name) for name in words[3:]]
+            pending[words[1]] = (
+                reads,
+                lambda w=words, r=reads: _emit_node(b, w[2], r, w[1]),
+            )
+        elif kind in ("ones", "const"):
+            pending[words[1]] = ([], lambda w=words: _emit_constant(b, w))
+        elif kind in (
+            "expand",
+            "sumto",
+            "reshape",
+            "swaplast",
+            "softmax",
+            "logsoftmax",
+        ):
+            pending[words[1]] = (
+                [src(words[2])],
+                lambda w=words, r=src(words[2]): _emit_shaped(b, w, r),
             )
         elif line:
             raise RuntimeError(f"unexpected line from the proved autograd: {line!r}")
 
-    result: Dict[str, str] = {}
     for target in targets:
-        grad = grads.get(target)
-        if grad is None:
+        if grads.get(target) is None:
             raise ValueError(
                 f"target {target!r} is not reachable from {output!r} through the slice"
             )
-        result[target] = grad
+    needed = set()
+    stack = [grads[target] for target in targets]
+    while stack:
+        name = stack.pop()
+        if name in pending and name not in needed:
+            needed.add(name)
+            stack.extend(pending[name][0])
+    for name, (_, emit) in pending.items():  # in the order the library gave
+        if name in needed:
+            emit()
+    return {target: grads[target] for target in targets}
+
+
+def _emit_node(b: qat_graph.GraphBuilder, op: str, reads: List[str], name: str) -> None:
+    if op == "Sign":
+        # Not in graph_grad.BACKWARD_OPS; the same value from ops that are:
+        # (x > 0) - (x < 0), each comparison cast to a float 0/1.
+        zero = b.shared_const(0.0, "proved_zero")
+        above = b.op(
+            "Cast", [b.op("Greater", [reads[0], zero])], to=onnx.TensorProto.FLOAT
+        )
+        below = b.op(
+            "Cast", [b.op("Less", [reads[0], zero])], to=onnx.TensorProto.FLOAT
+        )
+        b.nodes.append(onnx.helper.make_node("Sub", [above, below], [name]))
+        return
+    attrs = {"perm": [1, 0]} if op == "Transpose" else {}
+    b.nodes.append(onnx.helper.make_node(op, reads, [name], **attrs))
+
+
+def _emit_constant(b: qat_graph.GraphBuilder, words: List[str]) -> None:
+    if words[0] == "ones":
+        b.initializer.append(
+            onnx.numpy_helper.from_array(
+                np.ones([int(d) for d in words[2:]], dtype=np.float32), words[1]
+            )
+        )
+        return
+    # const NAME recip:N | float:TEXT -- a scalar.
+    what, _, text = words[2].partition(":")
+    if what == "recip":
+        value = 1.0 / int(text)
+    elif what == "float":
+        value = float(text)
+    else:
+        raise RuntimeError(
+            f"unexpected constant from the proved autograd: {words[2]!r}"
+        )
+    b.initializer.append(
+        onnx.numpy_helper.from_array(np.asarray(value, dtype=np.float32), words[1])
+    )
+
+
+def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> None:
+    kind, name = words[0], words[1]
+    if kind == "reshape":
+        b.nodes.append(
+            onnx.helper.make_node("Reshape", [source, _int64(b, words[3:])], [name])
+        )
+        return
+    if kind == "swaplast":
+        rank = int(words[3])
+        perm = list(range(rank - 2)) + [rank - 1, rank - 2]
+        b.nodes.append(onnx.helper.make_node("Transpose", [source], [name], perm=perm))
+        return
+    if kind in ("softmax", "logsoftmax"):
+        op = "Softmax" if kind == "softmax" else "LogSoftmax"
+        b.nodes.append(onnx.helper.make_node(op, [source], [name], axis=int(words[3])))
+        return
+    # expand / sumto NAME SRC P D... / F-or-E...
+    leading = int(words[3])
+    bar = words.index("/")
+    small = [int(d) for d in words[4:bar]]
+    rest = [int(d) for d in words[bar + 1 :]]
+    if kind == "expand":
+        # SRC has shape D; the result has shape F = (P new axes) ++ E, and
+        # axis i of D is repeated where D[i] is 1 and E[i] is not. A broadcast
+        # is a multiplication by ones, as in graph_grad (Expand is not in
+        # BACKWARD_OPS): the constant has the repeated axes only.
+        full = rest
+        aligned = full[leading:]
+        ones = full[:leading] + [
+            e if d == 1 and e != 1 else 1 for d, e in zip(small, aligned)
+        ]
+        if leading:
+            source = b.op(
+                "Reshape", [source, _int64(b, [1] * leading + small)], "proved_lead"
+            )
+        if all(d == 1 for d in ones):
+            b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
+        else:
+            constant = b.const(np.ones(ones, dtype=np.float32), "proved_ones")
+            b.nodes.append(onnx.helper.make_node("Mul", [source, constant], [name]))
+        return
+    # sumto: SRC has shape (P leading axes) ++ E; sum over the leading axes
+    # and over each axis where D is 1 and E is not, keeping those, then drop
+    # the leading ones.
+    axes = list(range(leading)) + [
+        leading + i for i, (d, e) in enumerate(zip(small, rest)) if d == 1 and e != 1
+    ]
+    if not axes:
+        b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
+    elif not leading:
+        b.nodes.append(
+            onnx.helper.make_node(
+                "ReduceSum", [source, _int64(b, axes)], [name], keepdims=1
+            )
+        )
+    else:
+        summed = b.op("ReduceSum", [source, _int64(b, axes)], "proved_sum", keepdims=1)
+        b.nodes.append(
+            onnx.helper.make_node("Reshape", [summed, _int64(b, small)], [name])
+        )
+
+
+def try_build_backward(
+    b: qat_graph.GraphBuilder,
+    nodes: Sequence[onnx.NodeProto],
+    shapes: Dict[str, Sequence[Union[int, str]]],
+    grad_outputs: Dict[str, str],
+    targets: Sequence[str],
+) -> Optional[Dict[str, str]]:
+    """What :func:`onnxsim.graph_grad.build_backward` asks first.
+
+    With ``ONNXSIM_PROVED_AUTOGRAD`` unset this returns ``None`` and nothing
+    changes. With it set, the slice goes to the proved implementation; a slice
+    it refuses (an op without a proved rule, a symbolic shape, several seeds,
+    a target that is not an input of the slice) returns ``None`` with ``b``
+    untouched, and the caller falls back to the hand-written rules -- unless
+    ``ONNXSIM_PROVED_AUTOGRAD_STRICT`` is set, in which case the refusal is
+    raised. A library that is configured but cannot be loaded is an error
+    either way.
+    """
+    global last_refusal
+    if not os.environ.get(ENV_VAR):
+        return None
+    try:
+        result = build_backward_proved(b, nodes, shapes, grad_outputs, targets)
+    except ValueError as error:  # UnsupportedOpError is one
+        if os.environ.get(ENV_STRICT, "0") not in ("", "0"):
+            raise
+        engine_counts["handwritten"] += 1
+        last_refusal = str(error)
+        return None
+    engine_counts["proved"] += 1
     return result
