@@ -244,6 +244,44 @@ _CASES = {
           Y = GlobalAveragePool(I)
         }
         """,
+    "conv": """
+        g (float[2,2,5,5] X, float[3,2,3,3] W, float[3] B) => (float[2,3,3,3] Y) {
+          Y = Conv <strides = [2, 2], pads = [1, 1, 1, 1]> (X, W, B)
+        }
+        """,
+    "conv_dilated": """
+        g (float[1,2,7,6] X, float[2,2,2,3] W) => (float[1,2,5,3] Y) {
+          Y = Conv <dilations = [2, 1], pads = [0, 1, 0, 0], strides = [1, 2]> (X, W)
+        }
+        """,
+    "conv_same": """
+        g (float[1,1,5,4] X, float[2,1,3,2] W) => (float[1,2,3,2] Y) {
+          Y = Conv <auto_pad = "SAME_UPPER", strides = [2, 2]> (X, W)
+        }
+        """,
+    # A small CNN: convolution, both pools, flatten, a linear layer. Tanh, not
+    # Relu, ahead of the pools: Relu's exact zeros tie inside a MaxPool window,
+    # and at a tie a maximum has no derivative to compare against.
+    "cnn": """
+        g (float[2,1,6,6] X, float[2,1,3,3] W, float[2] B, float[4,2] V) => (float[2,4] Y) {
+          C = Conv(X, W, B)
+          R = Tanh(C)
+          A = AveragePool <kernel_shape = [2, 2], strides = [1, 1], pads = [1, 0, 0, 1], count_include_pad = 1> (R)
+          M = MaxPool <kernel_shape = [2, 2], strides = [2, 2]> (A)
+          G = GlobalAveragePool(M)
+          F = Flatten(G)
+          Y = Gemm <transB = 1> (F, V)
+        }
+        """,
+    "reshape": """
+        g (float[2,3,4] X, float[6,4] W) => (float[4,6] Y)
+        <int64[2] shape = {-1, 4}, int64[2] back = {4, 6}>
+        {
+          R = Reshape(X, shape)
+          P = Mul(R, W)
+          Y = Reshape(P, back)
+        }
+        """,
     "batchnorm_2d": """
         g (float[4,3] X, float[3] S, float[3] B, float[3] M, float[3] V) => (float[4,3] Y) {
           Y = BatchNormalization(X, S, B, M, V)
@@ -300,9 +338,16 @@ def test_proved_gradient_matches_finite_differences(name):
     output_shape = _static_shapes(model)[model.graph.output[0].name]
     seed = rng.standard_normal(output_shape).astype(np.float32)
 
-    proved = _run(
-        _backward_model(model, targets, proved_grad.build_backward_proved), feeds, seed
-    )
+    built = _backward_model(model, targets, proved_grad.build_backward_proved)
+    # Whatever the slice, the emitted nodes stay inside the allowlist the
+    # execution providers implement (the copy-out Identity nodes aside).
+    emitted = {
+        node.op_type
+        for node in built.graph.node[len(model.graph.node) :]
+        if not node.output[0].startswith("grad_")
+    }
+    assert emitted <= graph_grad.BACKWARD_OPS, sorted(emitted - graph_grad.BACKWARD_OPS)
+    proved = _run(built, feeds, seed)
     evaluator = ReferenceEvaluator(_as_double(model), new_ops=[LayerNormalization])
     feeds64 = {k: v.astype(np.float64) for k, v in feeds.items()}
     for target, got in zip(targets, proved):
@@ -360,6 +405,70 @@ def test_shapes_that_do_not_fit_are_refused():
             b, [node], {"A": [2, 3], "B": [2]}, {"Y": "dY"}, ["A"]
         )
     assert b.nodes == []
+
+
+@needs_library
+def test_a_shape_that_does_not_follow_from_the_slice_is_refused():
+    """The library works the shapes out itself; a caller whose own shape for
+    a node disagrees is describing some other graph."""
+    b, nodes, shapes = _slice(
+        """
+        g (float[1,2,5,5] A, float[2,2,3,3] W) => (float[1,2,3,3] Y) {
+          Y = Conv(A, W)
+        }
+        """
+    )
+    shapes["Y"] = [1, 2, 4, 4]
+    with pytest.raises(graph_grad.UnsupportedOpError, match="does not follow from"):
+        proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["A"])
+    assert b.nodes == []
+
+
+def test_build_backward_uses_the_proved_rules_only_when_configured(monkeypatch):
+    model = _model(_CASES["mlp"])
+    shapes = _static_shapes(model)
+    monkeypatch.delenv(proved_grad.ENV_VAR, raising=False)
+    before = dict(proved_grad.engine_counts)
+    graph_grad.build_backward(
+        qat_graph.GraphBuilder("bw_"),
+        list(model.graph.node),
+        shapes,
+        {"Y": "dY"},
+        ["W1"],
+    )
+    assert proved_grad.engine_counts == before
+
+
+@needs_library
+def test_build_backward_falls_back_for_a_slice_the_proof_does_not_cover(monkeypatch):
+    covered = _model(_CASES["mlp"])
+    uncovered = _model(
+        """
+        g (float[2,3] X) => (float[2,3] Y) {
+          Y = Erf(X)
+        }
+        """
+    )
+    before = dict(proved_grad.engine_counts)
+    for model, target in ((covered, "W1"), (uncovered, "X")):
+        b = qat_graph.GraphBuilder("bw_")
+        grads = graph_grad.build_backward(
+            b, list(model.graph.node), _static_shapes(model), {"Y": "dY"}, [target]
+        )
+        assert target in grads
+    assert proved_grad.engine_counts["proved"] == before["proved"] + 1
+    assert proved_grad.engine_counts["handwritten"] == before["handwritten"] + 1
+    assert "Erf" in proved_grad.last_refusal
+
+    monkeypatch.setenv(proved_grad.ENV_STRICT, "1")
+    with pytest.raises(graph_grad.UnsupportedOpError, match="Erf"):
+        graph_grad.build_backward(
+            qat_graph.GraphBuilder("bw_"),
+            list(uncovered.graph.node),
+            _static_shapes(uncovered),
+            {"Y": "dY"},
+            ["X"],
+        )
 
 
 @needs_library

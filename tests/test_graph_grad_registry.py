@@ -25,6 +25,8 @@ against ``qat_parity_fixtures.txt``.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from test_graph_grad import _away_from_zero, _check, _model
 
@@ -51,6 +53,10 @@ def _grad_sin(ctx, node, g):
     return [ctx.b.mul(g, cos_x)]
 
 
+@pytest.mark.skipif(
+    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    reason="Reciprocal has a proved rule, so it is not refused when that is configured",
+)
 def test_an_unregistered_op_is_refused_same_as_ever():
     """Baseline: before any registration, ``Reciprocal`` is refused exactly
     like any other op :mod:`onnxsim.graph_grad` has no rule for."""

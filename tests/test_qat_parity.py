@@ -39,6 +39,15 @@ _REGENERATE = (
     "against the new fixture."
 )
 
+# What these tests pin is what the hand-written rules emit, byte for byte
+# against their C++ port. With the proved implementation configured
+# (onnxsim.proved_grad), build_backward answers the slices it covers with
+# different nodes, so there is nothing to compare.
+pytestmark = pytest.mark.skipif(
+    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    reason="pins the hand-written rules' output; the proved implementation is configured",
+)
+
 
 def _generator():
     """The fixture generator, imported by path.

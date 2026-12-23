@@ -13,6 +13,8 @@ Python rule walk (``build_backward`` with an explicit ``rules`` table never
 delegates) and, for the qat_graph emitters, the original Python emission
 transcribed below."""
 
+import os
+
 import numpy as np
 import onnx
 import onnx.inliner
@@ -24,6 +26,15 @@ import onnxsim
 from onnxsim import graph_grad, qat_graph
 
 RNG = np.random.default_rng(0)
+
+# What these tests pin is what the hand-written rules emit, byte for byte
+# against their C++ port. With the proved implementation configured
+# (onnxsim.proved_grad), build_backward answers the slices it covers with
+# different nodes, so there is nothing to compare.
+pytestmark = pytest.mark.skipif(
+    bool(os.environ.get("ONNXSIM_PROVED_AUTOGRAD")),
+    reason="pins the hand-written rules' output; the proved implementation is configured",
+)
 
 
 def _model(body, initializer=(), opset=17, ir_version=8):

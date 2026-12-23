@@ -30,7 +30,7 @@ permissions:
 env:
   # The nfcxx commit lean/Autograd is taken from. Bump it together with
   # onnxsim/proved_grad.py when the library's text format changes.
-  NFCXX_REF: 00d1a1fd5450e8a23ea316db752269e4f0beb98f
+  NFCXX_REF: 9ae23784f6cea3d3c95e719039f32d9fb0de7dc6
 
 jobs:
   build:
@@ -127,3 +127,11 @@ jobs:
         run: |
           pytest -v -rs "$GITHUB_WORKSPACE/tests/test_proved_grad.py" | tee proved.log
           ! grep -q "SKIPPED" proved.log
+      # build_backward itself, with the proved implementation answering the
+      # slices it covers: the whole finite-difference suite of the hand-written
+      # rules has to hold for it too.
+      - name: Run the gradient suite through the proved implementation
+        working-directory: ${{ runner.temp }}
+        env:
+          ONNXSIM_PROVED_AUTOGRAD: ${{ runner.temp }}/proved/libonnx_autograd.so
+        run: pytest -q "$GITHUB_WORKSPACE/tests/test_graph_grad.py" "$GITHUB_WORKSPACE/tests/test_graph_grad_registry.py"

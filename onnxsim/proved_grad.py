@@ -23,20 +23,27 @@ semantics of an op is what a runtime computes for the ONNX op of the same
 name; floating-point rounding; and the derivative table the theorem is stated
 against (``Relu``'s derivative is 0 at 0, as in :mod:`onnxsim.graph_grad`).
 
-**Scope.** ``Add``, ``Sub``, ``Mul``, ``Div`` (with ONNX broadcasting),
-``Neg``, ``Identity``, ``Exp``, ``Tanh``, ``Sigmoid``, ``Relu``,
-``Reciprocal``, ``Sqrt``, ``Log``, ``Expand``, ``ReduceSum`` (``keepdims=1``,
-or over leading axes), and ``MatMul``/``Transpose``/``Gemm`` (``alpha = beta =
-1``) of matrices. A slice outside that is refused
+**Scope.** The table in ``docs/proved-grad.md``: the elementwise ops with
+ONNX broadcasting, the activations, ``Softmax``/``LogSoftmax``, ``MatMul``
+with batch axes, ``Gemm``, the shape ops (``Expand``, ``Squeeze``,
+``Unsqueeze``, ``Reshape``, ``Flatten``, ``Transpose`` of the last two axes),
+``ReduceSum``/``ReduceMean``, the normalizations in their inference form,
+``Conv`` over two spatial axes without groups, ``AveragePool``, ``MaxPool``
+and ``GlobalAveragePool``. A slice outside that is refused
 (:class:`~onnxsim.graph_grad.UnsupportedOpError`), never approximated.
-Tensors are float32.
+Tensors are float32, and ``Softmax`` is read as from opset 13 on.
 
-Three of those are rewritten before they reach the proof, and the rewriting
-is part of the model, not of what is proved: a broadcasting operand becomes
-an ``Expand`` of that operand, ``Gemm`` becomes transposes, a ``MatMul`` and
-an ``Add`` (in the library), and ``ReduceSum`` is passed as the shape it sums
-down to (here). The gradient may read such an intermediate value; it is then
+Most of those are rewritten before they reach the proof, and the rewriting is
+part of the model, not of what is proved: a broadcasting operand becomes an
+``Expand`` of that operand, a normalization the means and division it is
+defined by, a convolution a read through the table of its windows and a
+matrix product. The gradient may read such an intermediate value; it is then
 emitted as a node of its own.
+
+**Who calls this.** :func:`onnxsim.graph_grad.build_backward`, through
+:func:`try_build_backward`, whenever ``ONNXSIM_PROVED_AUTOGRAD`` is set: a
+slice the proof covers gets its gradient from here, any other one from the
+hand-written rules.
 
 **Getting the library.** In an nfcxx checkout, with Lean 4 (elan) and QBE::
 
@@ -91,6 +98,11 @@ SUPPORTED_OPS = frozenset(
         "LayerNormalization",
         "InstanceNormalization",
         "BatchNormalization",
+        "Reshape",
+        "Flatten",
+        "Conv",
+        "AveragePool",
+        "MaxPool",
         "MatMul",
         "Transpose",
         "Gemm",
@@ -234,6 +246,75 @@ def _axes(axes: Sequence[int], rank: int, what: str) -> List[int]:
     return normalized
 
 
+def _window_text(
+    node: onnx.NodeProto, shapes: Dict[str, Sequence[Union[int, str]]]
+) -> str:
+    """``Conv``, ``AveragePool`` or ``MaxPool`` over (N, C, H, W) with its
+    kernel, strides, dilations and explicit padding resolved to numbers."""
+    op = node.op_type
+    allowed = ["kernel_shape", "strides", "pads", "auto_pad", "dilations"]
+    allowed += {
+        "Conv": ["group"],
+        "AveragePool": ["ceil_mode", "count_include_pad"],
+        "MaxPool": ["ceil_mode", "storage_order"],
+    }[op]
+    attrs = _attrs(node, allowed)
+    source = _static(shapes, node.input[0])
+    if len(source) != 4:
+        raise UnsupportedOpError(
+            f"{op} of a value that is not (N, C, H, W) has no proved rule"
+        )
+    if attrs.get("group", 1) != 1:
+        raise UnsupportedOpError("Conv with groups has no proved rule")
+    if attrs.get("ceil_mode", 0) or attrs.get("storage_order", 0):
+        raise UnsupportedOpError(
+            f"{op} with ceil_mode or storage_order has no proved rule"
+        )
+    if op == "Conv":
+        kernel = list(attrs.get("kernel_shape", _static(shapes, node.input[1])[2:]))
+    else:
+        if "kernel_shape" not in attrs:
+            raise UnsupportedOpError(f"{op} without kernel_shape")
+        kernel = list(attrs["kernel_shape"])
+    strides = list(attrs.get("strides", [1, 1]))
+    dilations = list(attrs.get("dilations", [1, 1]))
+    if len(kernel) != 2 or len(strides) != 2 or len(dilations) != 2:
+        raise UnsupportedOpError(f"{op}: only two spatial axes have a proved rule")
+    auto_pad = attrs.get("auto_pad", b"NOTSET")
+    auto_pad = auto_pad.decode() if isinstance(auto_pad, bytes) else auto_pad
+    if auto_pad == "NOTSET":
+        # ONNX orders pads (top, left, bottom, right) for two axes.
+        pads = list(attrs.get("pads", [0, 0, 0, 0]))
+    elif auto_pad == "VALID":
+        pads = [0, 0, 0, 0]
+    elif auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+        begin, end = [], []
+        for size, k, stride, d in zip(source[2:], kernel, strides, dilations):
+            out = -(-size // stride)
+            total = max((out - 1) * stride + d * (k - 1) + 1 - size, 0)
+            small, large = total // 2, total - total // 2
+            begin.append(small if auto_pad == "SAME_UPPER" else large)
+            end.append(large if auto_pad == "SAME_UPPER" else small)
+        pads = begin + end
+    else:
+        raise UnsupportedOpError(f"{op} with auto_pad {auto_pad!r}")
+    if op == "Conv":
+        numbers = kernel + strides + dilations + pads
+    elif dilations != [1, 1]:
+        raise UnsupportedOpError(f"{op} with dilations has no proved rule")
+    elif op == "AveragePool":
+        if any(pads) and not attrs.get("count_include_pad", 0):
+            raise UnsupportedOpError(
+                "AveragePool that leaves the padding out of the count has no proved rule"
+            )
+        numbers = kernel + strides + pads
+    else:
+        if any(pads):
+            raise UnsupportedOpError("MaxPool with padding has no proved rule")
+        numbers = kernel + strides
+    return f"{op}:" + ",".join(str(int(v)) for v in numbers)
+
+
 def _node_text(
     b: qat_graph.GraphBuilder,
     node: onnx.NodeProto,
@@ -327,6 +408,36 @@ def _node_text(
     elif op == "InstanceNormalization":
         attrs = _attrs(node, ["epsilon"])
         op = f"{op}:{float(attrs.get('epsilon', 1e-5))!r}"
+    elif op == "Reshape":
+        attrs = _attrs(node, ["allowzero"])
+        source = _static(shapes, operands[0])
+        requested = _constant_ints(b, operands[1], "Reshape's shape")
+        if attrs.get("allowzero", 0):
+            raise UnsupportedOpError("Reshape with allowzero has no proved rule")
+        target = [
+            source[i] if d == 0 and i < len(source) else d
+            for i, d in enumerate(requested)
+        ]
+        if target.count(-1) == 1:
+            rest = int(np.prod([d for d in target if d != -1], dtype=np.int64))
+            total = int(np.prod(source, dtype=np.int64))
+            if rest == 0 or total % rest:
+                raise UnsupportedOpError(f"Reshape of {source} to {requested}")
+            target[target.index(-1)] = total // rest
+        if any(d < 0 for d in target):
+            raise UnsupportedOpError(f"Reshape of {source} to {requested}")
+        op = "Reshape:" + ",".join(map(str, target))
+        operands = operands[:1]
+    elif op == "Flatten":
+        attrs = _attrs(node, ["axis"])
+        source = _static(shapes, operands[0])
+        axis = int(attrs.get("axis", 1))
+        axis = axis + len(source) if axis < 0 else axis
+        head = int(np.prod(source[:axis], dtype=np.int64))
+        tail = int(np.prod(source[axis:], dtype=np.int64))
+        op = f"Reshape:{head},{tail}"
+    elif op in ("Conv", "AveragePool", "MaxPool"):
+        op = _window_text(node, shapes)
     elif op == "BatchNormalization":
         attrs = _attrs(node, ["epsilon", "momentum", "training_mode"])
         if attrs.get("training_mode", 0):
@@ -418,7 +529,6 @@ def build_backward_proved(
     lines.append(f"output {_token(output)}")
 
     answer = differentiate_text("\n".join(lines) + "\n", library)
-    b._counter += 1
 
     # Each line defines one tensor from others. They are collected first, so
     # that only what the requested gradients depend on is added to ``b``: the
@@ -436,6 +546,15 @@ def build_backward_proved(
         kind = words[0]
         if kind == "seed":
             rename[words[1]] = seed
+        elif kind == "shape":
+            # What the proof was run for. A caller whose own shape for this
+            # tensor differs is describing another graph.
+            declared = shapes.get(words[1])
+            if declared is not None and [str(d) for d in declared] != words[2:]:
+                raise UnsupportedOpError(
+                    f"the shape {list(declared)} given for {words[1]!r} does not follow from "
+                    f"the slice, which gives [{', '.join(words[2:])}]"
+                )
         elif kind == "grad":
             grads[words[1]] = None if words[2] == "-" else src(words[2])
         elif kind == "node":
@@ -446,9 +565,21 @@ def build_backward_proved(
             )
         elif kind in ("ones", "const"):
             pending[words[1]] = ([], lambda w=words: _emit_constant(b, w))
+        elif kind == "maxsel":
+            reads = [src(words[2]), src(words[3])]
+            pending[words[1]] = (
+                reads,
+                lambda w=words, r=reads: _emit_maxsel(b, r, w[1]),
+            )
+        elif kind in ("take", "put"):
+            pending[words[1]] = (
+                [src(words[2])],
+                lambda w=words, r=src(words[2]): _emit_table(b, w, r),
+            )
         elif kind in (
             "expand",
             "sumto",
+            "rmax",
             "reshape",
             "swaplast",
             "softmax",
@@ -466,6 +597,8 @@ def build_backward_proved(
             raise ValueError(
                 f"target {target!r} is not reachable from {output!r} through the slice"
             )
+    # Nothing can be refused from here on: the names under the prefix are taken.
+    b._counter += 1
     needed = set()
     stack = [grads[target] for target in targets]
     while stack:
@@ -494,6 +627,73 @@ def _emit_node(b: qat_graph.GraphBuilder, op: str, reads: List[str], name: str) 
         return
     attrs = {"perm": [1, 0]} if op == "Transpose" else {}
     b.nodes.append(onnx.helper.make_node(op, reads, [name], **attrs))
+
+
+def _emit_maxsel(b: qat_graph.GraphBuilder, reads: List[str], name: str) -> None:
+    """1 where the first tensor equals the maximum held (broadcastably) by the
+    second, 0 elsewhere: nothing exceeds a maximum, so "not below it" is
+    "equal to it". From the comparison and cast BACKWARD_OPS has."""
+    below = b.op("Cast", [b.op("Less", reads)], to=onnx.TensorProto.FLOAT)
+    b.nodes.append(
+        onnx.helper.make_node("Sub", [b.shared_const(1.0, "proved_one"), below], [name])
+    )
+
+
+def _emit_table(b: qat_graph.GraphBuilder, words: List[str], source: str) -> None:
+    """``take NAME SRC N J...`` and ``put NAME SRC N J...`` along the last
+    axis, both as a Gather and a 0/1 mask.
+
+    take: entry j of NAME is entry J[j] of SRC, or 0 where J[j] is ``-``.
+    put: NAME has N entries, and entry j of SRC is added into entry J[j] --
+    which is, for each entry i of NAME, the sum of the entries j of SRC with
+    J[j] = i: a Gather of those (padded to the longest such list), a mask over
+    the padding, and a ReduceSum.
+    """
+    kind, name, size = words[0], words[1], int(words[3])
+    table = [None if w == "-" else int(w) for w in words[4:] if w]
+    if kind == "take":
+        indices = np.asarray([0 if i is None else i for i in table], dtype=np.int64)
+        mask = np.asarray([0.0 if i is None else 1.0 for i in table], dtype=np.float32)
+        if mask.all():
+            b.nodes.append(
+                onnx.helper.make_node(
+                    "Gather", [source, _int64_array(b, indices)], [name], axis=-1
+                )
+            )
+        else:
+            taken = b.op(
+                "Gather", [source, _int64_array(b, indices)], "proved_take", axis=-1
+            )
+            b.nodes.append(
+                onnx.helper.make_node(
+                    "Mul", [taken, b.const(mask, "proved_mask")], [name]
+                )
+            )
+        return
+    readers: List[List[int]] = [[] for _ in range(size)]
+    for j, i in enumerate(table):
+        if i is not None:
+            readers[i].append(j)
+    width = max([1] + [len(r) for r in readers])
+    indices = np.zeros((size, width), dtype=np.int64)
+    mask = np.zeros((size, width), dtype=np.float32)
+    for i, js in enumerate(readers):
+        indices[i, : len(js)] = js
+        mask[i, : len(js)] = 1.0
+    gathered = b.op("Gather", [source, _int64_array(b, indices)], "proved_put", axis=-1)
+    if not mask.all():
+        gathered = b.op("Mul", [gathered, b.const(mask, "proved_mask")])
+    b.nodes.append(
+        onnx.helper.make_node(
+            "ReduceSum", [gathered, _int64(b, [-1])], [name], keepdims=0
+        )
+    )
+
+
+def _int64_array(b: qat_graph.GraphBuilder, values: np.ndarray) -> str:
+    name = b.name("proved_ints")
+    b.initializer.append(onnx.numpy_helper.from_array(values, name))
+    return name
 
 
 def _emit_constant(b: qat_graph.GraphBuilder, words: List[str]) -> None:
@@ -566,6 +766,14 @@ def _emit_shaped(b: qat_graph.GraphBuilder, words: List[str], source: str) -> No
     axes = list(range(leading)) + [
         leading + i for i, (d, e) in enumerate(zip(small, rest)) if d == 1 and e != 1
     ]
+    if kind == "rmax":
+        # Only reached for a maximum the caller's graph does not already hold.
+        b.nodes.append(
+            onnx.helper.make_node("ReduceMax", [source], [name], axes=axes, keepdims=1)
+            if axes
+            else onnx.helper.make_node("Identity", [source], [name])
+        )
+        return
     if not axes:
         b.nodes.append(onnx.helper.make_node("Identity", [source], [name]))
     elif not leading:
