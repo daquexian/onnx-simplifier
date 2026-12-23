@@ -47,7 +47,8 @@ def main() -> int:
     bad = 0
     # Twice over: a second call in the same process meets the first one's state.
     for text in texts + texts:
-        data = text.read_bytes()
+        # A Windows checkout may hold the fixtures with CRLF line ends; the format has LF.
+        data = text.read_bytes().replace(b"\r\n", b"\n")
         length = ctypes.c_size_t()
         pointer = call(data, len(data), ctypes.byref(length))
         if not pointer:
@@ -59,6 +60,10 @@ def main() -> int:
         want = expected(text.with_suffix(".want").read_text(encoding="utf-8"))
         if got != want:
             print(f"FAIL {text.name}: differs from {text.with_suffix('.want').name}")
+            for n, (g, w) in enumerate(zip(got.split("\n"), want.split("\n")), 1):
+                if g != w:
+                    print(f"  line {n}: got {g[:120]!r}, want {w[:120]!r}")
+                    break
             bad += 1
     if bad:
         return 1
