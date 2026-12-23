@@ -394,8 +394,7 @@ struct LoraFoldResult {
 // lora_entry.cpp's EvalNode) has no coverage through this header's public
 // entry points. This function exists purely so lora_entry_test.cpp can
 // call it directly and check that evaluator's arithmetic against a
-// NF4-shaped dequant chain, the same way graph_grad.h exposes
-// BuildBackwardWithTemplatedRules purely for graph_grad_templates_test.cpp.
+// NF4-shaped dequant chain.
 // Nothing in this header's own intended browser flow calls this.
 LoraFoldResult LoraFoldForTesting(
     const std::vector<onnx::NodeProto>& nodes, const onnx::ModelProto& model,

@@ -996,3 +996,80 @@ def test_without_a_library_build_backward_says_so(tmp_path, monkeypatch):
     with pytest.raises(proved_grad.ProvedAutogradUnavailable, match="libonnx_autograd"):
         graph_grad.build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"])
     assert b.nodes == []
+
+
+def _cpp_build_backward(b, nodes, shapes, grad_outputs, targets):
+    """``build_backward`` by the C++ client (``graph_grad.cpp``), through the
+    ``graph_grad_build_backward`` pass: the slice with its shapes and the
+    builder's initializers goes in, the new nodes and initializers come back."""
+    from onnxsim.passes import run_pass
+
+    touched = set(targets) | set(grad_outputs)
+    for node in nodes:
+        touched.update(name for name in list(node.input) + list(node.output) if name)
+    piece = onnx.ModelProto()
+    piece.graph.node.extend(nodes)
+    for name in sorted(touched):
+        if name not in shapes:
+            continue
+        info = piece.graph.value_info.add()
+        info.name = name
+        shape = info.type.tensor_type.shape
+        shape.SetInParent()
+        for d in shapes[name]:
+            shape.dim.add().dim_value = int(d)
+    piece.graph.initializer.extend(t for t in b.initializer if t.name in touched)
+    result = run_pass(
+        "graph_grad_build_backward",
+        piece,
+        grad_outputs=[[k, v] for k, v in grad_outputs.items()],
+        targets=list(targets),
+        prefix=b._prefix,
+        counter=b._counter,
+    )
+    qat_graph._absorb_fragment(b, result.model, result.info)
+    return dict(result.info["gradients"])
+
+
+def _emitted(model, forward):
+    """What a backward added to ``forward``: nodes and initializers, as bytes.
+    (A node the pass registry returns has its domain field present and empty;
+    one ``onnx.helper.make_node`` builds has none. The same node.)"""
+    nodes = []
+    for node in model.graph.node[len(forward.graph.node) :]:
+        node = onnx.NodeProto.FromString(node.SerializeToString())
+        node.ClearField("domain")
+        nodes.append(node.SerializeToString(deterministic=True))
+    known = {t.name for t in forward.graph.initializer}
+    initializers = [
+        t.SerializeToString(deterministic=True)
+        for t in model.graph.initializer
+        if t.name not in known
+    ]
+    return nodes, initializers
+
+
+@needs_library
+@pytest.mark.parametrize("name", sorted(_CASES))
+def test_the_cpp_client_builds_the_same_backward(name):
+    """``graph_grad.cpp`` and ``proved_grad.py`` are two clients of one
+    library: for the same slice they leave the same nodes and the same
+    initializers, bit for bit."""
+    model = _model(_CASES[name])
+    targets = [value.name for value in model.graph.input]
+    python = _backward_model(model, targets, proved_grad.build_backward_proved)
+    cpp = _backward_model(model, targets, _cpp_build_backward)
+    assert _emitted(cpp, model) == _emitted(python, model)
+
+
+@needs_library
+def test_the_cpp_client_refuses_what_the_library_refuses():
+    model = _model(
+        """
+        g (float[2,3] X) => (float[2,3] Y) {
+          Y = Cos(X)
+        }
+        """
+    )
+    with pytest.raises(ValueError, match="no proved gradient rule"):
+        _backward_model(model, ["X"], _cpp_build_backward)

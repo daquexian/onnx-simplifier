@@ -131,6 +131,7 @@ class GraphBuilder {
   // across the pass registry (ported_graph_grad.cpp), which must keep naming
   // in lockstep with what the Python would have emitted itself.
   int64_t counter() const { return counter_; }
+  const std::string& prefix() const { return prefix_; }
   void ResumeNumbering(int64_t counter) { counter_ = counter; }
   void InternSharedConst(float value, const std::string& name) {
     uint32_t key = 0;

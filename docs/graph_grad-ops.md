@@ -1,40 +1,18 @@
 # `graph_grad` op index
 
-> **The Python rules named below are gone.** `onnxsim/graph_grad.py` no longer
-> holds a rule per op: `build_backward` emits what the machine-checked
-> implementation answers (`docs/proved-grad.md`), for every op in this index.
-> The formulas here still describe the gradient of each op, and the C++ names
-> still exist: `graph_grad.cpp` and `ported_graph_grad.cpp` are the same
-> hand-written rules in C++, which the C++ API and the browser build use.
-> The "Python" column is kept for the history of those C++ rules, which were
-> ported from functions of these names.
-
-`onnxsim/graph_grad.py` (and its C++ mirror, `onnxsim/graph_grad.cpp`) has
-grown too large to read top to bottom the way, say, tinygrad's own autodiff
-(`tinygrad/function.py`, forward and backward colocated per primitive op in
-one small file) can be. This is the compensating index: every op the module
-differentiates, its VJP in one line, and the rule's name in each language --
-grep for that name rather than trusting a line number here, since line
-numbers rot the moment a rule above it grows or shrinks and nothing enforces
-them, while a `def`/function name is exactly what changed the least across
-the onnxscript-templating migration (see "Templated rules" below).
+> **The rules named below are gone, in Python and in C++.** Neither
+> `onnxsim/graph_grad.py` nor `onnxsim/graph_grad.cpp` holds a rule per op any
+> more: both hand the slice to the machine-checked implementation and write
+> down its answer (`docs/proved-grad.md`), for every op in this index. The
+> formulas here still describe the gradient of each op; the "Python" and "C++"
+> columns are the names the hand-written rules had, kept for reading the
+> history.
 
 `tests/test_graph_grad_op_index.py` checks the "ONNX op" column against
 `graph_grad.supported_ops()` on every test run, so this table can go stale in
 its *content* (a formula going out of sync with the code) but not in its
 *coverage* (an op present in one and missing from the other) without a test
 failing.
-
-## Templated rules
-
-A rule marked **templated** is authored once in `onnxscript`
-(`scripts/codegen/generate_grad_templates.py`), compiled to a checked-in ONNX
-`FunctionProto` (`onnxsim/graph_grad_templates_gen.{py,h}`), and instantiated
-identically from both languages via a call node + inlining, instead of being
-hand-transcribed twice -- see `graph_grad.py`'s own "Templated rules" section
-comment for the full rationale (the dvar-derivation bug it exists to
-prevent) and for exactly why `Sub` and `Relu` are the two rules that look
-templatable but deliberately are not.
 
 ## `_RULES` -- single-output, single-`g` rules
 

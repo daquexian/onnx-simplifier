@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// See ported_graph_grad.h. The rules below are transcriptions of the
-// same-named rules in onnxsim/graph_grad.py, node for node and in the same
-// order -- graph_grad.cpp's two conventions apply here too: every
-// sub-expression that emits is hoisted into a named local in Python's
-// left-to-right evaluation order (the builder's counter numbers names in
-// emission order, and names are part of the parity contract), and a hint
-// the Python left implicit (`hint or op_type.lower()`) is spelled out.
+// See ported_graph_grad.h. No gradient rule lives here: the passes hand the
+// slice to BuildBackward (graph_grad.h), which is a client of the proved
+// autograd.
 
 #include "ported_graph_grad.h"
 
@@ -68,358 +64,6 @@ std::string TupleStr(const Shape& shape, size_t begin = 0) {
 std::string Where(const onnx::NodeProto& node) {
   return "(node " + Quoted(node.output_size() > 0 ? node.output(0) : "") + ")";
 }
-
-// _attr(node, "alpha", default) for LeakyRelu/Elu: an INT or FLOAT attribute
-// as a finite double; anything else is refused the way the Python refuses a
-// non-scalar or non-finite alpha.
-double ScalarAlpha(const onnx::NodeProto& node, double fallback) {
-  const onnx::AttributeProto* a = FindAttr(node, "alpha");
-  double alpha = fallback;
-  if (a != nullptr) {
-    if (a->type() == onnx::AttributeProto::FLOAT) {
-      alpha = a->f();
-    } else if (a->type() == onnx::AttributeProto::INT) {
-      alpha = static_cast<double>(a->i());
-    } else {
-      alpha = std::nan("");
-    }
-  }
-  if (!std::isfinite(alpha)) {
-    throw UnsupportedOpError(node.op_type() +
-                             " alpha must be a finite scalar " + Where(node));
-  }
-  return alpha;
-}
-
-GradList Single(const OptStr& g) { return GradList{g}; }
-
-// ---------------------------------------------------------------------------
-// _PYTHON_ONLY_RULES
-
-GradList GradPReluScalar(BackwardContext& ctx, const onnx::NodeProto& node,
-                         const GradList& gs) {
-  if (node.input_size() != 2 || node.input(0).empty() ||
-      node.input(1).empty()) {
-    throw UnsupportedOpError("PRelu requires data and slope inputs " +
-                             Where(node));
-  }
-  const std::string& g = *gs[0];
-  const std::string& x = node.input(0);
-  const std::string& slope = node.input(1);
-  const Shape x_shape = ctx.ShapeOf(x);
-  const Shape slope_shape = ctx.ShapeOf(slope);
-  const Shape y_shape = ctx.ShapeOf(node.output(0));
-  if (y_shape != x_shape) {
-    throw UnsupportedOpError("PRelu output shape " + TupleStr(y_shape) +
-                             " does not match data shape " + TupleStr(x_shape) +
-                             " " + Where(node));
-  }
-  for (int64_t d : slope_shape) {
-    if (d != 1) {
-      throw UnsupportedOpError(
-          "PRelu currently requires a scalar (size-one) slope, got shape " +
-          TupleStr(slope_shape) + " " + Where(node));
-    }
-  }
-  GraphBuilder& b = ctx.b();
-  const std::string zero = b.Const(0.0f, "prelu_zero");
-  const std::string negative = b.Op("Less", {x, zero}, "less");
-  const std::string negative_mask =
-      b.Op("Cast", {negative}, {IntAttr("to", b.float_type())}, "cast");
-  const std::string one = b.Const(1.0f, "prelu_one");
-  const std::string nonnegative_mask = b.Sub(one, negative_mask);
-  const std::string slope_term = b.Mul(negative_mask, slope);
-  const std::string dx_factor = b.Add(nonnegative_mask, slope_term);
-  const std::string dx = b.Mul(g, dx_factor);
-  const std::string gx = b.Mul(g, x);
-  const std::string dslope_full = b.Mul(gx, negative_mask);
-  const std::string dslope = ctx.ReduceTo(dslope_full, y_shape, slope_shape);
-  return {dx, dslope};
-}
-
-GradList GradLeakyRelu(BackwardContext& ctx, const onnx::NodeProto& node,
-                       const GradList& gs) {
-  if (node.input_size() != 1 || node.input(0).empty()) {
-    throw UnsupportedOpError("LeakyRelu requires exactly one data input " +
-                             Where(node));
-  }
-  const double alpha = ScalarAlpha(node, 0.01);
-  GraphBuilder& b = ctx.b();
-  const std::string zero = b.Const(0.0f, "leaky_zero");
-  const std::string gt = b.Op("Greater", {node.input(0), zero}, "greater");
-  const std::string positive =
-      b.Op("Cast", {gt}, {IntAttr("to", b.float_type())}, "cast");
-  const std::string one = b.Const(1.0f, "leaky_one");
-  const std::string nonpositive = b.Sub(one, positive);
-  const std::string alpha_const =
-      b.Const(static_cast<float>(alpha), "leaky_alpha");
-  const std::string slope = b.Mul(alpha_const, nonpositive);
-  const std::string derivative = b.Add(positive, slope);
-  return Single(b.Mul(*gs[0], derivative));
-}
-
-GradList GradElu(BackwardContext& ctx, const onnx::NodeProto& node,
-                 const GradList& gs) {
-  if (node.input_size() != 1 || node.input(0).empty()) {
-    throw UnsupportedOpError("Elu requires exactly one data input " +
-                             Where(node));
-  }
-  const double alpha = ScalarAlpha(node, 1.0);
-  GraphBuilder& b = ctx.b();
-  const std::string zero = b.Const(0.0f, "elu_zero");
-  const std::string negative = b.Op("Less", {node.input(0), zero}, "less");
-  const std::string negative_mask =
-      b.Op("Cast", {negative}, {IntAttr("to", b.float_type())}, "cast");
-  const std::string one = b.Const(1.0f, "elu_one");
-  const std::string nonnegative_mask = b.Sub(one, negative_mask);
-  const std::string alpha_const =
-      b.Const(static_cast<float>(alpha), "elu_alpha");
-  const std::string negative_derivative = b.Add(node.output(0), alpha_const);
-  const std::string negative_term = b.Mul(negative_mask, negative_derivative);
-  const std::string derivative = b.Add(nonnegative_mask, negative_term);
-  return Single(b.Mul(*gs[0], derivative));
-}
-
-GradList GradSoftplus(BackwardContext& ctx, const onnx::NodeProto& node,
-                      const GradList& gs) {
-  if (node.input_size() != 1 || node.input(0).empty()) {
-    throw UnsupportedOpError("Softplus requires exactly one data input " +
-                             Where(node));
-  }
-  GraphBuilder& b = ctx.b();
-  const std::string neg_x = b.Op("Neg", {node.input(0)}, "neg");
-  const std::string exp_neg_x = b.Op("Exp", {neg_x}, "exp");
-  const std::string one = b.Const(1.0f, "softplus_one");
-  const std::string denominator = b.Add(one, exp_neg_x);
-  return Single(b.Div(*gs[0], denominator));
-}
-
-GradList GradGlobalAveragePool(BackwardContext& ctx,
-                               const onnx::NodeProto& node,
-                               const GradList& gs) {
-  if (node.input_size() != 1 || node.input(0).empty()) {
-    throw UnsupportedOpError(
-        "GlobalAveragePool requires exactly one data input " + Where(node));
-  }
-  const Shape x_shape = ctx.ShapeOf(node.input(0));
-  const Shape y_shape = ctx.ShapeOf(node.output(0));
-  const size_t rank = x_shape.size();
-  if (rank < 3) {
-    throw UnsupportedOpError("GlobalAveragePool requires rank >= 3, got " +
-                             TupleStr(x_shape) + " " + Where(node));
-  }
-  Shape expected(x_shape.begin(), x_shape.begin() + 2);
-  expected.resize(rank, 1);
-  if (y_shape != expected) {
-    throw UnsupportedOpError("GlobalAveragePool output shape " +
-                             TupleStr(y_shape) + " does not match expected " +
-                             TupleStr(expected) + " " + Where(node));
-  }
-  int64_t count = 1;
-  Shape scale_dims = {1, 1};
-  for (size_t i = 2; i < rank; ++i) {
-    if (x_shape[i] <= 0) {
-      throw UnsupportedOpError(
-          "GlobalAveragePool requires known positive spatial dimensions, "
-          "got " +
-          TupleStr(x_shape, 2) + " " + Where(node));
-    }
-    count *= x_shape[i];
-    scale_dims.push_back(x_shape[i]);
-  }
-  GraphBuilder& b = ctx.b();
-  // np.full(..., 1.0 / float(count), dtype=np.float32): the reciprocal in
-  // double, rounded once to float32.
-  const std::string scale = b.ConstFill(1.0 / static_cast<double>(count),
-                                        scale_dims, "global_avg_pool_scale");
-  return Single(b.Mul(*gs[0], scale));
-}
-
-GradList GradIsNaN(BackwardContext&, const onnx::NodeProto&, const GradList&) {
-  // A boolean output with no gradient; the rule exists so the walk can step
-  // over an IsNaN guard (see _grad_is_nan).
-  return GradList{std::nullopt};
-}
-
-GradList GradDepthToSpace(BackwardContext& ctx, const onnx::NodeProto& node,
-                          const GradList& gs) {
-  const Shape shape = ctx.ShapeOf(node.input(0));
-  if (shape.size() != 4) {
-    throw UnsupportedOpError(
-        "DepthToSpace with a non-static or non-rank-4 input shape " +
-        TupleStr(shape) + " is not differentiated here " + Where(node));
-  }
-  const int64_t n = shape[0], c = shape[1], h = shape[2], w = shape[3];
-  const onnx::AttributeProto* bs_attr = FindAttr(node, "blocksize");
-  const int64_t bs = bs_attr == nullptr ? 0 : bs_attr->i();
-  if (bs == 0) {
-    // The Python divides by zero here (ZeroDivisionError); refuse instead.
-    throw UnsupportedOpError("DepthToSpace needs a nonzero blocksize " +
-                             Where(node));
-  }
-  const onnx::AttributeProto* mode_attr = FindAttr(node, "mode");
-  const std::string mode = mode_attr == nullptr ? "DCR" : mode_attr->s();
-  // Python's floor division, for a (pathological) negative channel count.
-  const int64_t sq = bs * bs;
-  int64_t q = c / sq;
-  if ((c % sq != 0) && ((c < 0) != (sq < 0))) --q;
-  Shape tmp_shape;
-  std::vector<int64_t> perm;
-  if (mode == "CRD") {
-    tmp_shape = {n, q, bs, bs, h, w};
-    perm = {0, 1, 4, 2, 5, 3};
-  } else {
-    tmp_shape = {n, bs, bs, q, h, w};
-    perm = {0, 3, 4, 1, 5, 2};
-  }
-  Shape transposed_shape;
-  for (int64_t p : perm) transposed_shape.push_back(tmp_shape[p]);
-  std::vector<int64_t> inverse(6, 0);
-  for (size_t position = 0; position < perm.size(); ++position) {
-    inverse[perm[position]] = static_cast<int64_t>(position);
-  }
-  GraphBuilder& b = ctx.b();
-  const std::string t_shape = b.ConstInt64(transposed_shape, "shape");
-  const std::string g_t = b.Op("Reshape", {*gs[0], t_shape}, "reshape");
-  const std::string g_tmp = b.Transpose(g_t, inverse);
-  const std::string x_shape = b.ConstInt64({n, c, h, w}, "shape");
-  return Single(b.Op("Reshape", {g_tmp, x_shape}, "reshape"));
-}
-
-// Straight-through estimators: a Q/DQ pair differentiates as the identity.
-GradList GradStraightThrough(BackwardContext&, const onnx::NodeProto& node,
-                             const GradList& gs) {
-  GradList grads{gs[0]};
-  grads.resize(std::max(node.input_size(), 1), std::nullopt);
-  return grads;
-}
-
-// ---------------------------------------------------------------------------
-// _MULTI_OUTPUT_RULES
-
-GradList GradSplit(BackwardContext& ctx, const onnx::NodeProto& node,
-                   const GradList& gs) {
-  const std::string& x = node.input(0);
-  const Shape in_shape = ctx.ShapeOf(x);
-  const int64_t rank = static_cast<int64_t>(in_shape.size());
-  const onnx::AttributeProto* axis_attr = FindAttr(node, "axis");
-  int64_t axis = axis_attr == nullptr ? 0 : axis_attr->i();
-  if (axis < 0) axis += rank;
-  if (axis < 0 || axis >= rank) {
-    throw UnsupportedOpError("Split's axis " + std::to_string(axis) +
-                             " is out of range for a rank-" +
-                             std::to_string(rank) + " input " + Where(node));
-  }
-  bool any = false;
-  for (const OptStr& g : gs) any = any || g.has_value();
-  if (!any) return GradList(static_cast<size_t>(node.input_size()));
-
-  const int64_t width = in_shape[static_cast<size_t>(axis)];
-  std::vector<int64_t> out_sizes;
-  int64_t total = 0;
-  for (const std::string& out_name : node.output()) {
-    const Shape out_shape = ctx.ShapeOf(out_name);
-    if (static_cast<int64_t>(out_shape.size()) != rank) {
-      throw UnsupportedOpError("Split output " + Quoted(out_name) +
-                               " has rank " + std::to_string(out_shape.size()) +
-                               ", its input " + Quoted(x) + " has rank " +
-                               std::to_string(rank) + " " + Where(node));
-    }
-    out_sizes.push_back(out_shape[static_cast<size_t>(axis)]);
-    total += out_sizes.back();
-  }
-  if (total != width) {
-    throw UnsupportedOpError("Split's outputs sum to " + std::to_string(total) +
-                             " along axis " + std::to_string(axis) +
-                             ", but its input " + Quoted(x) + " has " +
-                             std::to_string(width) + " there " + Where(node));
-  }
-
-  std::vector<int64_t> perm;
-  for (int64_t i = 0; i < rank; ++i) {
-    if (i != axis) perm.push_back(i);
-  }
-  perm.push_back(axis);
-  bool identity_perm = true;
-  for (int64_t i = 0; i < rank; ++i) {
-    identity_perm = identity_perm && perm[static_cast<size_t>(i)] == i;
-  }
-  std::vector<int64_t> inv_perm(static_cast<size_t>(rank));
-  for (int64_t i = 0; i < rank; ++i) {
-    inv_perm[static_cast<size_t>(perm[static_cast<size_t>(i)])] = i;
-  }
-
-  GraphBuilder& b = ctx.b();
-  OptStr acc;
-  int64_t offset = 0;
-  for (size_t k = 0; k < gs.size() && k < out_sizes.size(); ++k) {
-    const int64_t size = out_sizes[k];
-    if (gs[k].has_value()) {
-      const std::string g_t =
-          identity_perm ? *gs[k] : b.Transpose(*gs[k], perm);
-      std::vector<float> selector(static_cast<size_t>(size * width), 0.0f);
-      for (int64_t r = 0; r < size; ++r) {
-        selector[static_cast<size_t>(r * width + offset + r)] = 1.0f;
-      }
-      const std::string sel = b.Const(selector, {size, width}, "split_sel");
-      const std::string term = b.MatMul(g_t, sel);
-      acc = acc.has_value() ? b.Add(*acc, term) : term;
-    }
-    offset += size;
-  }
-  const std::string dx = identity_perm ? *acc : b.Transpose(*acc, inv_perm);
-  GradList grads{dx};
-  grads.resize(static_cast<size_t>(node.input_size()), std::nullopt);
-  return grads;
-}
-
-GradList GradInferenceDropout(BackwardContext& ctx, const onnx::NodeProto& node,
-                              const GradList& gs) {
-  if (node.input_size() > 2 && !node.input(2).empty()) {
-    const onnx::TensorProto* training = ctx.Constant(node.input(2));
-    if (training == nullptr) {
-      throw UnsupportedOpError(
-          "Dropout training_mode must be a constant false initializer " +
-          Where(node));
-    }
-    int64_t count = 1;
-    for (int64_t d : training->dims()) count *= d;
-    // numpy_helper.to_array would fail on external or missing data.
-    const bool external =
-        training->data_location() == onnx::TensorProto::EXTERNAL;
-    if (training->data_type() == onnx::TensorProto::BOOL) {
-      const int64_t available =
-          training->has_raw_data()
-              ? static_cast<int64_t>(training->raw_data().size())
-              : training->int32_data_size();
-      if (external || available != count) {
-        throw UnsupportedOpError(
-            "Dropout training_mode is not a readable constant " + Where(node));
-      }
-      const bool value = training->has_raw_data()
-                             ? (count > 0 && training->raw_data()[0] != 0)
-                             : (count > 0 && training->int32_data(0) != 0);
-      if (count != 1 || value) {
-        throw UnsupportedOpError("Dropout training_mode must be scalar false " +
-                                 Where(node));
-      }
-    } else {
-      if (external) {
-        throw UnsupportedOpError(
-            "Dropout training_mode is not a readable constant " + Where(node));
-      }
-      throw UnsupportedOpError("Dropout training_mode must be scalar false " +
-                               Where(node));
-    }
-  }
-  GradList grads{gs.empty() ? std::nullopt : gs[0]};
-  grads.resize(static_cast<size_t>(std::max(node.input_size(), 1)),
-               std::nullopt);
-  return grads;
-}
-
-// ---------------------------------------------------------------------------
-// The builder-fragment protocol
 
 // onnx.helper.make_node(..., domain="") marks the (proto2) domain field as
 // present; GraphBuilder::OpInto leaves it unset. Same graph, different
@@ -559,41 +203,15 @@ const onnx::ValueInfoProto* Declared(const onnx::GraphProto& graph,
 
 }  // namespace
 
-const ExtraGradRules& PortedGradRules() {
-  static const ExtraGradRules* rules = [] {
-    auto* r = new ExtraGradRules();
-    r->single_output = {
-        {"DepthToSpace", &GradDepthToSpace},
-        {"DequantizeLinear", &GradStraightThrough},
-        {"Elu", &GradElu},
-        {"GlobalAveragePool", &GradGlobalAveragePool},
-        {"IsNaN", &GradIsNaN},
-        {"LeakyRelu", &GradLeakyRelu},
-        {"PRelu", &GradPReluScalar},
-        {"QuantizeLinear", &GradStraightThrough},
-        {"Softplus", &GradSoftplus},
-    };
-    r->multi_output = {
-        {"Dropout", &GradInferenceDropout},
-        {"Split", &GradSplit},
-    };
-    return r;
-  }();
-  return *rules;
-}
-
 std::vector<std::string> DefaultBackwardOpTypes() {
-  std::set<std::string> ops(SupportedOps().begin(), SupportedOps().end());
-  for (const auto& e : PortedGradRules().single_output) ops.insert(e.first);
-  for (const auto& e : PortedGradRules().multi_output) ops.insert(e.first);
-  return std::vector<std::string>(ops.begin(), ops.end());
+  return std::vector<std::string>(SupportedOps().begin(), SupportedOps().end());
 }
 
 BackwardFragment GraphGradBackward(
     const onnx::ModelProto& slice,
     const std::vector<std::pair<std::string, std::string>>& grad_outputs,
     const std::vector<std::string>& targets, const std::string& prefix,
-    int64_t counter, GradRuleSet rules) {
+    int64_t counter) {
   GraphBuilder b(prefix);
   b.ResumeNumbering(counter);
   for (const onnx::TensorProto& t : slice.graph().initializer()) {
@@ -606,23 +224,13 @@ BackwardFragment GraphGradBackward(
   std::map<std::string, std::string> seeds;
   for (const auto& entry : grad_outputs) seeds.insert(entry);
 
-  std::map<std::string, std::string> grads;
-  switch (rules) {
-    case GradRuleSet::kDefault:
-      grads = BuildBackwardWithExtraRules(b, nodes, shapes, seeds, targets,
-                                          PortedGradRules());
-      break;
-    case GradRuleSet::kSupported:
-      grads = BuildBackward(b, nodes, shapes, seeds, targets);
-      break;
-    case GradRuleSet::kHandWritten:
-      grads =
-          BuildBackwardWithHandWrittenRules(b, nodes, shapes, seeds, targets);
-      break;
-  }
+  const std::map<std::string, std::string> grads =
+      BuildBackward(b, nodes, shapes, seeds, targets);
   BackwardFragment out;
   out.delta = DeltaModel(b, 0, init_begin);
-  for (const std::string& t : targets) out.gradients.emplace_back(t, grads[t]);
+  for (const std::string& t : targets) {
+    out.gradients.emplace_back(t, grads.at(t));
+  }
   out.counter = b.counter();
   return out;
 }
@@ -654,27 +262,13 @@ void RegisterGraphGradPasses() {
             "tensors to return gradients for"),
         OptString("prefix", "", "the builder's name prefix"),
         OptInt("counter", 0, "the builder's name counter before this call"),
-        OptString("rules", "default",
-                  "\"default\" (build_backward's table), \"supported\" "
-                  "(SUPPORTED_OPS only) or \"hand_written\" (Add/BN/... "
-                  "without the onnxscript templates)"),
     };
     p.run = [](const PassArgs& a) {
-      const std::string which = a.GetString("rules");
-      GradRuleSet rules = GradRuleSet::kDefault;
-      if (which == "supported") {
-        rules = GradRuleSet::kSupported;
-      } else if (which == "hand_written") {
-        rules = GradRuleSet::kHandWritten;
-      } else if (which != "default") {
-        throw std::invalid_argument(
-            "graph_grad_build_backward: unknown rules " + Quoted(which));
-      }
       BackwardFragment f;
       try {
         f = GraphGradBackward(a.model(0), a.GetStringPairList("grad_outputs"),
                               a.GetStringList("targets"), a.GetString("prefix"),
-                              a.GetInt("counter"), rules);
+                              a.GetInt("counter"));
       } catch (const UnsupportedOpError& e) {
         throw std::invalid_argument(std::string(kUnsupportedMarker) + e.what());
       }

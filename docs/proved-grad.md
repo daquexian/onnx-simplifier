@@ -90,8 +90,9 @@ emits what the library answers; there is no other implementation behind it.
   builder untouched.
 - An op with a rule registered through `register_gradient` is where the
   slice is cut (see "Rules registered by the caller").
-- The C++/browser path (`ported_graph_grad`) does not use it: it has its own
-  hand-written rules.
+- The C++ API (`BuildBackward` in `graph_grad.h`, behind the LoRA and QAT
+  entries, the pass registry and the browser build) is a client of the same
+  library, linked in as the same generated C.
 
 What the proved path emits stays inside `graph_grad.BACKWARD_OPS`: a
 broadcast is a multiplication by a constant of ones over the repeated axes,
@@ -138,10 +139,11 @@ Two things differ by platform:
   Windows DLL links, but "it compiles" is all that is known until those jobs
   do run.
 
-`ported_graph_grad` (the C++ port behind the browser build) has no proved
-counterpart. The same C could be linked into it, but the bridge that turns a
-graph into the library's text and its answer back into nodes exists in Python
-only (`proved_grad.py`), and porting that is not done.
+The C++ library links the same generated C (`CMakeLists.txt`,
+`ONNXSIM_PROVED_AUTOGRAD`). MSVC cannot compile it (the runtime uses GNU C),
+so an MSVC build goes without and `BuildBackward` refuses there; the Windows
+wheels are built with llvm-mingw, which can. The Emscripten build compiles it
+without threads and with a 1 MB stack; that build has not been run with it.
 
 ## What it costs
 
@@ -238,18 +240,29 @@ the module (540 lines) serializes the slice as it is and writes down the
 nodes and initializers that come back. It is still not proved; it is in one
 place, for every caller.
 
-Two things are not done.
+In C++, nothing either. `graph_grad.cpp` was 3000 lines of the same rules,
+transcribed node for node from the Python, and `ported_graph_grad.cpp` held
+the rest; `graph_grad_templates_gen.{h,py}` were eleven of them written a
+third time in onnxscript. `graph_grad.cpp` is now the client `proved_grad.py`
+is, in C++ (630 lines): it serializes the slice, calls the library, and
+appends what comes back to the `GraphBuilder`. The two clients are held to
+each other: `tests/test_proved_grad.py` builds every case through both and
+compares the bytes, and `qat_parity_fixtures.txt` is regenerated from the
+Python and checked against the C++ (`qat_graph_parity_test`). The parity
+contract used to be "the same rules, written twice, emitting in the same
+order"; it is now "the same text to the library".
 
-- **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the
-  same hand-written rules in C++, behind the C++ API, the LoRA and QAT
-  entries and the browser build. Nothing proved reaches them: the bridge
-  (`proved_grad.py`, about 2000 lines of translation around the library) is
-  Python. Their parity fixture (`qat_parity_fixtures.txt`) was generated
-  from the Python rules and is now frozen: it still pins the C++ engine to
-  what it emitted, but can no longer be regenerated. Replacing the C++
-  engine means porting the bridge to C++ and linking the same generated C.
-- **macOS and Windows** build the library (CI, `proved-grad.yml`), but it has
-  not run there yet, and there is nothing to fall back on if it does not.
+What changed for a C++ caller: `BuildBackwardWithTemplatedRules`,
+`BuildBackwardWithHandWrittenRules`, `BuildBackwardWithExtraRules` and the
+pass option `rules` are gone (there is one implementation); emitted names are
+`<prefix>proved_<n>_<k>`; a builder set to float64 gets float64 constants and
+masks; what the C++ rules refused and the library proves (a `PRelu` slope
+per channel, for one) is differentiated.
+A symbolic dimension is still refused in C++: its shapes are integers.
+
+One thing is not done: **macOS and Windows** build the library (CI,
+`proved-grad.yml`), but it has not run there yet, and there is nothing to
+fall back on if it does not.
 
 What the proved path does differently from the rules it replaced, for a
 caller: the step graph is larger where a convolution is involved (see "What

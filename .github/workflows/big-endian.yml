@@ -173,8 +173,8 @@ jobs:
       # is running on, so it fails loudly if the emulation is not actually big
       # endian.
       #
-      # graph_grad_templates_test and lora_entry_test are excluded here only:
-      # both crash instantly under this job's qemu-user emulation with zero
+      # lora_entry_test is excluded here only:
+      # it crashes instantly under this job's qemu-user emulation with zero
       # captured output, on every run since they were added, yet the same
       # binaries pass reliably (dozens of runs) rebuilt locally against the
       # identical toolchain/qemu version, and under the native ASan+UBSan
@@ -190,7 +190,7 @@ jobs:
       # skipping them here. Un-exclude once the s390x-specific failure is
       # root-caused, or when this machinery graduates out of experimental.
       - name: C++ unit tests (big endian)
-        run: ctest --test-dir .cross-build-s390x/onnxsim-build --output-on-failure -E "^(graph_grad_templates_test|lora_entry_test)$"
+        run: ctest --test-dir .cross-build-s390x/onnxsim-build --output-on-failure -E "^(lora_entry_test)$"
 
       - name: Python test suite (big endian)
         run: sudo -E env "PATH=$PATH" bash scripts/cross/run_s390x_tests.sh
