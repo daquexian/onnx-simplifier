@@ -132,7 +132,7 @@ def main() -> int:
 
     # the machine-checked gradient library, when build_windows_wheel.sh built
     # one (scripts/build_proved_autograd.sh DIR windows); onnxsim.proved_grad
-    # loads it with ctypes, and without it uses the hand-written rules
+    # loads it with ctypes; it is the only gradient implementation there is
     proved = src_pkg / "onnx_autograd.dll"
     if proved.exists():
         shutil.copy2(proved, pkg_dir / proved.name)

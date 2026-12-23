@@ -67,96 +67,38 @@ Where an operator has no derivative, the conventions are those of
 operands; a reduction to a maximum shares it among the tied places; `Clip`
 passes none exactly on a bound.
 
-Still with the hand-written rules: `Cast` between float types, three spatial
-axes, a tensor with a symbolic dimension (a dynamic batch size -- the proof
-is run on concrete shapes), `Max`/`Min` of three or more, pooling with
-`ceil_mode`, and an op with a rule registered through `register_gradient`.
+Refused, as the rules this replaced refused them: `Max`/`Min` of three or
+more operands, pooling with `ceil_mode`, a `Cast` to a non-float type or to
+float32 itself, `Gather` with indices of rank above 1 that are only known at
+run time.
 
-## What is not proved
-
-- `onnxsim/proved_grad.py` itself: the text it writes for the library and the
-  nodes it builds from the answer.
-- The rewriting done before the proof applies: a broadcasting operand is
-  modelled as an `Expand` of that operand, `Gemm` as transposes, a `MatMul`
-  and an `Add`, and `ReduceSum` as the shape it sums down to. Each is what the
-  ONNX specification says the operator computes, but that is a reading of the
-  specification, not a theorem. `tests/test_proved_grad.py` covers that
-  layer with the finite-difference experiment of `tests/test_graph_grad.py`.
-- That the Lean meaning of an op is what a runtime computes for the ONNX op
-  of the same name.
-- Floating point: the proof is over a ring.
-- The straight-through estimator. `QuantizeLinear` and `DequantizeLinear` are
-  passed to the library as `Identity`, because that is what fake-quantization
-  training wants; it is a convention, not a derivative, and the proof is
-  silent about it.
-- The derivative table the theorem is stated against. It is the definition of
-  "derivative" here, with three conventions where there is none: `Relu` has
-  derivative 0 at 0 (as in `graph_grad`); a maximum passes the adjoint to
-  every place it is attained, so a tie in a `MaxPool` window gets it at each
-  tied place; and softmax's Jacobian is the table entry `y * (dx - sum(y * dx))`.
-- The compiler. nfcxx's Lean frontend compiles the proved definition; the
-  frontend is tested against Lean's own compiler, not verified.
-
-## Where the library comes from
-
-This repository carries the proved code as generated C:
-`third_party/proved_autograd` holds the module nfcxx's Lean frontend writes
-for `lean/Autograd` (`module.c.xz`, 1.4 MB), its runtime, the fixtures, and
-`NFCXX_REF`, the nfcxx commit it was generated from. `setup.py` compiles it
-into the package (`scripts/build_proved_autograd.sh`, about 40 s) for every
-build that does not find the library in place: a wheel, an sdist, an
-editable install. It takes a C compiler and a POSIX shell.
-
-`scripts/update_proved_autograd.sh NFCXX_DIR` regenerates it (Lean and Ruby
-needed); `.github/workflows/proved-grad.yml` regenerates it from `NFCXX_REF`
-and fails if the result is not byte for byte what is committed, after
-checking the proofs there. Generation is deterministic.
-
-```python
-from onnxsim import proved_grad
-grads = proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["W"])
-```
-
-The signature is `graph_grad.build_backward`'s.
-`ONNXSIM_PROVED_AUTOGRAD=/path/to/library` names another build of it.
-
-## `build_backward` uses it
+## `build_backward` is it
 
 `graph_grad.build_backward` -- and so `apply_qat`, `train_lora`,
 `compile_training` and everything else that differentiates through it --
-asks the proved implementation first whenever it is in use
-(`proved_grad.enabled()`):
+emits what the library answers; there is no other implementation behind it.
 
-- **A wheel that ships the library has it on by default**: the Linux, macOS,
-  Windows and Pyodide wheels are all built to (see "Platforms" below).
-- `ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so` names another build
-  of it; `ONNXSIM_PROVED_AUTOGRAD=0` switches it off.
-- A packaged library that this machine cannot load is a warning, once, and
-  the hand-written rules from then on; one the variable names is an error.
-- The C++/browser path (`ported_graph_grad`) does not use it: it has the
-  hand-written rules only.
-
-What happens to a slice:
-
-- one the proof covers gets the proved gradient; several seeds are summed,
-  and a target the slice itself computes is differentiated from the slice
-  without the node computing it;
-- one it refuses is left to the hand-written rules, with the builder
-  untouched. `ONNXSIM_PROVED_AUTOGRAD_STRICT=1` makes the refusal an error;
-- an op with a rule registered through `register_gradient` keeps its slice on
-  the hand-written path: that registration is the caller's override.
-
-`proved_grad.engine_counts` says how many calls each implementation answered,
-`proved_grad.last_refusal` why the proved one last declined, and
-`proved_grad.refusal_counts` every reason so far. Switched off, the output is
-byte for byte what it was (the C++ port's parity tests pin that, and run that
-way).
+- Every build compiles the library into the package (see "Where the library
+  comes from" and "Platforms").
+  `ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so` names another build
+  of it. Without a library, `build_backward` raises
+  `ProvedAutogradUnavailable`.
+- A slice the proof covers gets the proved gradient; several seeds are
+  summed, and a target the slice itself computes is differentiated from the
+  slice without the node computing it.
+- A slice it does not cover is refused (`UnsupportedOpError`) with the
+  builder untouched.
+- An op with a rule registered through `register_gradient` is where the
+  slice is cut (see "Rules registered by the caller").
+- The C++/browser path (`ported_graph_grad`) does not use it: it has its own
+  hand-written rules.
 
 What the proved path emits stays inside `graph_grad.BACKWARD_OPS`: a
 broadcast is a multiplication by a constant of ones over the repeated axes,
 `Sign` is two comparisons, a squeeze is a `Reshape`, and an index-table read
 is a `Gather` and a mask. Only the nodes the requested gradients depend on are
-added.
+added. A weight broadcast over a batch for a matrix product is not written out:
+`MatMul` broadcasts it.
 
 ## Platforms
 
@@ -207,7 +149,7 @@ A compiled training step (`compile_training_loop`, Adam, CPU, 4 cores, median
 of 30 steps), same model and data, with the library on and off. The losses
 agree to six digits after 31 steps in every row.
 
-| model | step, proved | step, hand-written | step graph, proved | step graph, hand-written |
+| model | step, proved | step, hand-written (removed) | step graph, proved | step graph, hand-written (removed) |
 | --- | --- | --- | --- | --- |
 | MLP, 3 `Gemm` layers of 256, batch 64 | 1.33 ms | 1.23 ms | 81 kB | 81 kB |
 | transformer block, hidden 128, 32 tokens, batch 8 | 4.12 ms | 3.35 ms | 340 kB | 167 kB |
@@ -260,8 +202,8 @@ One gradient graph, run at several sizes, gives what the graph built for each
 size gives: `tests/test_proved_grad.py` checks that for an MLP, broadcasting,
 attention, `LayerNormalization`, a convolution with a symbolic batch, and
 permutations, slices, gathers and reshapes under one. This is more than the
-hand-written rules do with a `str` dimension: they refuse a `ReduceMean` over
-one, and fail on a `Reshape`.
+hand-written rules did with a `str` dimension: they refused a `ReduceMean`
+over one, and failed on a `Reshape`.
 
 ## Rules registered by the caller
 
@@ -275,29 +217,34 @@ complete when its rule runs. The proof covers the parts between; a rule of
 the caller's is the caller's. Each cut differentiates the rest of the slice
 again, so the cost grows with their number.
 
-## Why the hand-written rules are still there
+## What is left of the hand-written rules
 
-Nothing in this repository's tests needs them any more when the library is
-there: the builtin ops, symbolic sizes and registered rules all run on the
-proved implementation, and what it refuses (an invalid `Conv`, a `ceil_mode`
-pool, a `Max` of three operands) the hand-written rules refuse too. They are
-still in the tree, and still what runs, in these places:
+In Python, nothing. `onnxsim/graph_grad.py` was some 3600 lines with a rule
+per op; it is the interface now (`build_backward`, `SUPPORTED_OPS`,
+`BACKWARD_OPS`, the registry), and every gradient it returns comes from the
+library. There is no fallback: a slice the proved implementation refuses is
+an `UnsupportedOpError`, and a build without the library a
+`ProvedAutogradUnavailable`. `build_backward(..., rules=...)` now adds rules
+for one call (it used to replace the table); `pocketrl` passes its `Pow` and
+`Cast` rules that way. Gone with the rules: the Z3 checks of seven of them
+(`tests/test_formal_verify_grad_*.py`), the templated-rule comparison, and
+the Python half of the Python/C++ parity tests.
 
-- **`build_backward(..., rules=...)`**, a whole rule table of the caller's.
-  `pocketrl` uses it for a `Pow` rule and for casts whose source type it
-  knows; `tests/test_graph_grad_templates.py` uses it to compare two
-  hand-written variants.
-- **The fallback itself**: a slice the proved implementation refuses, or a
-  library that does not load, still goes to the hand-written rules (or to
-  their C++ port, which the Python rules delegate to when the extension has
-  it).
+Two things are not done.
+
 - **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the
-  same rules in C++, behind the C++ API, the LoRA entry and the browser
-  build, with parity tests that pin the Python rules to them byte for byte.
-  Nothing proved reaches them: the bridge is Python.
-- **macOS and Windows** build the library, but it has not run there yet.
+  same hand-written rules in C++, behind the C++ API, the LoRA and QAT
+  entries and the browser build. Nothing proved reaches them: the bridge
+  (`proved_grad.py`, about 2000 lines of translation around the library) is
+  Python. Their parity fixture (`qat_parity_fixtures.txt`) was generated
+  from the Python rules and is now frozen: it still pins the C++ engine to
+  what it emitted, but can no longer be regenerated. Replacing the C++
+  engine means porting the bridge to C++ and linking the same generated C.
+- **macOS and Windows** build the library (CI, `proved-grad.yml`), but it has
+  not run there yet, and there is nothing to fall back on if it does not.
 
-Removing them is now three steps: `rules=` callers moved to registered
-rules, the Python rules and their tests deleted (and `build_backward` made to
-raise where it fell back), and the bridge ported to C++ so that the C++
-engine can go too.
+What the proved path does differently from the rules it replaced, for a
+caller: the step graph is larger where a convolution is involved (see "What
+it costs"); a tie in a `Max` or a pool is shared the same way; a gradient
+graph may recompute a forward value the caller's graph does not name; and a
+symbolic size is supported in more places (see "Symbolic dimensions").

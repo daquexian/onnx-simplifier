@@ -481,16 +481,6 @@ def test_proved_gradient_matches_finite_differences(name):
         rtol, atol = _TOLERANCE.get(name, (2e-3, 2e-4))
         np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol)
 
-    # And against the hand-written rules, on the same inputs in the same runtime,
-    # where they cover the slice.
-    if not all(node.op_type in graph_grad.SUPPORTED_OPS for node in model.graph.node):
-        return
-    handwritten = _run(
-        _backward_model(model, targets, graph_grad.build_backward), feeds, seed
-    )
-    for target, got, other in zip(targets, proved, handwritten):
-        np.testing.assert_allclose(got, other, rtol=1e-5, atol=1e-6, err_msg=target)
-
 
 @needs_library
 def test_proved_emits_only_proved_ops():
@@ -546,22 +536,6 @@ def test_a_shape_that_does_not_follow_from_the_slice_is_refused():
     with pytest.raises(graph_grad.UnsupportedOpError, match="does not follow from"):
         proved_grad.build_backward_proved(b, nodes, shapes, {"Y": "dY"}, ["A"])
     assert b.nodes == []
-
-
-def test_build_backward_uses_the_proved_rules_only_when_configured(monkeypatch):
-    model = _model(_CASES["mlp"])
-    shapes = _static_shapes(model)
-    monkeypatch.setenv(proved_grad.ENV_VAR, "0")
-    assert not proved_grad.enabled()
-    before = dict(proved_grad.engine_counts)
-    graph_grad.build_backward(
-        qat_graph.GraphBuilder("bw_"),
-        list(model.graph.node),
-        shapes,
-        {"Y": "dY"},
-        ["W1"],
-    )
-    assert proved_grad.engine_counts == before
 
 
 @needs_library
@@ -750,42 +724,6 @@ def test_packaged_library_name_per_platform():
     assert name("darwin") == "libonnx_autograd.dylib"
     assert name("win32") == "onnx_autograd.dll"
     assert os.path.basename(proved_grad.PACKAGED_LIBRARY) == name(sys.platform)
-
-
-def test_unloadable_packaged_library_falls_back(tmp_path, monkeypatch):
-    """A packaged library this machine cannot load must not take
-    build_backward down with it: one warning, then the hand-written rules.
-    (An explicitly configured one that cannot be loaded stays an error.)"""
-    broken = tmp_path / "libonnx_autograd.so"
-    broken.write_bytes(b"not a shared library")
-    monkeypatch.delenv(proved_grad.ENV_VAR, raising=False)
-    monkeypatch.delenv(proved_grad.ENV_STRICT, raising=False)
-    monkeypatch.setattr(proved_grad, "PACKAGED_LIBRARY", str(broken))
-    monkeypatch.setattr(proved_grad, "_unloadable", set())
-    assert proved_grad.enabled()
-
-    def slice_():
-        return _slice(
-            """
-            g (float[2] X) => (float[2] Y) {
-              Y = Neg(X)
-            }
-            """
-        )
-
-    b, nodes, shapes = slice_()
-    with pytest.warns(RuntimeWarning, match="hand-written"):
-        assert (
-            proved_grad.try_build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"]) is None
-        )
-    assert b.nodes == []
-    assert not proved_grad.enabled()
-
-    monkeypatch.setattr(proved_grad, "_unloadable", set())
-    monkeypatch.setenv(proved_grad.ENV_VAR, str(broken))
-    b, nodes, shapes = slice_()
-    with pytest.raises(proved_grad.ProvedAutogradUnavailable):
-        proved_grad.try_build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"])
 
 
 # --- Symbolic dimensions --------------------------------------------------
@@ -1040,3 +978,21 @@ def test_a_symbolic_spatial_size_under_a_convolution_is_refused():
             {"Y": "dY"},
             ["X"],
         )
+
+
+def test_without_a_library_build_backward_says_so(tmp_path, monkeypatch):
+    """There is no other implementation: a build without the library cannot
+    differentiate, and says which library it looked for."""
+    missing = tmp_path / "libonnx_autograd.so"
+    monkeypatch.setenv(proved_grad.ENV_VAR, str(missing))
+    monkeypatch.setattr(proved_grad, "_libraries", {})
+    b, nodes, shapes = _slice(
+        """
+        g (float[2] X) => (float[2] Y) {
+          Y = Neg(X)
+        }
+        """
+    )
+    with pytest.raises(proved_grad.ProvedAutogradUnavailable, match="libonnx_autograd"):
+        graph_grad.build_backward(b, nodes, shapes, {"Y": "dY"}, ["X"])
+    assert b.nodes == []

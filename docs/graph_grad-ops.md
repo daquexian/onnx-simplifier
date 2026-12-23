@@ -1,5 +1,14 @@
 # `graph_grad` op index
 
+> **The Python rules named below are gone.** `onnxsim/graph_grad.py` no longer
+> holds a rule per op: `build_backward` emits what the machine-checked
+> implementation answers (`docs/proved-grad.md`), for every op in this index.
+> The formulas here still describe the gradient of each op, and the C++ names
+> still exist: `graph_grad.cpp` and `ported_graph_grad.cpp` are the same
+> hand-written rules in C++, which the C++ API and the browser build use.
+> The "Python" column is kept for the history of those C++ rules, which were
+> ported from functions of these names.
+
 `onnxsim/graph_grad.py` (and its C++ mirror, `onnxsim/graph_grad.cpp`) has
 grown too large to read top to bottom the way, say, tinygrad's own autodiff
 (`tinygrad/function.py`, forward and backward colocated per primitive op in
@@ -108,6 +117,8 @@ once ported to C++; the only reason they live here is the missing mirror
 
 | ONNX op | VJP | Python rule |
 |---|---|---|
+| `Flatten` | `g` reshaped back to the input's own shape (a `Reshape` to two axes) | proved only |
+| `Reciprocal` | `dx = -g · y²` | proved only |
 | `DequantizeLinear` | straight-through: `dx = g` (paired with `QuantizeLinear` below) | `_grad_dequantize_linear` |
 | `DepthToSpace` | reshape-transpose-reshape, the exact inverse of the op's own decomposition -- for `nn.PixelShuffle` exports | `_grad_depth_to_space` |
 | `Elu` | `g` for `x >= 0`, otherwise `g * (y + alpha)` using the forward output; `alpha` defaults to 1 | `_grad_elu` |

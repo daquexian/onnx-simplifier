@@ -1,32 +1,28 @@
-"""Reverse-mode gradients from a machine-checked implementation.
-
-:mod:`onnxsim.graph_grad` differentiates an ONNX slice with rules written in
-Python, checked by finite differences and, for seven of them, by Z3 proofs of
-a transcription of the rule at a fixed small shape
-(``tests/test_formal_verify_grad_*.py``). This module is the other end of
-that trade: far fewer ops, but the code that emits the gradient is itself the
-object of a proof, for every shape.
+"""The gradients :func:`onnxsim.graph_grad.build_backward` emits, from a
+machine-checked implementation.
 
 The implementation is ``backward`` in nfcxx's ``lean/Autograd`` (Lean 4).
 Its theorem, ``backward_correct``, says that for any shape-checked program,
 any input values, any seed and any input tangents, the emitted gradients pair
 with the input tangents exactly as the seed pairs with the tangent of the
-output -- the gradients are the transpose of the derivative. nfcxx's Lean
-frontend compiles that same definition to a shared library; this module calls
-it. Nothing is copied out of the proof into Python: what is written here is
-the text going in (names, shapes, op types) and the nodes coming out.
+output -- the gradients are the transpose of the derivative.
+``backward_correct_sym`` says the same for every assignment of the sizes a
+symbolic shape leaves open. nfcxx's Lean frontend compiles that same
+definition to the library this package ships; this module calls it. Nothing
+is copied out of the proof into Python: what is written here is the text
+going in (names, shapes, op types) and the nodes coming out.
 
 **What is and is not covered by the proof.** Covered: the reverse sweep
 itself (order, fan-out accumulation) and each rule, over an arbitrary
 commutative ring. Not covered: this file's serialization; that the Lean
 semantics of an op is what a runtime computes for the ONNX op of the same
 name; floating-point rounding; and the derivative table the theorem is stated
-against (``Relu``'s derivative is 0 at 0, as in :mod:`onnxsim.graph_grad`).
+against (``Relu``'s derivative is 0 at 0).
 
-**Scope.** The table in ``docs/proved-grad.md``, which is nearly everything
-:mod:`onnxsim.graph_grad` has a rule for. A slice outside it is refused
-(:class:`~onnxsim.graph_grad.UnsupportedOpError`), never approximated.
-Tensors are float32, and ``Softmax`` is read as from opset 13 on.
+**Scope.** The table in ``docs/proved-grad.md``. A slice outside it is
+refused (:class:`~onnxsim.graph_grad.UnsupportedOpError`), never
+approximated: there is no other implementation to fall back on. Tensors are
+float32, and ``Softmax`` is read as from opset 13 on.
 
 Most operators are rewritten before they reach the proof, and the rewriting
 is part of the model, not of what is proved: a broadcasting operand becomes an
@@ -35,118 +31,34 @@ defined by, a convolution a read through the table of its windows and a
 matrix product, a slice or a pad an index table. The gradient may read such
 an intermediate value; it is then emitted as a node of its own.
 
-**Who calls this.** :func:`onnxsim.graph_grad.build_backward`, through
-:func:`try_build_backward`, whenever the proved implementation is in use
-(:func:`enabled`): the Linux wheels ship the library and use it by default,
-``ONNXSIM_PROVED_AUTOGRAD`` names another one or (``0``) switches it off.
-
-**Getting the library.** In an nfcxx checkout, with Lean 4 (elan) and QBE::
-
-    scripts/lean-pathb-run.sh -l libonnx_autograd.so lean/AutogradMain.lean \\
-        Nfcxx.Autograd.differentiateText
-
-and point ``ONNXSIM_PROVED_AUTOGRAD`` at the result (or pass ``library=``).
-Without it :func:`build_backward_proved` raises
-:class:`ProvedAutogradUnavailable`; nothing falls back to
-:mod:`onnxsim.graph_grad` silently.
+**The library.** Built into the package from ``third_party/proved_autograd``
+by ``setup.py`` (``docs/proved-grad.md``, "Where the library comes from").
+``ONNXSIM_PROVED_AUTOGRAD`` names another build of it. Without one,
+:func:`build_backward_proved` raises :class:`ProvedAutogradUnavailable`.
 """
 
 import ctypes
 import os
 import sys
 import threading
-import warnings
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import onnx
 
 from onnxsim import qat_graph
-from onnxsim.graph_grad import UnsupportedOpError
+from onnxsim.graph_grad import SUPPORTED_OPS, UnsupportedOpError
 
 #: Environment variable naming the shared library built from nfcxx's
 #: ``lean/Autograd``.
 ENV_VAR = "ONNXSIM_PROVED_AUTOGRAD"
-
-#: The op types the proved implementation has a rule for.
-SUPPORTED_OPS = frozenset(
-    {
-        "Cast",
-        "Add",
-        "Sub",
-        "Mul",
-        "Neg",
-        "Identity",
-        "Exp",
-        "Tanh",
-        "Sigmoid",
-        "Relu",
-        "Div",
-        "Reciprocal",
-        "Sqrt",
-        "Log",
-        "Expand",
-        "ReduceSum",
-        "ReduceMean",
-        "GlobalAveragePool",
-        "Squeeze",
-        "Unsqueeze",
-        "Softmax",
-        "LogSoftmax",
-        "LayerNormalization",
-        "InstanceNormalization",
-        "BatchNormalization",
-        "Reshape",
-        "Flatten",
-        "Conv",
-        "AveragePool",
-        "MaxPool",
-        "Abs",
-        "Erf",
-        "Softplus",
-        "LeakyRelu",
-        "Elu",
-        "PRelu",
-        "Max",
-        "Min",
-        "Clip",
-        "ReduceMax",
-        "ReduceMin",
-        "Where",
-        "Dropout",
-        "Slice",
-        "Pad",
-        "Gather",
-        "Concat",
-        "Split",
-        "DepthToSpace",
-        "QuantizeLinear",
-        "DequantizeLinear",
-        "MatMul",
-        "Transpose",
-        "Gemm",
-    }
-)
-
-
-#: Set to a non-empty value other than ``0`` to make
-#: :func:`onnxsim.graph_grad.build_backward` fail on a slice the proved
-#: implementation refuses, instead of using the hand-written rules for it.
-ENV_STRICT = "ONNXSIM_PROVED_AUTOGRAD_STRICT"
-
-#: How many calls of :func:`onnxsim.graph_grad.build_backward` each
-#: implementation answered in this process, and why the proved one last
-#: declined. For a caller that wants to know what it actually got.
-engine_counts = {"proved": 0, "handwritten": 0}
-last_refusal: Optional[str] = None
-#: Every reason the proved implementation declined a slice, with its count.
-refusal_counts: Dict[str, int] = {}
 
 
 #: Operators whose result is a boolean. They take part in a slice only as
 #: the condition of a ``Where``.
 _BOOLEAN_OPS = frozenset(
     {
+        "IsNaN",
         "Greater",
         "Less",
         "GreaterOrEqual",
@@ -188,36 +100,15 @@ PACKAGED_LIBRARY = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), _packaged_name(sys.platform)
 )
 
-_OFF = ("0", "off", "false", "no")
-
-#: The packaged library, once it has turned out not to load here (see
-#: :func:`try_build_backward`): it is then not in use for the rest of the
-#: process.
-_unloadable: set = set()
-
 
 def library_path() -> Optional[str]:
-    """The library the proved implementation would be loaded from, or
-    ``None`` when it is not in use.
-
-    ``ONNXSIM_PROVED_AUTOGRAD`` decides: a path names the library; ``0`` (or
-    ``off``) turns the proved implementation off; unset, the library shipped
-    inside the package is used when there is one.
-    """
+    """The library the proved implementation is loaded from: the one
+    ``ONNXSIM_PROVED_AUTOGRAD`` names, else the one shipped inside the
+    package; ``None`` when there is neither."""
     configured = os.environ.get(ENV_VAR)
-    if configured is not None and configured.strip().lower() in _OFF:
-        return None
     if configured:
         return configured
-    if PACKAGED_LIBRARY in _unloadable or not os.path.exists(PACKAGED_LIBRARY):
-        return None
-    return PACKAGED_LIBRARY
-
-
-def enabled() -> bool:
-    """Whether :func:`onnxsim.graph_grad.build_backward` asks the proved
-    implementation first."""
-    return library_path() is not None
+    return PACKAGED_LIBRARY if os.path.exists(PACKAGED_LIBRARY) else None
 
 
 def _load(library: Optional[str]) -> ctypes.CDLL:
@@ -1518,11 +1409,55 @@ def _plan(
     pending: Dict[str, tuple] = {}
 
     def src(name: str) -> str:
-        return rename.get(name, name)
+        while name in rename:
+            name = rename[name]
+        return name
+
+    # A broadcast over new leading axes that only matrix products read (the
+    # weight of a batched product, which the library has at the rank of the
+    # batch) is not written out: ONNX MatMul broadcasts those axes itself, so
+    # the operand is read as it is. Nothing of the size of batch times weight
+    # is materialized, and no float32 ones meet an operand of another type.
+    readers: Dict[str, List[List[str]]] = {}
+    for line in answer:
+        words = line.split(" ")
+        if words[0] == "node":
+            read = words[3:]
+        elif words[0] == "maxsel":
+            read = words[2:4]
+        elif words[0] in ("seed", "shape", "ones", "const", ""):
+            read = []
+        else:
+            read = words[2:3]
+        for name in read:
+            readers.setdefault(name, []).append(words)
+
+    def products_only(name: str) -> bool:
+        return all(w[0] == "node" and w[2] == "MatMul" for w in readers.get(name, []))
+
+    lazy: Dict[str, int] = {}
+    for line in answer:
+        words = line.split(" ")
+        if words[0] != "expand":
+            continue
+        leading, bar = int(words[3]), words.index("/")
+        if leading and words[4:bar] == words[bar + 1 + leading :]:
+            if all(
+                (w[0] == "node" and w[2] == "MatMul")
+                or (w[0] == "swaplast" and products_only(w[1]))
+                for w in readers.get(words[1], [])
+            ):
+                lazy[words[1]] = leading
+                rename[words[1]] = words[2]
 
     for line in answer:
         words = line.split(" ")
         kind = words[0]
+        if kind == "expand" and words[1] in lazy:
+            continue
+        if kind == "swaplast" and words[2] in lazy:
+            # The operand is read at its own rank.
+            words = words[:3] + [str(int(words[3]) - lazy[words[2]])]
         if kind == "seed":
             rename[words[1]] = seed
         elif kind == "shape":
@@ -2082,70 +2017,3 @@ def _emit_shaped(
         b.nodes.append(
             onnx.helper.make_node("Reshape", [summed, _int64(b, small)], [name])
         )
-
-
-def try_build_backward(
-    b: qat_graph.GraphBuilder,
-    nodes: Sequence[onnx.NodeProto],
-    shapes: Dict[str, Sequence[Union[int, str]]],
-    grad_outputs: Dict[str, str],
-    targets: Sequence[str],
-    rules: Optional[Dict[str, object]] = None,
-    ctx: object = None,
-) -> Optional[Dict[str, str]]:
-    """What :func:`onnxsim.graph_grad.build_backward` asks first.
-
-    ``rules`` are the caller's own rules for ops of the slice (those
-    registered with ``graph_grad.register_gradient``): the slice is cut at
-    them (:func:`build_backward_with_rules`). A refusal is then raised, not
-    returned: the rules have written to ``b`` by the time it is known.
-
-    Where the proved implementation is not in use (:func:`enabled`) this
-    returns ``None`` and nothing changes. Otherwise the slice goes to it; a slice
-    it refuses (an op without a proved rule, a symbolic shape, several seeds,
-    a target that is not an input of the slice) returns ``None`` with ``b``
-    untouched, and the caller falls back to the hand-written rules -- unless
-    ``ONNXSIM_PROVED_AUTOGRAD_STRICT`` is set, in which case the refusal is
-    raised. A library that ``ONNXSIM_PROVED_AUTOGRAD`` names but that cannot
-    be loaded is an error either way. The one shipped in the package is
-    different: nobody asked for it, so if this machine cannot load it (a
-    platform the build was never run on) that is a warning, once, and the
-    hand-written rules from then on -- again unless the strict variable is
-    set.
-    """
-    global last_refusal
-    if not enabled():
-        return None
-    try:
-        if rules:
-            _load(None)
-            result = build_backward_with_rules(
-                b, nodes, shapes, grad_outputs, targets, rules, ctx
-            )
-            engine_counts["proved"] += 1
-            return result
-        result = build_backward_proved(b, nodes, shapes, grad_outputs, targets)
-    except ProvedAutogradUnavailable as error:
-        strict = os.environ.get(ENV_STRICT, "0") not in ("", "0")
-        if os.environ.get(ENV_VAR) or strict:
-            raise
-        _unloadable.add(PACKAGED_LIBRARY)
-        warnings.warn(
-            f"{error}; using the hand-written gradient rules instead "
-            f"(set {ENV_VAR}=0 to silence this)",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        engine_counts["handwritten"] += 1
-        last_refusal = str(error)
-        refusal_counts[last_refusal] = refusal_counts.get(last_refusal, 0) + 1
-        return None
-    except ValueError as error:  # UnsupportedOpError is one
-        if os.environ.get(ENV_STRICT, "0") not in ("", "0"):
-            raise
-        engine_counts["handwritten"] += 1
-        last_refusal = str(error)
-        refusal_counts[last_refusal] = refusal_counts.get(last_refusal, 0) + 1
-        return None
-    engine_counts["proved"] += 1
-    return result

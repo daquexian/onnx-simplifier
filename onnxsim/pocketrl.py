@@ -469,21 +469,20 @@ def _grad_pow_constant_exponent(
 def _gradient_rules(
     widened: Optional[Dict[str, int]] = None,
 ) -> Dict[str, "graph_grad.Rule"]:
-    """``widened``: outputs of the Casts :func:`_lower_matmuls` inserts,
-    mapped to the type their gradient is cast to (the Cast's input type).
-    ``graph_grad``'s Cast rule cannot recover an input type (it refuses a Cast
-    to float32 and does not know bfloat16); here the type is known."""
-    rules = dict(
-        graph_grad._RULES, **graph_grad._PYTHON_ONLY_RULES, **graph_grad._CUSTOM_RULES
-    )
-    rules.setdefault("Pow", _grad_pow_constant_exponent)
+    """The rules of this module's own, for :func:`graph_grad.build_backward`'s
+    ``rules``: ``Pow`` with a constant exponent, and -- when
+    :func:`_lower_matmuls` inserted Casts -- ``Cast``.
+
+    ``widened``: outputs of those Casts, mapped to the type their gradient is
+    cast to (the Cast's input type). The builtin Cast takes the input to be
+    float32, so it refuses a Cast to float32 and does not know bfloat16; here
+    the type is known. Any other Cast gets the builtin behaviour: the
+    gradient cast back to float32."""
+    rules: Dict[str, "graph_grad.Rule"] = {"Pow": _grad_pow_constant_exponent}
     if widened:
-        base_cast = rules["Cast"]
 
         def cast_rule(ctx, node, g):
-            src = widened.get(node.output[0])
-            if src is None:
-                return base_cast(ctx, node, g)
+            src = widened.get(node.output[0], onnx.TensorProto.FLOAT)
             return [ctx.b.op("Cast", [g], "dlowp", to=src)]
 
         rules["Cast"] = cast_rule
