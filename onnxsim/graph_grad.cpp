@@ -248,10 +248,19 @@ std::string AttributeText(const onnx::AttributeProto& attr) {
   }
 }
 
+// The words of a line. Split by hand: `stream >> word` asks the stream's
+// locale what a space is, and in the llvm-mingw build of the extension that
+// extraction gives no words at all.
 std::vector<std::string> Words(const std::string& text) {
   std::vector<std::string> words;
-  std::istringstream in(text);
-  for (std::string word; in >> word;) words.push_back(word);
+  size_t at = 0;
+  while (at < text.size()) {
+    while (at < text.size() && (text[at] == ' ' || text[at] == '\t')) ++at;
+    size_t end = at;
+    while (end < text.size() && text[end] != ' ' && text[end] != '\t') ++end;
+    if (end > at) words.push_back(text.substr(at, end - at));
+    at = end;
+  }
   return words;
 }
 
