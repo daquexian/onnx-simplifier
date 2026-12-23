@@ -1,0 +1,113 @@
+seed grad_seed 2 3
+shape a 2 3
+shape l 2 3
+shape e 2 3
+shape p 2 3
+shape s 2 3
+shape f 2 3
+shape m 2 3
+shape n 2 3
+shape c 2 3
+shape u 2 3
+shape v 2 3
+shape o 2 3
+node grad_h5 Relu x
+node grad_h6 Neg x
+node grad_h7 Relu grad_h6
+node grad_h10 Relu x
+node grad_h11 Neg x
+node grad_h12 Relu grad_h11
+node grad_h13 Neg grad_h12
+node grad_h14 Exp grad_h13
+node grad_h18 Relu x
+node grad_h19 Neg x
+node grad_h20 Relu grad_h19
+expand grad_h21 slope 1 3 / 2 3
+node grad_h26 Sub a l
+node grad_h31 Sub e p
+expand grad_h36 lo 2 / 2 3
+node grad_h37 Sub s grad_h36
+node grad_h38 Relu grad_h37
+expand grad_h39 lo 2 / 2 3
+node grad_h40 Add grad_h39 grad_h38
+expand grad_h41 hi 2 / 2 3
+node grad_h42 Sub grad_h41 grad_h40
+node grad_h43 Relu grad_h42
+node grad_0 Mul grad_seed f
+node grad_1 Mul grad_seed c
+node grad_2 Mul grad_seed n
+node grad_3 Mul grad_seed m
+node grad_4 Neg grad_0
+sumto grad_5 grad_0 2 /
+node grad_6 Sign grad_h43
+node grad_7 Mul grad_4 grad_6
+node grad_8 Neg grad_7
+sumto grad_9 grad_7 2 /
+node grad_10 Add grad_5 grad_9
+sumto grad_11 grad_8 2 /
+node grad_12 Sign grad_h38
+node grad_13 Mul grad_8 grad_12
+node grad_14 Neg grad_13
+sumto grad_15 grad_14 2 /
+node grad_16 Add grad_11 grad_15
+scale grad_17 grad_3 float:0.5
+node grad_18 Neg grad_17
+node grad_19 Sign grad_h31
+node grad_20 Mul grad_18 grad_19
+node grad_21 Add grad_17 grad_20
+node grad_22 Neg grad_20
+node grad_23 Add grad_17 grad_22
+scale grad_24 grad_2 float:0.5
+node grad_25 Sign grad_h26
+node grad_26 Mul grad_24 grad_25
+node grad_27 Add grad_24 grad_26
+node grad_28 Neg grad_26
+node grad_29 Add grad_24 grad_28
+node grad_30 Mul x x
+node grad_31 Neg grad_30
+node grad_32 Exp grad_31
+scale grad_33 grad_32 float:1.1283791670955126
+node grad_34 Mul grad_1 grad_33
+node grad_35 Neg s
+node grad_36 Exp grad_35
+node grad_37 Mul grad_13 grad_36
+node grad_38 Sub grad_13 grad_37
+node grad_39 Add grad_34 grad_38
+node grad_40 Neg grad_23
+node grad_41 Mul grad_40 grad_h20
+node grad_42 Mul grad_40 grad_h21
+sumto grad_43 grad_41 1 3 / 3
+node grad_44 Sign grad_h20
+node grad_45 Mul grad_42 grad_44
+node grad_46 Neg grad_45
+node grad_47 Add grad_39 grad_46
+node grad_48 Sign grad_h18
+node grad_49 Mul grad_23 grad_48
+node grad_50 Add grad_47 grad_49
+scale grad_51 grad_21 float:1.5
+node grad_52 Mul grad_51 grad_h14
+node grad_53 Neg grad_52
+node grad_54 Sign grad_h12
+node grad_55 Mul grad_53 grad_54
+node grad_56 Neg grad_55
+node grad_57 Add grad_50 grad_56
+node grad_58 Sign grad_h10
+node grad_59 Mul grad_21 grad_58
+node grad_60 Add grad_57 grad_59
+node grad_61 Neg grad_29
+scale grad_62 grad_61 float:0.2
+node grad_63 Sign grad_h7
+node grad_64 Mul grad_62 grad_63
+node grad_65 Neg grad_64
+node grad_66 Add grad_60 grad_65
+node grad_67 Sign grad_h5
+node grad_68 Mul grad_29 grad_67
+node grad_69 Add grad_66 grad_68
+node grad_70 Sign x
+node grad_71 Mul grad_27 grad_70
+node grad_72 Add grad_69 grad_71
+grad x grad_72
+grad slope grad_43
+grad lo grad_16
+grad hi grad_10
+exit 0

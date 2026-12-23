@@ -1,0 +1,11 @@
+# inference batch normalization and instance normalization over NCHW, then a mean over the spatial axes
+input x 2 3 4 4
+input scale 3
+input bias 3
+input mean 3
+input var 3
+node b BatchNormalization:1e-05 x scale bias mean var
+node i InstanceNormalization:1e-05 b scale bias
+node p ReduceMean:1,2,3 i
+node f Squeeze:2,3 p
+output f

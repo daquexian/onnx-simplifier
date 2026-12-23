@@ -3,7 +3,7 @@
 # Asserted against onnxsim/qat_graph.py (tests/test_qat_parity.py) and
 # against onnxsim/qat_graph_builder.cpp (onnxsim/qat_graph_parity_test.cpp).
 ops Abs,Add,Cast,Clip,Div,Exp,Gather,Greater,Identity,Less,MatMul,Mul,Neg,Pow,ReduceMean,ReduceSum,Reshape,Sigmoid,Sign,Sqrt,Sub,Transpose
-rules Abs,Add,AveragePool,BatchNormalization,Cast,Clip,Concat,Conv,Div,Erf,Exp,Expand,Gather,Gemm,Identity,InstanceNormalization,LayerNormalization,Log,LogSoftmax,MatMul,Max,MaxPool,Min,Mul,Neg,Pad,ReduceMax,ReduceMean,ReduceMin,ReduceSum,Relu,Reshape,Sigmoid,Slice,Softmax,Sqrt,Squeeze,Sub,Tanh,Transpose,Unsqueeze,Where
+rules Abs,Add,AveragePool,BatchNormalization,Cast,Clip,Concat,Conv,DepthToSpace,DequantizeLinear,Div,Dropout,Elu,Erf,Exp,Expand,Flatten,Gather,Gemm,GlobalAveragePool,Identity,InstanceNormalization,IsNaN,LayerNormalization,LeakyRelu,Log,LogSoftmax,MatMul,Max,MaxPool,Min,Mul,Neg,PRelu,Pad,QuantizeLinear,Reciprocal,ReduceMax,ReduceMean,ReduceMin,ReduceSum,Relu,Reshape,Sigmoid,Slice,Softmax,Softplus,Split,Sqrt,Squeeze,Sub,Tanh,Transpose,Unsqueeze,Where
 backward_ops Add,Cast,Div,Exp,Gather,Greater,Identity,Less,MatMul,Mul,Neg,ReduceMean,ReduceSum,Reshape,Sqrt,Sub,Transpose
 model_text <ir_version: 10, opset_import: ["" : 21]>
 model_text g (float[4,32] X) => (float[4,32] Y) {
@@ -46,34 +46,44 @@ case arithmetic
   node ReduceMean [mul_10] [reducemean_11] {keepdims=0}
   result reducemean_11
 case backward_logsoftmax_cast
-  init bw_axes_2 7 [1] 1
-  node Cast [dY] [bw_cast_1] {to=1}
-  node ReduceSum [bw_cast_1,bw_axes_2] [bw_reducesum_3] {keepdims=1}
-  node Exp [L] [bw_exp_4] {}
-  node Mul [bw_exp_4,bw_reducesum_3] [bw_mul_5] {}
-  node Sub [bw_cast_1,bw_mul_5] [bw_sub_6] {}
-  result bw_sub_6
+  init bw_proved_1_e0 7 [1] 1
+  init bw_proved_1_e1 1 [1,3] 0x3f800000,0x3f800000,0x3f800000
+  node Cast [dY] [bw_proved_1_0] {to=1}
+  node ReduceSum [bw_proved_1_0,bw_proved_1_e0] [bw_proved_1_1] {keepdims=1}
+  node Mul [bw_proved_1_1,bw_proved_1_e1] [bw_proved_1_2] {}
+  node Exp [L] [bw_proved_1_3] {}
+  node Mul [bw_proved_1_2,bw_proved_1_3] [bw_proved_1_4] {}
+  node Sub [bw_proved_1_0,bw_proved_1_4] [bw_proved_1_5] {}
+  result bw_proved_1_5
 case backward_reduce_extremes
-  init bw_shape_1 7 [2] 1,1
-  init bw_c_6 1 [] 0x3f800000
-  init bw_axes_8 7 [1] 1
-  init bw_c_14 1 [] 0x3f800000
-  init bw_axes_16 7 [1] 0
-  node Reshape [Y,bw_shape_1] [bw_reshape_2] {}
-  node Reshape [dY,bw_shape_1] [bw_reshape_3] {}
-  node Less [M,bw_reshape_2] [bw_less_4] {}
-  node Cast [bw_less_4] [bw_cast_5] {to=1}
-  node Sub [bw_c_6,bw_cast_5] [bw_sub_7] {}
-  node ReduceSum [bw_sub_7,bw_axes_8] [bw_reducesum_9] {keepdims=1}
-  node Div [bw_reshape_3,bw_reducesum_9] [bw_div_10] {}
-  node Mul [bw_div_10,bw_sub_7] [bw_mul_11] {}
-  node Greater [X,M] [bw_greater_12] {}
-  node Cast [bw_greater_12] [bw_cast_13] {to=1}
-  node Sub [bw_c_14,bw_cast_13] [bw_sub_15] {}
-  node ReduceSum [bw_sub_15,bw_axes_16] [bw_reducesum_17] {keepdims=1}
-  node Div [bw_mul_11,bw_reducesum_17] [bw_div_18] {}
-  node Mul [bw_div_18,bw_sub_15] [bw_mul_19] {}
-  result bw_mul_19
+  init bw_proved_1_e0 7 [2] 1,1
+  init bw_proved_1_e1 7 [2] 1,1
+  init bw_proved_1_e4 1 [] 0x3f800000
+  init bw_proved_1_e6 7 [1] 1
+  init bw_proved_1_e8 1 [1,3] 0x3f800000,0x3f800000,0x3f800000
+  init bw_proved_1_e12 7 [1] 0
+  init bw_proved_1_e14 1 [2,1] 0x3f800000,0x3f800000
+  node Reshape [Y,bw_proved_1_e0] [bw_proved_1_h4] {}
+  node Neg [M] [bw_proved_1_h2] {}
+  node Neg [X] [bw_proved_1_h1] {}
+  node Reshape [dY,bw_proved_1_e1] [bw_proved_1_0] {}
+  node Less [M,bw_proved_1_h4] [bw_proved_1_e2] {}
+  node Cast [bw_proved_1_e2] [bw_proved_1_e3] {to=1}
+  node Sub [bw_proved_1_e4,bw_proved_1_e3] [bw_proved_1_e5] {}
+  node ReduceSum [bw_proved_1_e5,bw_proved_1_e6] [bw_proved_1_e7] {keepdims=1}
+  node Div [bw_proved_1_e5,bw_proved_1_e7] [bw_proved_1_1] {}
+  node Mul [bw_proved_1_0,bw_proved_1_e8] [bw_proved_1_2] {}
+  node Mul [bw_proved_1_2,bw_proved_1_1] [bw_proved_1_3] {}
+  node Neg [bw_proved_1_3] [bw_proved_1_4] {}
+  node Less [bw_proved_1_h1,bw_proved_1_h2] [bw_proved_1_e9] {}
+  node Cast [bw_proved_1_e9] [bw_proved_1_e10] {to=1}
+  node Sub [bw_proved_1_e4,bw_proved_1_e10] [bw_proved_1_e11] {}
+  node ReduceSum [bw_proved_1_e11,bw_proved_1_e12] [bw_proved_1_e13] {keepdims=1}
+  node Div [bw_proved_1_e11,bw_proved_1_e13] [bw_proved_1_5] {}
+  node Mul [bw_proved_1_4,bw_proved_1_e14] [bw_proved_1_6] {}
+  node Mul [bw_proved_1_6,bw_proved_1_5] [bw_proved_1_7] {}
+  node Neg [bw_proved_1_7] [bw_proved_1_8] {}
+  result bw_proved_1_8
 case consts
   init pre_c_1 1 [] 0x3f000000
   init pre_c_2 1 [2,2] 0x3f800000,0x40000000,0x40400000,0x40800000
@@ -108,12 +118,12 @@ case planner
   init qat__c_19 1 [] 0xc0e00000
   init qat__c_22 1 [] 0x40e00000
   init qat__c_27 1 [] 0x3c800000
-  init qat__c_33 1 [] 0x00000000
-  init qat__beta1_42 1 [] 0x3f666666
-  init qat__beta2_43 1 [] 0x3f7fbe77
-  init qat__one_minus_beta1_44 1 [] 0x3dcccccd
-  init qat__one_minus_beta2_45 1 [] 0x3a83126f
-  init qat__eps_57 1 [] 0x322bcc77
+  init qat__proved_29_e0 1 [] 0x00000000
+  init qat__beta1_31 1 [] 0x3f666666
+  init qat__beta2_32 1 [] 0x3f7fbe77
+  init qat__one_minus_beta1_33 1 [] 0x3dcccccd
+  init qat__one_minus_beta2_34 1 [] 0x3a83126f
+  init qat__eps_46 1 [] 0x322bcc77
   node Reshape [qat__scale_1,qat__i64_2] [qat__reshape_3] {}
   node Mul [qat__reshape_3,qat__ones_4] [qat__mul_5] {}
   node Reshape [qat__mul_5,qat__i64_6] [qat__reshape_7] {}
@@ -136,34 +146,33 @@ case planner
   node MatMul [A,W2] [Y] {}
   node Sub [Y,qat__teacher] [qat__sub_26] {}
   node Mul [qat__sub_26,qat__c_27] [qat__mul_28] {}
-  node Transpose [W2] [qat__transpose_29] {perm=1,0}
-  node MatMul [qat__mul_28,qat__transpose_29] [qat__matmul_30] {}
-  node Transpose [A] [qat__transpose_31] {perm=1,0}
-  node MatMul [qat__transpose_31,qat__mul_28] [qat__matmul_32] {}
-  node Greater [H,qat__c_33] [qat__greater_34] {}
-  node Cast [qat__greater_34] [qat__cast_35] {to=1}
-  node Mul [qat__matmul_30,qat__cast_35] [qat__mul_36] {}
-  node Transpose [W1] [qat__transpose_37] {perm=1,0}
-  node MatMul [qat__mul_36,qat__transpose_37] [qat__matmul_38] {}
-  node Transpose [X] [qat__transpose_39] {perm=1,0}
-  node MatMul [qat__transpose_39,qat__mul_36] [qat__matmul_40] {}
-  node Mul [qat__matmul_40,qat__mul_25] [qat__mul_41] {}
-  node Mul [qat__beta1_42,qat__mw0] [qat__mul_46] {}
-  node Mul [qat__one_minus_beta1_44,qat__mul_41] [qat__mul_47] {}
-  node Add [qat__mul_46,qat__mul_47] [qat__add_48] {}
-  node Mul [qat__beta2_43,qat__vw0] [qat__mul_49] {}
-  node Mul [qat__mul_41,qat__mul_41] [qat__mul_50] {}
-  node Mul [qat__one_minus_beta2_45,qat__mul_50] [qat__mul_51] {}
-  node Add [qat__mul_49,qat__mul_51] [qat__add_52] {}
-  node Mul [qat__add_48,m_correction] [qat__mul_53] {}
-  node Mul [qat__add_52,v_correction] [qat__mul_54] {}
-  node Mul [qat__lr,qat__mul_53] [qat__mul_55] {}
-  node Sqrt [qat__mul_54] [qat__sqrt_56] {}
-  node Add [qat__sqrt_56,qat__eps_57] [qat__add_58] {}
-  node Div [qat__mul_55,qat__add_58] [qat__div_59] {}
-  node Sub [qat__w0,qat__div_59] [qat__sub_60] {}
-  node Mul [qat__sub_26,qat__sub_26] [qat__mul_61] {}
-  node ReduceMean [qat__mul_61] [qat__reducemean_62] {keepdims=0}
+  node Transpose [W2] [qat__proved_29_0] {perm=1,0}
+  node MatMul [qat__mul_28,qat__proved_29_0] [qat__proved_29_1] {}
+  node Greater [A,qat__proved_29_e0] [qat__proved_29_e1] {}
+  node Cast [qat__proved_29_e1] [qat__proved_29_e2] {to=1}
+  node Less [A,qat__proved_29_e0] [qat__proved_29_e3] {}
+  node Cast [qat__proved_29_e3] [qat__proved_29_e4] {to=1}
+  node Sub [qat__proved_29_e2,qat__proved_29_e4] [qat__proved_29_4] {}
+  node Mul [qat__proved_29_1,qat__proved_29_4] [qat__proved_29_5] {}
+  node Transpose [X] [qat__proved_29_8] {perm=1,0}
+  node MatMul [qat__proved_29_8,qat__proved_29_5] [qat__proved_29_9] {}
+  node Mul [qat__proved_29_9,qat__mul_25] [qat__mul_30] {}
+  node Mul [qat__beta1_31,qat__mw0] [qat__mul_35] {}
+  node Mul [qat__one_minus_beta1_33,qat__mul_30] [qat__mul_36] {}
+  node Add [qat__mul_35,qat__mul_36] [qat__add_37] {}
+  node Mul [qat__beta2_32,qat__vw0] [qat__mul_38] {}
+  node Mul [qat__mul_30,qat__mul_30] [qat__mul_39] {}
+  node Mul [qat__one_minus_beta2_34,qat__mul_39] [qat__mul_40] {}
+  node Add [qat__mul_38,qat__mul_40] [qat__add_41] {}
+  node Mul [qat__add_37,m_correction] [qat__mul_42] {}
+  node Mul [qat__add_41,v_correction] [qat__mul_43] {}
+  node Mul [qat__lr,qat__mul_42] [qat__mul_44] {}
+  node Sqrt [qat__mul_43] [qat__sqrt_45] {}
+  node Add [qat__sqrt_45,qat__eps_46] [qat__add_47] {}
+  node Div [qat__mul_44,qat__add_47] [qat__div_48] {}
+  node Sub [qat__w0,qat__div_48] [qat__sub_49] {}
+  node Mul [qat__sub_26,qat__sub_26] [qat__mul_50] {}
+  node ReduceMean [qat__mul_50] [qat__reducemean_51] {keepdims=0}
   opset  17
   ir_version 8
   graph_name onnxsim_qat_step
@@ -175,14 +184,14 @@ case planner
   input qat__lr 1 []
   input m_correction 1 []
   input v_correction 1 []
-  output qat__sub_60 1 [32,32]
-  output qat__add_48 1 [32,32]
-  output qat__add_52 1 [32,32]
-  output qat__reducemean_62 1 []
-  state qat__mw0 qat__add_48
-  state qat__vw0 qat__add_52
-  state qat__w0 qat__sub_60
-  loss qat__reducemean_62
+  output qat__sub_49 1 [32,32]
+  output qat__add_37 1 [32,32]
+  output qat__add_41 1 [32,32]
+  output qat__reducemean_51 1 []
+  state qat__mw0 qat__add_37
+  state qat__vw0 qat__add_41
+  state qat__w0 qat__sub_49
+  loss qat__reducemean_51
 case planner_rfs
   init W2 1 [32,32] 0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd,0xbdcccccd,0x00000000,0x3dcccccd,0x3e4ccccd,0x3e99999a,0xbe99999a,0xbe4ccccd
   init qat__scale_1 1 [1,32] 0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9,0x3d2f8af9
@@ -195,23 +204,23 @@ case planner_rfs
   init qat__c_19 1 [] 0xc0e00000
   init qat__c_22 1 [] 0x40e00000
   init qat__c_27 1 [] 0x3c800000
-  init qat__c_33 1 [] 0x00000000
-  init qat__c_42 1 [] 0xbf000000
-  init qat__c_43 1 [] 0x3f000000
-  init qat__pi_45 1 [] 0x40490fdb
-  init qat__cos_c_48 1 [] 0x310f76c7
-  init qat__cos_c_50 1 [] 0xb493f27e
-  init qat__cos_c_53 1 [] 0x37d00d01
-  init qat__cos_c_56 1 [] 0xbab60b61
-  init qat__cos_c_59 1 [] 0x3d2aaaab
-  init qat__cos_c_62 1 [] 0xbf000000
-  init qat__cos_c_65 1 [] 0x3f800000
-  init qat__rfs_c_67 1 [] 0x3f51745d
-  init qat__beta1_74 1 [] 0x3f666666
-  init qat__beta2_75 1 [] 0x3f7fbe77
-  init qat__one_minus_beta1_76 1 [] 0x3dcccccd
-  init qat__one_minus_beta2_77 1 [] 0x3a83126f
-  init qat__eps_89 1 [] 0x322bcc77
+  init qat__proved_29_e0 1 [] 0x00000000
+  init qat__c_31 1 [] 0xbf000000
+  init qat__c_32 1 [] 0x3f000000
+  init qat__pi_34 1 [] 0x40490fdb
+  init qat__cos_c_37 1 [] 0x310f76c7
+  init qat__cos_c_39 1 [] 0xb493f27e
+  init qat__cos_c_42 1 [] 0x37d00d01
+  init qat__cos_c_45 1 [] 0xbab60b61
+  init qat__cos_c_48 1 [] 0x3d2aaaab
+  init qat__cos_c_51 1 [] 0xbf000000
+  init qat__cos_c_54 1 [] 0x3f800000
+  init qat__rfs_c_56 1 [] 0x3f51745d
+  init qat__beta1_63 1 [] 0x3f666666
+  init qat__beta2_64 1 [] 0x3f7fbe77
+  init qat__one_minus_beta1_65 1 [] 0x3dcccccd
+  init qat__one_minus_beta2_66 1 [] 0x3a83126f
+  init qat__eps_78 1 [] 0x322bcc77
   node Reshape [qat__scale_1,qat__i64_2] [qat__reshape_3] {}
   node Mul [qat__reshape_3,qat__ones_4] [qat__mul_5] {}
   node Reshape [qat__mul_5,qat__i64_6] [qat__reshape_7] {}
@@ -234,55 +243,54 @@ case planner_rfs
   node MatMul [A,W2] [Y] {}
   node Sub [Y,qat__teacher] [qat__sub_26] {}
   node Mul [qat__sub_26,qat__c_27] [qat__mul_28] {}
-  node Transpose [W2] [qat__transpose_29] {perm=1,0}
-  node MatMul [qat__mul_28,qat__transpose_29] [qat__matmul_30] {}
-  node Transpose [A] [qat__transpose_31] {perm=1,0}
-  node MatMul [qat__transpose_31,qat__mul_28] [qat__matmul_32] {}
-  node Greater [H,qat__c_33] [qat__greater_34] {}
-  node Cast [qat__greater_34] [qat__cast_35] {to=1}
-  node Mul [qat__matmul_30,qat__cast_35] [qat__mul_36] {}
-  node Transpose [W1] [qat__transpose_37] {perm=1,0}
-  node MatMul [qat__mul_36,qat__transpose_37] [qat__matmul_38] {}
-  node Transpose [X] [qat__transpose_39] {perm=1,0}
-  node MatMul [qat__transpose_39,qat__mul_36] [qat__matmul_40] {}
-  node Sub [qat__div_8,qat__mul_18] [qat__sub_41] {}
-  node Clip [qat__sub_41,qat__c_42,qat__c_43] [qat__clip_44] {}
-  node Mul [qat__clip_44,qat__pi_45] [qat__mul_46] {}
-  node Mul [qat__mul_46,qat__mul_46] [qat__mul_47] {}
-  node Mul [qat__cos_c_48,qat__mul_47] [qat__mul_49] {}
-  node Add [qat__mul_49,qat__cos_c_50] [qat__add_51] {}
-  node Mul [qat__add_51,qat__mul_47] [qat__mul_52] {}
-  node Add [qat__mul_52,qat__cos_c_53] [qat__add_54] {}
-  node Mul [qat__add_54,qat__mul_47] [qat__mul_55] {}
-  node Add [qat__mul_55,qat__cos_c_56] [qat__add_57] {}
-  node Mul [qat__add_57,qat__mul_47] [qat__mul_58] {}
-  node Add [qat__mul_58,qat__cos_c_59] [qat__add_60] {}
-  node Mul [qat__add_60,qat__mul_47] [qat__mul_61] {}
-  node Add [qat__mul_61,qat__cos_c_62] [qat__add_63] {}
-  node Mul [qat__add_63,qat__mul_47] [qat__mul_64] {}
-  node Add [qat__mul_64,qat__cos_c_65] [qat__add_66] {}
-  node Mul [qat__add_66,qat__rfs_c_67] [qat__mul_68] {}
-  node Sub [qat__cos_c_65,qat__mul_68] [qat__sub_69] {}
-  node Add [qat__cos_c_65,qat__mul_68] [qat__add_70] {}
-  node Div [qat__sub_69,qat__add_70] [qat__div_71] {}
-  node Mul [qat__mul_25,qat__div_71] [qat__mul_72] {}
-  node Mul [qat__matmul_40,qat__mul_72] [qat__mul_73] {}
-  node Mul [qat__beta1_74,qat__mw0] [qat__mul_78] {}
-  node Mul [qat__one_minus_beta1_76,qat__mul_73] [qat__mul_79] {}
-  node Add [qat__mul_78,qat__mul_79] [qat__add_80] {}
-  node Mul [qat__beta2_75,qat__vw0] [qat__mul_81] {}
-  node Mul [qat__mul_73,qat__mul_73] [qat__mul_82] {}
-  node Mul [qat__one_minus_beta2_77,qat__mul_82] [qat__mul_83] {}
-  node Add [qat__mul_81,qat__mul_83] [qat__add_84] {}
-  node Mul [qat__add_80,m_correction] [qat__mul_85] {}
-  node Mul [qat__add_84,v_correction] [qat__mul_86] {}
-  node Mul [qat__lr,qat__mul_85] [qat__mul_87] {}
-  node Sqrt [qat__mul_86] [qat__sqrt_88] {}
-  node Add [qat__sqrt_88,qat__eps_89] [qat__add_90] {}
-  node Div [qat__mul_87,qat__add_90] [qat__div_91] {}
-  node Sub [qat__w0,qat__div_91] [qat__sub_92] {}
-  node Mul [qat__sub_26,qat__sub_26] [qat__mul_93] {}
-  node ReduceMean [qat__mul_93] [qat__reducemean_94] {keepdims=0}
+  node Transpose [W2] [qat__proved_29_0] {perm=1,0}
+  node MatMul [qat__mul_28,qat__proved_29_0] [qat__proved_29_1] {}
+  node Greater [A,qat__proved_29_e0] [qat__proved_29_e1] {}
+  node Cast [qat__proved_29_e1] [qat__proved_29_e2] {to=1}
+  node Less [A,qat__proved_29_e0] [qat__proved_29_e3] {}
+  node Cast [qat__proved_29_e3] [qat__proved_29_e4] {to=1}
+  node Sub [qat__proved_29_e2,qat__proved_29_e4] [qat__proved_29_4] {}
+  node Mul [qat__proved_29_1,qat__proved_29_4] [qat__proved_29_5] {}
+  node Transpose [X] [qat__proved_29_8] {perm=1,0}
+  node MatMul [qat__proved_29_8,qat__proved_29_5] [qat__proved_29_9] {}
+  node Sub [qat__div_8,qat__mul_18] [qat__sub_30] {}
+  node Clip [qat__sub_30,qat__c_31,qat__c_32] [qat__clip_33] {}
+  node Mul [qat__clip_33,qat__pi_34] [qat__mul_35] {}
+  node Mul [qat__mul_35,qat__mul_35] [qat__mul_36] {}
+  node Mul [qat__cos_c_37,qat__mul_36] [qat__mul_38] {}
+  node Add [qat__mul_38,qat__cos_c_39] [qat__add_40] {}
+  node Mul [qat__add_40,qat__mul_36] [qat__mul_41] {}
+  node Add [qat__mul_41,qat__cos_c_42] [qat__add_43] {}
+  node Mul [qat__add_43,qat__mul_36] [qat__mul_44] {}
+  node Add [qat__mul_44,qat__cos_c_45] [qat__add_46] {}
+  node Mul [qat__add_46,qat__mul_36] [qat__mul_47] {}
+  node Add [qat__mul_47,qat__cos_c_48] [qat__add_49] {}
+  node Mul [qat__add_49,qat__mul_36] [qat__mul_50] {}
+  node Add [qat__mul_50,qat__cos_c_51] [qat__add_52] {}
+  node Mul [qat__add_52,qat__mul_36] [qat__mul_53] {}
+  node Add [qat__mul_53,qat__cos_c_54] [qat__add_55] {}
+  node Mul [qat__add_55,qat__rfs_c_56] [qat__mul_57] {}
+  node Sub [qat__cos_c_54,qat__mul_57] [qat__sub_58] {}
+  node Add [qat__cos_c_54,qat__mul_57] [qat__add_59] {}
+  node Div [qat__sub_58,qat__add_59] [qat__div_60] {}
+  node Mul [qat__mul_25,qat__div_60] [qat__mul_61] {}
+  node Mul [qat__proved_29_9,qat__mul_61] [qat__mul_62] {}
+  node Mul [qat__beta1_63,qat__mw0] [qat__mul_67] {}
+  node Mul [qat__one_minus_beta1_65,qat__mul_62] [qat__mul_68] {}
+  node Add [qat__mul_67,qat__mul_68] [qat__add_69] {}
+  node Mul [qat__beta2_64,qat__vw0] [qat__mul_70] {}
+  node Mul [qat__mul_62,qat__mul_62] [qat__mul_71] {}
+  node Mul [qat__one_minus_beta2_66,qat__mul_71] [qat__mul_72] {}
+  node Add [qat__mul_70,qat__mul_72] [qat__add_73] {}
+  node Mul [qat__add_69,m_correction] [qat__mul_74] {}
+  node Mul [qat__add_73,v_correction] [qat__mul_75] {}
+  node Mul [qat__lr,qat__mul_74] [qat__mul_76] {}
+  node Sqrt [qat__mul_75] [qat__sqrt_77] {}
+  node Add [qat__sqrt_77,qat__eps_78] [qat__add_79] {}
+  node Div [qat__mul_76,qat__add_79] [qat__div_80] {}
+  node Sub [qat__w0,qat__div_80] [qat__sub_81] {}
+  node Mul [qat__sub_26,qat__sub_26] [qat__mul_82] {}
+  node ReduceMean [qat__mul_82] [qat__reducemean_83] {keepdims=0}
   opset  17
   ir_version 8
   graph_name onnxsim_qat_step
@@ -294,14 +302,14 @@ case planner_rfs
   input qat__lr 1 []
   input m_correction 1 []
   input v_correction 1 []
-  output qat__sub_92 1 [32,32]
-  output qat__add_80 1 [32,32]
-  output qat__add_84 1 [32,32]
-  output qat__reducemean_94 1 []
-  state qat__mw0 qat__add_80
-  state qat__vw0 qat__add_84
-  state qat__w0 qat__sub_92
-  loss qat__reducemean_94
+  output qat__sub_81 1 [32,32]
+  output qat__add_69 1 [32,32]
+  output qat__add_73 1 [32,32]
+  output qat__reducemean_83 1 []
+  state qat__mw0 qat__add_69
+  state qat__vw0 qat__add_73
+  state qat__w0 qat__sub_81
+  loss qat__reducemean_83
 case round_to_nearest
   init c_2 1 [] 0x3f000000
   node Abs [x] [abs_1] {}

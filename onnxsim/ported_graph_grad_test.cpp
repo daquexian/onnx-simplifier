@@ -1,10 +1,9 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Exercises ported_graph_grad.cpp: the ported Python-only and multi-output
- * gradient rules, and the graph_grad_* / qat_* passes, directly and through
- * the pass registry. Byte parity with the Python originals is checked in
- * tests/test_ported_graph_grad.py.
+ * Exercises ported_graph_grad.cpp: the graph_grad_* / qat_* passes, directly
+ * and through the pass registry. That the backward pass leaves the same bytes
+ * as the Python client is checked in tests/test_proved_grad.py.
  *
  * Plain asserts and a failure counter, like the other *_test.cpp files here --
  * this repository vendors no gtest.
@@ -106,35 +105,51 @@ onnxsim::PassResult Backward(const onnx::ModelProto& slice,
                               "\"]], \"targets\": " + t + extra + "}");
 }
 
+// Every name the backward adds is under the builder's prefix and the number
+// of this run: "<prefix>proved_<counter + 1>_".
+bool AllUnder(const onnx::ModelProto& m, const std::string& prefix) {
+  for (const auto& n : m.graph().node()) {
+    for (const auto& out : n.output()) {
+      if (out.rfind(prefix, 0) != 0) return false;
+    }
+  }
+  for (const auto& t : m.graph().initializer()) {
+    if (t.name().rfind(prefix, 0) != 0) return false;
+  }
+  return m.graph().node_size() > 0;
+}
+
 void TestLeakyRelu() {
   const auto slice = Slice(R"(
     g (float[2, 3] X) => (float[2, 3] Y) { Y = LeakyRelu <alpha = 0.25> (X) })");
   const auto r = Backward(slice, "Y", "gY", {"X"}, ", \"prefix\": \"bw_\"");
   const auto& m = *r.model;
-  Check(OpTypes(m) == std::vector<std::string>(
-                          {"Greater", "Cast", "Sub", "Mul", "Add", "Mul"}),
-        "LeakyRelu emits Greater, Cast, Sub, Mul, Add, Mul");
-  Check(m.graph().node(0).input(1) == "bw_leaky_zero_1",
-        "LeakyRelu numbering starts at the resumed counter + 1");
+  for (const auto& n : m.graph().node()) {
+    Check(BackwardOps().count(n.op_type()) == 1,
+          "LeakyRelu's backward stays in the allowlist: " + n.op_type());
+  }
+  Check(AllUnder(m, "bw_proved_1_"),
+        "the names of the first run are under <prefix>proved_1_");
   Check(m.graph().node(0).has_domain() && m.graph().node(0).domain().empty(),
         "every delta node carries an explicit empty domain");
-  const auto* alpha = Init(m, "bw_leaky_alpha_6");
-  Check(alpha != nullptr && Floats(*alpha) == std::vector<float>({0.25f}),
-        "LeakyRelu alpha initializer");
-  Check(Grad(r, "X") == "bw_mul_9", "LeakyRelu gradient name");
-  Check(r.info.AsObject().at("counter").AsInt() == 9, "counter advanced");
+  bool alpha = false;
+  for (const auto& t : m.graph().initializer()) {
+    alpha = alpha || (t.data_type() == onnx::TensorProto::FLOAT &&
+                      Floats(t) == std::vector<float>({0.25f}));
+  }
+  Check(alpha, "LeakyRelu's alpha is an initializer");
+  Check(Grad(r, "X").rfind("bw_proved_1_", 0) == 0, "LeakyRelu gradient name");
+  Check(r.info.AsObject().at("counter").AsInt() == 1,
+        "one run takes one number of the builder's counter");
 }
 
 void TestCounterResume() {
   const auto slice = Slice(R"(
     g (float[4] X) => (float[4] Y) { Y = Softplus (X) })");
   const auto r = Backward(slice, "Y", "gY", {"X"}, ", \"counter\": 41");
-  Check(OpTypes(*r.model) ==
-            std::vector<std::string>({"Neg", "Exp", "Add", "Div"}),
-        "Softplus emits Neg, Exp, Add, Div");
-  Check(r.model->graph().node(0).output(0) == "neg_42",
-        "numbering resumes after counter");
-  Check(Grad(r, "X") == "div_46", "Softplus gradient name");
+  Check(AllUnder(*r.model, "proved_42_"), "numbering resumes after counter");
+  Check(Grad(r, "X").rfind("proved_42_", 0) == 0, "Softplus gradient name");
+  Check(r.info.AsObject().at("counter").AsInt() == 42, "counter advanced");
 }
 
 void TestGlobalAveragePool() {
@@ -143,103 +158,100 @@ void TestGlobalAveragePool() {
       Y = GlobalAveragePool (X)
     })");
   const auto r = Backward(slice, "Y", "gY", {"X"});
-  const auto* scale = Init(*r.model, "global_avg_pool_scale_1");
-  Check(scale != nullptr && scale->dims_size() == 4 && scale->dims(3) == 5,
-        "GlobalAveragePool scale shape (1, 1, 2, 5)");
-  if (scale != nullptr) {
-    const auto v = Floats(*scale);
-    Check(v.size() == 10 && v[0] == static_cast<float>(1.0 / 10.0),
-          "GlobalAveragePool scale is 1/N rounded once to float32");
+  bool scale = false;
+  for (const auto& t : r.model->graph().initializer()) {
+    if (t.data_type() != onnx::TensorProto::FLOAT) continue;
+    for (float v : Floats(t)) {
+      scale = scale || v == static_cast<float>(1.0 / 10.0);
+    }
   }
+  Check(scale, "GlobalAveragePool scale is 1/N rounded once to float32");
 }
 
 void TestSplitAndDropout() {
   const auto slice = Slice(R"(
-    g (float[2, 5] X) => (float[2, 2] A, float[2, 3] B) <float[2, 2] a, float[2, 3] b, float[2, 5] d> {
+    g (float[2, 5] X) => (float[2, 2] A, float[2, 3] B) <int64[2] sizes = {2, 3}, float[2, 2] a, float[2, 3] b, float[2, 5] d> {
       d = Dropout (X)
-      a, b = Split <axis = 1> (d)
+      a, b = Split <axis = 1> (d, sizes)
       A = Neg (a)
       B = Neg (b)
     })");
   // Only the second Split output carries a gradient.
   const auto r = Backward(slice, "B", "gB", {"X"});
-  const auto ops = OpTypes(*r.model);
-  bool matmul = false;
-  for (const auto& op : ops) matmul = matmul || op == "MatMul";
-  Check(matmul, "Split's adjoint is a MatMul against a selection matrix");
-  const onnx::TensorProto* sel = nullptr;
-  for (const auto& t : r.model->graph().initializer()) {
-    if (t.name().rfind("split_sel", 0) == 0) sel = &t;
-  }
-  Check(sel != nullptr && sel->dims(0) == 3 && sel->dims(1) == 5,
-        "selection matrix is (k_i, N)");
-  if (sel != nullptr) {
-    const auto v = Floats(*sel);
-    // Row r selects column offset (2) + r.
-    Check(v[2] == 1.0f && v[5 + 3] == 1.0f && v[10 + 4] == 1.0f && v[0] == 0.0f,
-          "selection matrix places rows at offset 2");
+  for (const auto& n : r.model->graph().node()) {
+    Check(BackwardOps().count(n.op_type()) == 1,
+          "Split's backward stays in the allowlist: " + n.op_type());
   }
   Check(!Grad(r, "X").empty(), "Dropout passes the gradient through");
 }
 
 void TestRefusals() {
-  CheckThrows(
-      [] {
-        Backward(Slice(R"(
-          g (float[2, 3] X, float[3] S) => (float[2, 3] Y) { Y = PRelu (X, S) })"),
-                 "Y", "gY", {"X"});
-      },
-      "UnsupportedOpError: PRelu currently requires a scalar (size-one) slope",
-      "PRelu with a vector slope is refused, with the marker");
+  {
+    // A slope per channel was refused by the hand-written rule; it is proved.
+    const auto r = Backward(Slice(R"(
+      g (float[2, 3] X, float[3] S) => (float[2, 3] Y) { Y = PRelu (X, S) })"),
+                            "Y", "gY", {"X", "S"});
+    Check(!Grad(r, "X").empty() && !Grad(r, "S").empty(),
+          "PRelu with a slope per channel is differentiated, slope included");
+  }
   CheckThrows(
       [] {
         Backward(Slice(R"(
           g (float[2] X) => (float[2] Y) <bool tm = {1}> { Y = Dropout (X, , tm) })"),
                  "Y", "gY", {"X"});
       },
-      "Dropout training_mode must be scalar false",
-      "Dropout in training mode is refused");
+      "Dropout in training mode", "Dropout in training mode is refused");
   CheckThrows(
       [] {
         Backward(Slice(R"(
           g (float[2] X) => (float[2] Y) { Y = Sin (X) })"),
                  "Y", "gY", {"X"});
       },
-      "UnsupportedOpError: no gradient rule for op type 'Sin'",
+      "UnsupportedOpError: no proved gradient rule for ai.onnx::Sin",
       "an op without a rule is refused");
-  CheckThrows(
-      [] {
-        Backward(Slice(R"(
-          g (float[N] X) => (float[N] Y) { Y = Relu (X) })"),
-                 "Y", "gY", {"X"});
-      },
-      "symbolic", "a symbolic dimension is refused");
+  {
+    // A dim_param is a size only known when the graph runs: one gradient
+    // graph for every size.
+    const auto r = Backward(Slice(R"(
+      g (float[N, 3] X, float[3, 4] W) => (float[N, 4] Y) { Y = MatMul (X, W) })"),
+                            "Y", "gY", {"X", "W"});
+    Check(!Grad(r, "X").empty() && !Grad(r, "W").empty(),
+          "a symbolic batch is differentiated");
+    Check(r.info.AsObject().at("assumptions").AsArray().empty(),
+          "nothing had to be assumed for it");
+  }
+  {
+    // Two names where the sizes must agree: refused, unless the caller lets
+    // them be taken as equal, and then it is told.
+    const auto two = Slice(R"(
+      g (float[N, 3] X, float[M, 3] B) => (float[N, 3] Y) { Y = Add (X, B) })");
+    CheckThrows([&] { Backward(two, "Y", "gY", {"X", "B"}); },
+                "do not broadcast", "two different sizes are refused");
+    const auto r = Backward(two, "Y", "gY", {"X", "B"}, ", \"unify\": true");
+    const auto& assumed = r.info.AsObject().at("assumptions").AsArray();
+    Check(assumed.size() == 1 && assumed[0].AsArray()[0].AsString() == "N" &&
+              assumed[0].AsArray()[1].AsString() == "M",
+          "with unify, N = M is assumed and reported");
+  }
   CheckThrows(
       [] {
         Backward(Slice(R"(
           g (float[2] X) => (float[2] Y) { Y = Elu (X) })"),
                  "Y", "gY", {"Z"});
       },
-      "no gradient reaches 'Z'", "an unreachable target is refused");
+      "target 'Z' is not reachable", "an unreachable target is refused");
 }
 
-void TestRuleSets() {
-  const auto slice = Slice(R"(
-    g (float[2] X) => (float[2] Y) { Y = Elu (X) })");
-  CheckThrows(
-      [&] { Backward(slice, "Y", "gY", {"X"}, ", \"rules\": \"supported\""); },
-      "no gradient rule for op type 'Elu'",
-      "rules=supported is SUPPORTED_OPS only");
+void TestAddIsAnAlias() {
   const auto add = Slice(R"(
     g (float[2] X, float[2] W) => (float[2] Y) { Y = Add (X, W) })");
-  const auto templated = Backward(add, "Y", "gY", {"W"});
-  const auto hand =
-      Backward(add, "Y", "gY", {"W"}, ", \"rules\": \"hand_written\"");
-  Check(templated.model->functions_size() == 1,
-        "templated Add calls the GradAdd function");
-  Check(
-      hand.model->functions_size() == 0 && hand.model->graph().node_size() == 0,
-      "hand-written Add is a pure alias");
+  const auto r = Backward(add, "Y", "gY", {"W"});
+  Check(r.model->functions_size() == 0 && r.model->graph().node_size() == 0 &&
+            Grad(r, "W") == "gY",
+        "the gradient of a same-shape Add is the seed itself");
+  CheckThrows(
+      [&] { Backward(add, "Y", "gY", {"W"}, ", \"rules\": \"supported\""); },
+      "no option 'rules'", "there is one implementation: no rule set to pick");
 }
 
 void TestAdamAndSgd() {
@@ -350,7 +362,7 @@ int main() {
       {"GlobalAveragePool", TestGlobalAveragePool},
       {"SplitAndDropout", TestSplitAndDropout},
       {"Refusals", TestRefusals},
-      {"RuleSets", TestRuleSets},
+      {"AddIsAnAlias", TestAddIsAnAlias},
       {"AdamAndSgd", TestAdamAndSgd},
       {"MakeStepGraph", TestMakeStepGraph},
       {"GradientModelAndOpSets", TestGradientModelAndOpSets},

@@ -1,0 +1,10 @@
+init bw_proved_1_e0 i64 1| 6
+node Reshape bw_proved_1_3 dY bw_proved_1_e0|
+init bw_proved_1_e1 i64 4,1| 0 1 3 4
+node Gather bw_proved_1_e2 bw_proved_1_3 bw_proved_1_e1|axis=-1
+init bw_proved_1_e3 i64 1| -1
+node ReduceSum bw_proved_1_4 bw_proved_1_e2 bw_proved_1_e3|keepdims=0
+init bw_proved_1_e4 i64 2| 2 2
+node Reshape bw_proved_1_5 bw_proved_1_4 bw_proved_1_e4|
+grad A bw_proved_1_5
+exit 0

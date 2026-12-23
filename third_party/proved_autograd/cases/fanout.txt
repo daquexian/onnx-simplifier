@@ -1,0 +1,13 @@
+# x is used four times, so its adjoint is accumulated; every elementwise rule appears once
+input x 3
+input y 3
+node sq Mul x x
+node d Sub sq y
+node n Neg d
+node e Exp n
+node s Sigmoid e
+node r Relu x
+node i Identity r
+node o Add s i
+output o
+prefix d_

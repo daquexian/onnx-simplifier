@@ -28,6 +28,8 @@ import os
 
 import pytest
 
+from onnxsim import proved_grad
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _GENERATOR = os.path.join(_ROOT, "scripts", "make_qat_parity_fixtures.py")
 _FIXTURE = os.path.join(_ROOT, "onnxsim", "qat_parity_fixtures.txt")
@@ -37,6 +39,15 @@ _REGENERATE = (
     "-- and if onnxsim/qat_graph_builder.cpp is meant to emit the same thing, "
     "update it in the same change, because the C++ parity test will now fail "
     "against the new fixture."
+)
+
+# The gradient cases of the fixture are what the proved autograd answers:
+# Python (onnxsim.proved_grad) and C++ (graph_grad.cpp) are two clients of
+# that one library, and the fixture holds both to the same bytes. Without the
+# library there is nothing to regenerate.
+pytestmark = pytest.mark.skipif(
+    not proved_grad.available(),
+    reason="the proved autograd library is not built",
 )
 
 
@@ -138,13 +149,11 @@ def test_the_fixture_pins_the_autodiff_rule_table(committed_text):
     """The rule table is part of the contract too, and this is the check that
     was missing.
 
-    ``graph_grad.cpp`` re-implements every rule in ``graph_grad.py``, and its
-    own test compared ``SupportedOps()`` against a list hardcoded in C++ --
-    a snapshot of the Python, not the Python. So adding a rule on the Python
-    side left the C++ one rule short and nothing failed, which is precisely
-    the silent divergence this harness exists to prevent. It happened, with
-    ``LayerNormalization``. Pinning both sets here makes the next one a
-    parity failure instead.
+    ``graph_grad.cpp`` and ``graph_grad.py`` each list what the proved
+    implementation differentiates (``SupportedOps()``, ``SUPPORTED_OPS``).
+    Neither holds a rule any more, but the two lists are still written down
+    twice; pinning both here makes a list that is one op short a parity
+    failure.
     """
     from onnxsim.graph_grad import BACKWARD_OPS, SUPPORTED_OPS
 

@@ -1,0 +1,7 @@
+# a bias of shape [3] and a scale of shape [2,1] broadcast against a [2,3] matrix
+input x 2 3
+input b 3
+input s 2 1
+node y Add x b
+node z Mul y s
+output z

@@ -94,6 +94,19 @@ optimizers = m._list_optimizers()
 assert isinstance(optimizers, list), f"_list_optimizers() returned {optimizers!r}, expected a list"
 assert len(optimizers) > 0, "_list_optimizers() returned an empty list -- module loaded but onnx-optimizer's passes did not register"
 print(f"OK: {len(optimizers)} optimizer passes registered, e.g. {optimizers[:3]}", file=sys.stderr)
+
+# The machine-checked gradient library (docs/proved-grad.md), when the wheel
+# ships it: an Emscripten side module loaded with ctypes. It has to load and
+# differentiate here, in the interpreter it was built for.
+import os
+from onnxsim import proved_grad
+if os.path.exists(proved_grad.PACKAGED_LIBRARY):
+    assert proved_grad.enabled(), "the wheel ships the proved autograd library but it is not in use"
+    lines = proved_grad.differentiate_text("input x 2 3\\nnode y Tanh x\\noutput y\\n")
+    assert any(line.startswith("grad x ") for line in lines), lines
+    print(f"OK: proved autograd library answers ({len(lines)} lines)", file=sys.stderr)
+else:
+    print("note: no proved autograd library in this wheel (hand-written gradient rules in use)", file=sys.stderr)
 `;
   try {
     await pyodide.runPythonAsync(pythonCode);

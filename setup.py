@@ -303,9 +303,41 @@ class cmake_build(setuptools.Command):
             subprocess.check_call(build_args)
 
 
+def build_proved_autograd():
+    """The machine-checked gradient library (docs/proved-grad.md), built into
+    the package from third_party/proved_autograd unless it is already there
+    (a caller that cross-compiles puts it in place first). It is plain C: a C
+    compiler and a POSIX shell are all it takes. graph_grad.build_backward
+    has no other implementation, so a build without it cannot differentiate;
+    it can still simplify, which is why a failure here is a loud warning and
+    not the end of the build.
+    """
+    names = ('libonnx_autograd.so', 'libonnx_autograd.dylib', 'onnx_autograd.dll')
+    package = os.path.join(TOP_DIR, 'onnxsim')
+    if any(os.path.exists(os.path.join(package, name)) for name in names):
+        return
+    script = os.path.join(TOP_DIR, 'scripts', 'build_proved_autograd.sh')
+    bundle = os.path.join(TOP_DIR, 'third_party', 'proved_autograd')
+    if os.environ.get('ONNXSIM_SKIP_PROVED_AUTOGRAD') or not os.path.exists(
+            os.path.join(bundle, 'module.c.xz')):
+        print('warning: no proved autograd library in this build', file=sys.stderr)
+        return
+    command = ['bash', script, bundle]
+    if sysconfig.get_platform().startswith('emscripten') or os.environ.get('PYODIDE'):
+        command.append('pyodide')
+    environment = dict(os.environ, PYTHON=sys.executable)
+    try:
+        subprocess.check_call(command, env=environment)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print('warning: the proved autograd library did not build ({}); '
+              'onnxsim.graph_grad.build_backward will not work in this build'.format(error),
+              file=sys.stderr)
+
+
 class build_py(setuptools.command.build_py.build_py):
     def run(self):
         self.run_command('create_version')
+        build_proved_autograd()
         return setuptools.command.build_py.build_py.run(self)
 
 

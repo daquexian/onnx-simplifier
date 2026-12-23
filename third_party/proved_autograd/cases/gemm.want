@@ -1,0 +1,16 @@
+seed grad_seed 4 5
+shape y 4 5
+shape r 4 5
+node grad_h3 Transpose w
+node grad_0 Sign r
+node grad_1 Mul grad_seed grad_0
+sumto grad_2 grad_1 1 5 / 5
+node grad_3 Transpose grad_h3
+node grad_4 MatMul grad_1 grad_3
+node grad_5 Transpose x
+node grad_6 MatMul grad_5 grad_1
+node grad_7 Transpose grad_6
+grad x grad_4
+grad w grad_7
+grad b grad_2
+exit 0

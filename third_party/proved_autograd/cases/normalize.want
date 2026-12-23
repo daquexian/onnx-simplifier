@@ -1,0 +1,31 @@
+seed grad_seed 2 3
+shape sq 2 3
+shape n 2 1
+shape r 2 1
+shape u 2 3
+shape l 2 1
+shape c 2 1
+shape o 2 3
+expand grad_h4 r 0 2 1 / 2 3
+expand grad_h8 c 0 2 1 / 2 3
+node grad_0 Mul grad_seed grad_h8
+node grad_1 Mul grad_seed u
+sumto grad_2 grad_1 0 2 1 / 2 3
+node grad_3 Mul c c
+node grad_4 Mul grad_2 grad_3
+node grad_5 Neg grad_4
+node grad_6 Div grad_5 r
+node grad_7 Div grad_0 grad_h4
+node grad_8 Mul grad_7 u
+node grad_9 Neg grad_8
+sumto grad_10 grad_9 0 2 1 / 2 3
+node grad_11 Add grad_6 grad_10
+node grad_12 Add r r
+node grad_13 Div grad_11 grad_12
+expand grad_14 grad_13 0 2 1 / 2 3
+node grad_15 Mul grad_14 x
+node grad_16 Add grad_7 grad_15
+node grad_17 Mul grad_14 x
+node grad_18 Add grad_16 grad_17
+grad x grad_18
+exit 0

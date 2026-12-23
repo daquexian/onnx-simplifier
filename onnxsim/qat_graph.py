@@ -161,7 +161,7 @@ _IR_VERSION = 8
 #
 # ``Conv`` and ``ConvTranspose`` were considered for this set and deliberately
 # left out, which is worth recording because the case for them looks strong:
-# :func:`onnxsim.graph_grad._grad_conv` differentiates a convolution, and the
+# the gradient of a convolution is built (:mod:`onnxsim.proved_grad`), and the
 # textbook way to write that backward is a ``ConvTranspose`` for ``dX`` and a
 # ``Conv`` over permuted axes for ``dW``. Both operators do have coverage --
 # onnxruntime-web's WebGPU EP lists ``Conv`` and ``ConvTranspose``, and its
@@ -184,7 +184,7 @@ _IR_VERSION = 8
 #   needs its result cropped -- a ``Slice``, which is a second new member.
 #   ``dX``-as-a-``ConvTranspose`` needs ``output_shape`` for the same reason.
 #
-# So ``_grad_conv`` is written as im2col instead -- one ``Gather`` with a
+# So the gradient of a convolution is written as im2col instead -- one ``Gather`` with a
 # constant index, one ``Mul`` by a 0/1 mask, one ``MatMul`` -- which adds
 # nothing to this set, is rank-agnostic (1-D, 2-D and 3-D convolutions
 # differentiate identically), and stays inside the ranks the WebNN spec

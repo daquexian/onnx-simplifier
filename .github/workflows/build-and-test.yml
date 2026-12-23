@@ -578,6 +578,15 @@ jobs:
           . ./emsdk/emsdk_env.sh
           pyodide xbuildenv install "${PYODIDE_VERSION}"
 
+      # The proved gradient library (docs/proved-grad.md) as an Emscripten side module in the package, where
+      # onnxsim.proved_grad loads it with ctypes. Every other wheel gets it from setup.py, which builds
+      # third_party/proved_autograd with the build's own C compiler; here it is built first, with the emsdk activated
+      # above (the version Pyodide itself is built with), and setup.py finds it in place.
+      - name: Build the proved autograd side module
+        run: |
+          . ./emsdk/emsdk_env.sh
+          bash scripts/build_proved_autograd.sh third_party/proved_autograd pyodide
+
       - name: Build the Pyodide wheel
         run: |
           . ./emsdk/emsdk_env.sh

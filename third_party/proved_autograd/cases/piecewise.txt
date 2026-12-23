@@ -1,0 +1,18 @@
+# the piecewise activations, the extremes and a clip, with a broadcasting slope and bounds
+input x 2 3
+input slope 3
+input lo
+input hi
+node a Abs x
+node l LeakyRelu:0.2 x
+node e Elu:1.5 x
+node p PRelu x slope
+node s Softplus x
+node f Erf x
+node m Max a l
+node n Min e p
+node c Clip:lohi s lo hi
+node u Mul m n
+node v Mul c f
+node o Add u v
+output o

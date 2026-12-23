@@ -23,3 +23,11 @@ include VERSION
 recursive-exclude third_party *.onnx *.pb
 recursive-exclude third_party *.zip
 recursive-exclude third_party *.so
+
+# The machine-checked gradient implementation: its generated C (setup.py builds the library from it) ...
+recursive-include third_party/proved_autograd *
+include scripts/build_proved_autograd.sh
+# ... and the library itself, in the package.
+include onnxsim/libonnx_autograd.so
+include onnxsim/libonnx_autograd.dylib
+include onnxsim/onnx_autograd.dll

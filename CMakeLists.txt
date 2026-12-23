@@ -269,6 +269,71 @@ if (ONNXSIM_NON_CORE_FEATURES)
   target_compile_definitions(onnxsim PUBLIC ONNXSIM_HAS_NON_CORE_FEATURES)
 endif()
 target_compile_definitions(onnxsim PRIVATE ${ONNXSIM_BLAKE3_COMPILE_DEFS})
+
+# The proved autograd: graph_grad.cpp writes no gradient itself, it calls the
+# machine-checked `backward` of nfcxx's lean/Autograd, which is vendored as
+# generated C (third_party/proved_autograd; docs/proved-grad.md). It is plain
+# C99 with GNU attributes, so MSVC builds go without it and BuildBackward
+# refuses there.
+if (MSVC)
+  set(ONNXSIM_PROVED_AUTOGRAD_DEFAULT OFF)
+else()
+  set(ONNXSIM_PROVED_AUTOGRAD_DEFAULT ON)
+endif()
+option(ONNXSIM_PROVED_AUTOGRAD
+       "Link the proved autograd (third_party/proved_autograd) for graph_grad"
+       ${ONNXSIM_PROVED_AUTOGRAD_DEFAULT})
+if (ONNXSIM_PROVED_AUTOGRAD)
+  set(ONNXSIM_PROVED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/proved_autograd")
+  set(ONNXSIM_PROVED_MODULE "${CMAKE_CURRENT_BINARY_DIR}/proved_autograd/module.c")
+  if (EXISTS "${ONNXSIM_PROVED_DIR}/module.c")
+    set(ONNXSIM_PROVED_MODULE "${ONNXSIM_PROVED_DIR}/module.c")
+  elseif (NOT EXISTS "${ONNXSIM_PROVED_MODULE}"
+          OR "${ONNXSIM_PROVED_DIR}/module.c.xz" IS_NEWER_THAN "${ONNXSIM_PROVED_MODULE}")
+    # The module is checked in compressed (it is 60 MB of generated C).
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/proved_autograd")
+    find_program(ONNXSIM_XZ xz)
+    if (ONNXSIM_XZ)
+      execute_process(COMMAND "${ONNXSIM_XZ}" -dc "${ONNXSIM_PROVED_DIR}/module.c.xz"
+                      OUTPUT_FILE "${ONNXSIM_PROVED_MODULE}"
+                      RESULT_VARIABLE ONNXSIM_PROVED_UNPACKED)
+    else()
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -c
+                "import lzma,shutil,sys; shutil.copyfileobj(lzma.open(sys.argv[1]), open(sys.argv[2], 'wb'))"
+                "${ONNXSIM_PROVED_DIR}/module.c.xz" "${ONNXSIM_PROVED_MODULE}"
+        RESULT_VARIABLE ONNXSIM_PROVED_UNPACKED)
+    endif()
+    if (NOT ONNXSIM_PROVED_UNPACKED EQUAL 0)
+      file(REMOVE "${ONNXSIM_PROVED_MODULE}")
+      message(FATAL_ERROR "could not unpack ${ONNXSIM_PROVED_DIR}/module.c.xz")
+    endif()
+  endif()
+  set(ONNXSIM_PROVED_RUNTIME "${ONNXSIM_PROVED_DIR}/tests/lean-pathb/runtime")
+  set(ONNXSIM_PROVED_DEFS LEANRT_PORTABLE)
+  if (EMSCRIPTEN)
+    # No thread for the call there: it runs on the caller's stack.
+    list(APPEND ONNXSIM_PROVED_DEFS LEANRT_NO_THREADS)
+    target_link_options(onnxsim PUBLIC "-sSTACK_SIZE=1048576")
+  elseif (NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(onnxsim Threads::Threads)
+  endif()
+  target_sources(onnxsim PRIVATE "${ONNXSIM_PROVED_MODULE}"
+                                 "${ONNXSIM_PROVED_RUNTIME}/leanrt.c")
+  set_source_files_properties(
+    "${ONNXSIM_PROVED_MODULE}" "${ONNXSIM_PROVED_RUNTIME}/leanrt.c"
+    PROPERTIES COMPILE_DEFINITIONS "${ONNXSIM_PROVED_DEFS}"
+               INCLUDE_DIRECTORIES "${ONNXSIM_PROVED_RUNTIME}"
+               SKIP_UNITY_BUILD_INCLUSION ON)
+  # One function per Lean definition, 60 MB of them: -O1 is what the bundle's
+  # own build.sh uses, and more only costs build time.
+  set_source_files_properties("${ONNXSIM_PROVED_MODULE}" PROPERTIES
+                              COMPILE_OPTIONS "-O1;-w")
+else()
+  target_compile_definitions(onnxsim PRIVATE ONNXSIM_NO_PROVED_AUTOGRAD)
+endif()
 if (ONNXSIM_BUILTIN_ORT)
   # Both ways of obtaining ONNX Runtime ship/install headers flat under this
   # directory (an official release tarball, or cmake/build_ort.cmake's own
@@ -719,14 +784,9 @@ if (ONNXSIM_TESTS)
   onnxsim_add_ort_rpath(precision_estimator_test)
   add_test(NAME precision_estimator_test COMMAND precision_estimator_test)
 
-  # graph_grad.{h,cpp} differentiates a slice of a forward graph into the
-  # GraphBuilder qat_graph_builder.{h,cpp} defines, and needs onnx for the
-  # NodeProtos it reads -- so it links the fully-configured `onnxsim` target
-  # like precision_estimator_test above. graph_grad.cpp itself is compiled
-  # into the `onnxsim` library (see the add_library above) rather than into
-  # this target, because qat_entry.cpp -- and through it the WASM binding
-  # onnxsim_qat_build_step_graph -- now calls it; this test gets it from the
-  # library, like GraphBuilder from qat_graph_builder.cpp.
+  # graph_grad.{h,cpp} is the C++ client of the proved autograd (the generated
+  # C of third_party/proved_autograd is part of the `onnxsim` target); its
+  # test links that target.
   add_executable(graph_grad_test onnxsim/graph_grad_test.cpp)
   target_link_libraries(graph_grad_test onnxsim)
   onnxsim_add_ort_rpath(graph_grad_test)
@@ -739,46 +799,6 @@ if (ONNXSIM_TESTS)
   target_link_libraries(graph_grad_model_test onnxsim)
   onnxsim_add_ort_rpath(graph_grad_model_test)
   add_test(NAME graph_grad_model_test COMMAND graph_grad_model_test)
-
-  # BuildBackwardWithTemplatedRules, graph_grad.cpp's onnxscript-templated
-  # rules (see that file's "Templated rules" section), now wired into
-  # production Rules() for eleven op types. Needs the fully-configured
-  # `onnxsim` target for the same reason graph_grad_test does, plus
-  # onnx::inliner (already compiled into the `onnx` target, see
-  # third_party/onnx/onnx/inliner/CMakeLists.txt) for the inlining
-  # MakeStepGraph now does when a builder has accumulated functions.
-  add_executable(graph_grad_templates_test onnxsim/graph_grad_templates_test.cpp)
-  target_link_libraries(graph_grad_templates_test onnxsim)
-  onnxsim_add_ort_rpath(graph_grad_templates_test)
-  add_test(NAME graph_grad_templates_test COMMAND graph_grad_templates_test)
-
-  # Dev convenience only, never part of any default build target or CI job --
-  # the same shape as regenerate_moe_templates below, for the same reason:
-  # re-runs scripts/codegen/generate_grad_templates.py to refresh both
-  # onnxsim/graph_grad_templates_gen.py and .h in place. Both are checked
-  # into the repository specifically so ordinary builds -- including every
-  # cross-compile matrix (Windows/macOS/ARM, WASM/Pyodide, s390x) and, on the
-  # Python side, the wheel build itself (setup.py's own ONNXSIM_BUILTIN_ORT=OFF
-  # already keeps that build lean; it never installs onnxscript either) --
-  # never need onnxscript, which this script (like
-  # generate_moe_function_templates.py) depends on; see that script's own
-  # module docstring. Run explicitly with `cmake --build . --target
-  # regenerate_grad_templates` when iterating on a templated gradient rule
-  # itself, in any development environment that happens to have a Python3
-  # interpreter (onnxscript still needs installing separately) -- this target
-  # simply does not exist otherwise, so a Python-less C++-only build tree
-  # never sees it.
-  find_package(Python3 COMPONENTS Interpreter QUIET)
-  if(Python3_Interpreter_FOUND)
-    add_custom_target(regenerate_grad_templates
-      COMMAND ${Python3_EXECUTABLE}
-              ${CMAKE_CURRENT_SOURCE_DIR}/scripts/codegen/generate_grad_templates.py
-              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/graph_grad_templates_gen.py
-              ${CMAKE_CURRENT_SOURCE_DIR}/onnxsim/graph_grad_templates_gen.h
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-      COMMENT "Regenerating graph_grad_templates_gen.{py,h} from onnxscript"
-      VERBATIM)
-  endif()
 
   # qat_graph_builder.{h,cpp} builds onnx::ModelProto/NodeProto directly, so
   # its test links the fully-configured `onnxsim` target like

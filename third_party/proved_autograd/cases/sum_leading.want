@@ -1,0 +1,15 @@
+seed grad_seed 4 3
+shape t 3
+shape d 4 3
+shape e 4 3
+shape o 4 3
+node grad_0 Mul grad_seed e
+node grad_1 Mul grad_seed d
+sumto grad_2 grad_1 1 3 / 3
+node grad_3 Neg grad_0
+sumto grad_4 grad_3 1 3 / 3
+expand grad_5 grad_4 1 3 / 4 3
+node grad_6 Add grad_0 grad_5
+grad x grad_6
+grad v grad_2
+exit 0

@@ -1,0 +1,11 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor A 4 6
+tensor S0 4 3
+tensor S1 4 3
+tensor Y 4 3
+onnx Split 2 1 S0 S1 A axis=i:1
+onnx Add 1 2 Y S0 S1
+output Y
+emit dY
+want A

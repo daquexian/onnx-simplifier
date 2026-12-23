@@ -52,24 +52,13 @@
 
 namespace onnxsim {
 
-// graph_grad.py's _PYTHON_ONLY_RULES and _MULTI_OUTPUT_RULES, ported.
-const ExtraGradRules& PortedGradRules();
-
-// The op types graph_grad.build_backward differentiates with its default rule
-// table (supported_ops() minus custom registrations): SupportedOps() plus
-// PortedGradRules()'s single- and multi-output op types.
+// The op types graph_grad.build_backward differentiates: SupportedOps().
 std::vector<std::string> DefaultBackwardOpTypes();
-
-// Which rule table GraphGradBackward uses.
-enum class GradRuleSet {
-  kDefault,      // build_backward's default: Rules() + PortedGradRules()
-  kSupported,    // Rules() alone (BuildBackward, SUPPORTED_OPS)
-  kHandWritten,  // BuildBackwardWithHandWrittenRules
-};
 
 struct BackwardFragment {
   onnx::ModelProto delta;  // the new nodes, initializers and functions
   std::vector<std::pair<std::string, std::string>> gradients;  // target order
+  SizeAssumptions assumptions;  // sizes taken as equal (with `unify`)
   int64_t counter = 0;
 };
 
@@ -77,13 +66,14 @@ struct BackwardFragment {
 // (`prefix`, `counter`), seeded with `slice`'s initializers (the builder
 // constants a rule may read: Reshape/Slice/Pad operands, Dropout's
 // training_mode, ...). Shapes come from `slice`'s value_info, input and
-// output entries; an entry with a symbolic dimension throws
-// std::invalid_argument (the Python keeps those on its own walk).
+// output entries; a dim_param is a symbolic size, as in
+// BuildBackwardSymbolic. With `unify`, sizes that must agree and are not
+// known to are taken as equal and come back in `assumptions`.
 BackwardFragment GraphGradBackward(
     const onnx::ModelProto& slice,
     const std::vector<std::pair<std::string, std::string>>& grad_outputs,
     const std::vector<std::string>& targets, const std::string& prefix = "",
-    int64_t counter = 0, GradRuleSet rules = GradRuleSet::kDefault);
+    int64_t counter = 0, bool unify = false);
 
 // Registers the passes listed at the top of this file.
 void RegisterGraphGradPasses();

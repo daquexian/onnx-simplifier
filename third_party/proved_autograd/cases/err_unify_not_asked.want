@@ -1,0 +1,2 @@
+onnx_autograd: refused: the shapes of the two operands do not broadcast
+exit 1

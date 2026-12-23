@@ -1,0 +1,17 @@
+seed grad_seed 2 4
+shape h 2 4
+shape t 2 4
+shape z 2 4
+node grad_0 Mul grad_seed s
+node grad_1 Mul grad_seed t
+node grad_2 Mul t t
+node grad_3 Mul grad_0 grad_2
+node grad_4 Sub grad_0 grad_3
+node grad_5 Transpose w
+node grad_6 MatMul grad_4 grad_5
+node grad_7 Transpose x
+node grad_8 MatMul grad_7 grad_4
+grad x grad_6
+grad w grad_8
+grad s grad_1
+exit 0

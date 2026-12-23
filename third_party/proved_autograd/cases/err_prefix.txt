@@ -1,0 +1,3 @@
+input grad_a 2
+node c Neg grad_a
+output c

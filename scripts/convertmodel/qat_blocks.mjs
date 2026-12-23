@@ -43,9 +43,9 @@
 import { fields, decode } from "./macs.mjs";
 
 // onnxsim.graph_grad.SUPPORTED_OPS -- the op types build_backward has a
-// gradient rule for, and therefore the only ops a block may contain. It tracks
-// graph_grad.py's _RULES table and graph_grad.cpp's Rules(), which are the same
-// table on both sides. A span containing anything else is a gap between blocks
+// gradient for, and therefore the only ops a block may contain. It tracks
+// graph_grad.py's SUPPORTED_OPS and graph_grad.cpp's SupportedOps(): what the
+// proved autograd differentiates, listed on both sides. A span containing anything else is a gap between blocks
 // rather than a failed model, which is what makes whole-model discovery usable
 // at all.
 //
@@ -63,15 +63,23 @@ export const DIFFERENTIABLE_OPS = new Set([
   "Clip",
   "Concat",
   "Conv",
+  "DepthToSpace",
+  "DequantizeLinear",
   "Div",
+  "Dropout",
+  "Elu",
   "Erf",
   "Exp",
   "Expand",
+  "Flatten",
   "Gather",
   "Gemm",
+  "GlobalAveragePool",
   "Identity",
   "InstanceNormalization",
+  "IsNaN",
   "LayerNormalization",
+  "LeakyRelu",
   "Log",
   "LogSoftmax",
   "MatMul",
@@ -80,7 +88,10 @@ export const DIFFERENTIABLE_OPS = new Set([
   "Min",
   "Mul",
   "Neg",
+  "PRelu",
   "Pad",
+  "QuantizeLinear",
+  "Reciprocal",
   "ReduceMax",
   "ReduceMean",
   "ReduceMin",
@@ -90,6 +101,8 @@ export const DIFFERENTIABLE_OPS = new Set([
   "Sigmoid",
   "Slice",
   "Softmax",
+  "Softplus",
+  "Split",
   "Sqrt",
   "Squeeze",
   "Sub",

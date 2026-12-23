@@ -1,0 +1,10 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 2 3
+tensor Y 3 5
+tensor pads 4
+ints pads 4 1 0 0 2
+onnx Pad 1 2 Y X pads mode=s:constant
+output Y
+emit dY
+want X

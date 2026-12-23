@@ -1,0 +1,24 @@
+seed d_seed 3
+shape sq 3
+shape d 3
+shape n 3
+shape e 3
+shape s 3
+shape r 3
+shape i 3
+shape o 3
+node d_0 Sign r
+node d_1 Mul d_seed d_0
+node d_2 Mul d_seed s
+node d_3 Mul d_2 s
+node d_4 Sub d_2 d_3
+node d_5 Mul d_4 e
+node d_6 Neg d_5
+node d_7 Neg d_6
+node d_8 Mul d_6 x
+node d_9 Add d_1 d_8
+node d_10 Mul d_6 x
+node d_11 Add d_9 d_10
+grad x d_11
+grad y d_7
+exit 0

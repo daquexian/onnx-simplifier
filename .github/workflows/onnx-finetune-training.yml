@@ -98,10 +98,9 @@ jobs:
           pip install nanobind onnx numpy onnxruntime pytest
       - name: Build and install onnxsim (ONNXSIM_BUILTIN_ORT=OFF -- see AGENTS.md)
         run: pip install -e . --no-build-isolation
-      - name: pytest the Log VJP rule, its Python<->C++ parity, and the step-graph generator
+      - name: pytest the gradients and the step-graph generator
         run: |
-          pytest tests/test_graph_grad.py tests/test_graph_grad_registry.py \
-            tests/test_graph_grad_templates.py tests/test_qat_parity.py \
+          pytest tests/test_graph_grad.py tests/test_graph_grad_registry.py tests/test_proved_grad.py \
             tools/onnx-finetune/tests/test_distillation_graph_grad.py -v
       - name: Download a plain prebuilt onnxruntime release (no build at all)
         run: |

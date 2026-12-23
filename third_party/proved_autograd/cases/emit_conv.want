@@ -1,0 +1,85 @@
+init grad_e0 i64 4| 1 3 1 1
+node Reshape grad_h24 m grad_e0|
+init grad_e1 i64 3| 1 2 25
+node Reshape grad_h3 x grad_e1|
+init grad_e2 i64 81| 0 0 0 0 6 8 0 16 18 0 0 0 5 7 9 15 17 19 0 0 0 6 8 0 16 18 0 0 1 3 0 11 13 0 21 23 0 2 4 10 12 14 20 22 24 1 3 0 11 13 0 21 23 0 0 6 8 0 16 18 0 0 0 5 7 9 15 17 19 0 0 0 6 8 0 16 18 0 0 0 0
+node Gather grad_e3 grad_h3 grad_e2|axis=-1
+init grad_e4 f32 81| 0 0 0 0 1 1 0 1 1 0 0 0 1 1 1 1 1 1 0 0 0 1 1 0 1 1 0 0 1 1 0 1 1 0 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 0 1 1 0 0 1 1 0 1 1 0 0 0 1 1 1 1 1 1 0 0 0 1 1 0 1 1 0 0 0 0
+node Mul grad_h4 grad_e3 grad_e4|
+init grad_e5 i64 4| 1 1 18 9
+node Reshape grad_h5 grad_h4 grad_e5|
+init grad_e6 i64 3| 1 3 18
+node Reshape grad_h6 w grad_e6|
+init grad_h17 f32 | recip:4
+init grad_e7 i64 4| 1 1 1 1
+node Reshape grad_e8 grad_h17 grad_e7|
+init grad_e9 ones 1,3,1,4
+node Mul grad_h18 grad_e8 grad_e9|
+init grad_e10 i64 3| 1 3 4
+node Reshape grad_h21 a grad_e10|
+init grad_e11 i64 4| 0 1 2 3
+node Gather grad_h22 grad_h21 grad_e11|axis=-1
+init grad_e12 i64 4| 1 3 4 1
+node Reshape grad_h23 grad_h22 grad_e12|
+init grad_e13 i64 4| 1 3 1 1
+node Reshape grad_0 dY grad_e13|
+init grad_e14 i64 4| 1 3 1 1
+node Reshape grad_1 grad_0 grad_e14|
+node Less grad_e15 grad_h23 grad_h24|
+node Cast grad_e16 grad_e15|to=1
+init grad_e17 f32 | float:1
+node Sub grad_e18 grad_e17 grad_e16|
+init grad_e19 i64 1| 2
+node ReduceSum grad_e20 grad_e18 grad_e19|keepdims=1
+node Div grad_2 grad_e18 grad_e20|
+init grad_e21 ones 1,1,4,1
+node Mul grad_3 grad_1 grad_e21|
+node Mul grad_4 grad_3 grad_2|
+init grad_e22 i64 3| 1 3 4
+node Reshape grad_5 grad_4 grad_e22|
+init grad_e23 i64 4,1| 0 1 2 3
+node Gather grad_e24 grad_5 grad_e23|axis=-1
+init grad_e25 i64 1| -1
+node ReduceSum grad_6 grad_e24 grad_e25|keepdims=0
+init grad_e26 i64 4| 1 3 2 2
+node Reshape grad_7 grad_6 grad_e26|
+init grad_e27 i64 4| 1 3 1 4
+node Reshape grad_8 grad_7 grad_e27|
+node Mul grad_9 grad_8 grad_h18|
+init grad_e28 ones 1,1,4,1
+node Mul grad_12 grad_9 grad_e28|
+init grad_e29 i64 3| 1 3 16
+node Reshape grad_13 grad_12 grad_e29|
+init grad_e30 i64 9,4| 0 0 0 0 1 4 0 0 5 0 0 0 2 8 0 0 3 6 9 12 7 13 0 0 10 0 0 0 11 14 0 0 15 0 0 0
+node Gather grad_e31 grad_13 grad_e30|axis=-1
+init grad_e32 f32 9,4| 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0
+node Mul grad_e33 grad_e31 grad_e32|
+init grad_e34 i64 1| -1
+node ReduceSum grad_14 grad_e33 grad_e34|keepdims=0
+init grad_e35 i64 4| 1 3 3 3
+node Reshape grad_15 grad_14 grad_e35|
+init grad_e36 i64 4| 1 1 3 9
+node Reshape grad_18 grad_15 grad_e36|
+node Transpose grad_19 grad_h5|perm=0,1,3,2
+node MatMul grad_20 grad_18 grad_19|
+node Transpose grad_21 grad_h6|perm=0,2,1
+node MatMul grad_22 grad_21 grad_18|
+init grad_e37 i64 1| 0
+node ReduceSum grad_e38 grad_20 grad_e37|keepdims=1
+init grad_e39 i64 3| 1 3 18
+node Reshape grad_23 grad_e38 grad_e39|
+init grad_e40 i64 4| 3 2 3 3
+node Reshape grad_24 grad_23 grad_e40|
+init grad_e41 i64 3| 1 2 81
+node Reshape grad_25 grad_22 grad_e41|
+init grad_e42 i64 25,4| 36 0 0 0 28 45 0 0 37 0 0 0 29 46 0 0 38 0 0 0 12 63 0 0 4 21 55 72 13 64 0 0 5 22 56 73 14 65 0 0 39 0 0 0 31 48 0 0 40 0 0 0 32 49 0 0 41 0 0 0 15 66 0 0 7 24 58 75 16 67 0 0 8 25 59 76 17 68 0 0 42 0 0 0 34 51 0 0 43 0 0 0 35 52 0 0 44 0 0 0
+node Gather grad_e43 grad_25 grad_e42|axis=-1
+init grad_e44 f32 25,4| 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0 1 1 0 0 1 0 0 0
+node Mul grad_e45 grad_e43 grad_e44|
+init grad_e46 i64 1| -1
+node ReduceSum grad_26 grad_e45 grad_e46|keepdims=0
+init grad_e47 i64 4| 1 2 5 5
+node Reshape grad_27 grad_26 grad_e47|
+grad x grad_27
+grad w grad_24
+exit 0

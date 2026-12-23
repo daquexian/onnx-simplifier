@@ -1786,9 +1786,7 @@ std::vector<LoraBlock> DiscoverLoraBlocks(
 // SliceBlock's reachability rule, or a future caller's own hand-assembled
 // `nodes`, ever make it live. Because that means it has no coverage
 // through this header's own public entry points, LoraFoldForTesting below
-// exposes it directly for lora_entry_test.cpp -- exactly the reason
-// graph_grad.h exposes BuildBackwardWithTemplatedRules for
-// graph_grad_templates_test.cpp.
+// exposes it directly for lora_entry_test.cpp.
 LoraStepPlan BuildLoraStepGraph(const onnx::ModelProto& injected_model,
                                 const LoraAdapter& adapter,
                                 const std::string& block_input_name,

@@ -1,0 +1,2 @@
+onnx_autograd: no gradient rule for Softmax with 1 operands
+exit 1

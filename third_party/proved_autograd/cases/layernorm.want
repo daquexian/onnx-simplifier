@@ -1,0 +1,56 @@
+seed grad_seed 2 3 4
+shape n 2 3 4
+shape s 2 3 4
+sumto grad_h3 x 0 2 3 1 / 2 3 4
+const grad_h4 recip:4
+expand grad_h5 grad_h4 3 / 2 3 1
+node grad_h6 Mul grad_h3 grad_h5
+expand grad_h7 grad_h6 0 2 3 1 / 2 3 4
+node grad_h8 Sub x grad_h7
+node grad_h9 Mul grad_h8 grad_h8
+sumto grad_h10 grad_h9 0 2 3 1 / 2 3 4
+const grad_h11 recip:4
+expand grad_h12 grad_h11 3 / 2 3 1
+node grad_h13 Mul grad_h10 grad_h12
+const grad_h14 float:1e-05
+expand grad_h15 grad_h14 3 / 2 3 1
+node grad_h16 Add grad_h13 grad_h15
+node grad_h17 Sqrt grad_h16
+expand grad_h18 grad_h17 0 2 3 1 / 2 3 4
+node grad_h19 Div grad_h8 grad_h18
+expand grad_h20 scale 2 4 / 2 3 4
+node grad_0 Mul grad_seed s
+sumto grad_1 grad_0 0 2 3 1 / 2 3 4
+expand grad_2 grad_1 0 2 3 1 / 2 3 4
+node grad_3 Sub grad_seed grad_2
+node grad_4 Mul s grad_3
+sumto grad_5 grad_4 2 4 / 4
+node grad_6 Mul grad_4 grad_h20
+node grad_7 Mul grad_4 grad_h19
+sumto grad_8 grad_7 2 4 / 4
+node grad_9 Div grad_6 grad_h18
+node grad_10 Mul grad_9 grad_h19
+node grad_11 Neg grad_10
+sumto grad_12 grad_11 0 2 3 1 / 2 3 4
+node grad_13 Add grad_h17 grad_h17
+node grad_14 Div grad_12 grad_13
+sumto grad_15 grad_14 3 /
+node grad_16 Mul grad_14 grad_h12
+node grad_17 Mul grad_14 grad_h10
+sumto grad_18 grad_17 3 /
+expand grad_19 grad_16 0 2 3 1 / 2 3 4
+node grad_20 Mul grad_19 grad_h8
+node grad_21 Add grad_9 grad_20
+node grad_22 Mul grad_19 grad_h8
+node grad_23 Add grad_21 grad_22
+node grad_24 Neg grad_23
+sumto grad_25 grad_24 0 2 3 1 / 2 3 4
+node grad_26 Mul grad_25 grad_h5
+node grad_27 Mul grad_25 grad_h3
+sumto grad_28 grad_27 3 /
+expand grad_29 grad_26 0 2 3 1 / 2 3 4
+node grad_30 Add grad_23 grad_29
+grad x grad_30
+grad scale grad_8
+grad bias grad_5
+exit 0

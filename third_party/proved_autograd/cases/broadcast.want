@@ -1,0 +1,12 @@
+seed grad_seed 2 3
+shape y 2 3
+shape z 2 3
+expand grad_h5 s 0 2 1 / 2 3
+node grad_0 Mul grad_seed grad_h5
+node grad_1 Mul grad_seed y
+sumto grad_2 grad_1 0 2 1 / 2 3
+sumto grad_3 grad_0 1 3 / 3
+grad x grad_0
+grad b grad_3
+grad s grad_2
+exit 0

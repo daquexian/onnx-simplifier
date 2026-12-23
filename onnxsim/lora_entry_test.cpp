@@ -310,7 +310,7 @@ onnx::ModelProto Conv3x3Model() {
   return model;
 }
 
-// X -> Elu(X) -> X2 -> MatMul(X2, W) -> Y. Elu has no graph_grad rule, so a
+// X -> Sin(X) -> X2 -> MatMul(X2, W) -> Y. Sin has no graph_grad rule, so a
 // block spanning it is refused by RefuseUnsupported once folding leaves it
 // in place (it reads a genuine external, X, so it is never foldable).
 onnx::ModelProto UndifferentiableModel() {
@@ -319,7 +319,7 @@ onnx::ModelProto UndifferentiableModel() {
   graph->set_name("undiff");
   AddBatchedInput(graph, "X", kK);
   AddOutput(graph, "Y", kN);
-  *graph->add_node() = MakeNode("Elu", {"X"}, {"X2"});
+  *graph->add_node() = MakeNode("Sin", {"X"}, {"X2"});
   *graph->add_node() = MakeNode("MatMul", {"X2", "W"}, {"Y"});
   *graph->add_initializer() = FloatTensor("W", {kK, kN}, FloatWeight());
   Finish(&model);
@@ -622,18 +622,18 @@ onnx::ModelProto TwoMatMulChainModel() {
   return model;
 }
 
-// X -> MatMul(X, W1) -> H -> Elu(H) -> R -> MatMul(R, W2) -> Y. Elu has no
+// X -> MatMul(X, W1) -> H -> Sin(H) -> R -> MatMul(R, W2) -> Y. Sin has no
 // graph_grad rule (see UndifferentiableModel above), so a candidate span
 // crossing it is a hard gap even though both MatMuls on either side are
 // individually differentiable.
-onnx::ModelProto MatMulEluMatMulModel() {
+onnx::ModelProto MatMulSinMatMulModel() {
   onnx::ModelProto model;
   onnx::GraphProto* graph = model.mutable_graph();
   graph->set_name("matmul_elu_matmul");
   AddBatchedInput(graph, "X", kK);
   AddOutput(graph, "Y", kN);
   *graph->add_node() = MakeNode("MatMul", {"X", "W1"}, {"H"});
-  *graph->add_node() = MakeNode("Elu", {"H"}, {"R"});
+  *graph->add_node() = MakeNode("Sin", {"H"}, {"R"});
   *graph->add_node() = MakeNode("MatMul", {"R", "W2"}, {"Y"});
   *graph->add_initializer() =
       FloatTensor("W1", {kK, kK}, std::vector<float>(kK * kK, 0.1f));
@@ -713,15 +713,15 @@ void MaxTargetsPerBlockOneGivesOneBlockPerAdapterTarget() {
 }
 
 void AnUnsupportedOpSplitsWhatWouldOtherwiseBeOneBlockIntoTwo() {
-  const onnx::ModelProto model = MatMulEluMatMulModel();
+  const onnx::ModelProto model = MatMulSinMatMulModel();
   const LoraAdapter adapter = AdapterFor({"H", "Y"});
 
   // max_targets_per_block=2 merges H and Y into one block on a chain with no
-  // gap (the previous test) -- here Elu (no graph_grad rule) forces a split
+  // gap (the previous test) -- here Sin (no graph_grad rule) forces a split
   // regardless of max_targets_per_block, and nothing spans it.
   const std::vector<LoraBlock> blocks = DiscoverLoraBlocks(model, adapter, 2);
   CheckEqual(static_cast<int64_t>(blocks.size()), 2,
-             "the unsupported Elu splits the chain into two blocks");
+             "the unsupported Sin splits the chain into two blocks");
   if (blocks.size() == 2) {
     CheckEqual(blocks[0].input_name, "X", "the first block's input");
     CheckEqual(blocks[0].output_name, "H",
@@ -732,7 +732,7 @@ void AnUnsupportedOpSplitsWhatWouldOtherwiseBeOneBlockIntoTwo() {
   }
   for (const LoraBlock& block : blocks) {
     for (const std::string& op : block.op_types) {
-      Check(op != "Elu", "no block contains the unsupported Elu");
+      Check(op != "Sin", "no block contains the unsupported Sin");
     }
   }
 }
@@ -927,7 +927,7 @@ void ABlockContainingAnUndifferentiableOpIsRefusedByOpType() {
       [&]() {
         BuildLoraStepGraph(injected.model, injected.adapter, "X", "Y", 4);
       },
-      "Elu", "an Elu in the block is refused by name");
+      "Sin", "a Sin in the block is refused by name");
 }
 
 void AnAdapterWithNoTargetsIsRefused() {

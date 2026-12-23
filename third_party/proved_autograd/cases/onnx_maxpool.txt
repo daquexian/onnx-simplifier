@@ -1,0 +1,8 @@
+prefix proved_1_
+fresh pvin_1_
+tensor A 1 2 5 5
+tensor Y 1 2 2 2
+onnx MaxPool 1 1 Y A
+output Y
+emit dY
+want A

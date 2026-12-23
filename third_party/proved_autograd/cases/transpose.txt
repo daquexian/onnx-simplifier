@@ -1,0 +1,6 @@
+# a 2x3 matrix against itself transposed: a · aᵀ
+input a 2 3
+input unused 5
+node t Transpose a
+node p MatMul a t
+output p

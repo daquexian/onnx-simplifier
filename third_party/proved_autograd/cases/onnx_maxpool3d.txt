@@ -1,0 +1,8 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor A 1 1 4 4 4
+tensor Y 1 1 2 2 2
+onnx MaxPool 1 1 Y A kernel_shape=is:2,2,2 strides=is:2,2,2
+output Y
+emit dY
+want A

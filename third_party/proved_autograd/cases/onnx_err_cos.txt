@@ -1,0 +1,8 @@
+prefix bw_proved_1_
+fresh bw_pvin_1_
+tensor X 2 3
+tensor Y 2 3
+onnx Cos 1 1 Y X
+output Y
+emit dY
+want X

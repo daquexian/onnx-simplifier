@@ -1,0 +1,3 @@
+input a 2 3
+node c Softmax a
+output c

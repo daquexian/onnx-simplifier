@@ -1,31 +1,18 @@
 # `graph_grad` op index
 
-`onnxsim/graph_grad.py` (and its C++ mirror, `onnxsim/graph_grad.cpp`) has
-grown too large to read top to bottom the way, say, tinygrad's own autodiff
-(`tinygrad/function.py`, forward and backward colocated per primitive op in
-one small file) can be. This is the compensating index: every op the module
-differentiates, its VJP in one line, and the rule's name in each language --
-grep for that name rather than trusting a line number here, since line
-numbers rot the moment a rule above it grows or shrinks and nothing enforces
-them, while a `def`/function name is exactly what changed the least across
-the onnxscript-templating migration (see "Templated rules" below).
+> **The rules named below are gone, in Python and in C++.** Neither
+> `onnxsim/graph_grad.py` nor `onnxsim/graph_grad.cpp` holds a rule per op any
+> more: both hand the slice to the machine-checked implementation and write
+> down its answer (`docs/proved-grad.md`), for every op in this index. The
+> formulas here still describe the gradient of each op; the "Python" and "C++"
+> columns are the names the hand-written rules had, kept for reading the
+> history.
 
 `tests/test_graph_grad_op_index.py` checks the "ONNX op" column against
 `graph_grad.supported_ops()` on every test run, so this table can go stale in
 its *content* (a formula going out of sync with the code) but not in its
 *coverage* (an op present in one and missing from the other) without a test
 failing.
-
-## Templated rules
-
-A rule marked **templated** is authored once in `onnxscript`
-(`scripts/codegen/generate_grad_templates.py`), compiled to a checked-in ONNX
-`FunctionProto` (`onnxsim/graph_grad_templates_gen.{py,h}`), and instantiated
-identically from both languages via a call node + inlining, instead of being
-hand-transcribed twice -- see `graph_grad.py`'s own "Templated rules" section
-comment for the full rationale (the dvar-derivation bug it exists to
-prevent) and for exactly why `Sub` and `Relu` are the two rules that look
-templatable but deliberately are not.
 
 ## `_RULES` -- single-output, single-`g` rules
 
@@ -108,6 +95,8 @@ once ported to C++; the only reason they live here is the missing mirror
 
 | ONNX op | VJP | Python rule |
 |---|---|---|
+| `Flatten` | `g` reshaped back to the input's own shape (a `Reshape` to two axes) | proved only |
+| `Reciprocal` | `dx = -g · y²` | proved only |
 | `DequantizeLinear` | straight-through: `dx = g` (paired with `QuantizeLinear` below) | `_grad_dequantize_linear` |
 | `DepthToSpace` | reshape-transpose-reshape, the exact inverse of the op's own decomposition -- for `nn.PixelShuffle` exports | `_grad_depth_to_space` |
 | `Elu` | `g` for `x >= 0`, otherwise `g * (y + alpha)` using the forward output; `alpha` defaults to 1 | `_grad_elu` |
@@ -136,3 +125,8 @@ already eliminated by `onnxsim.onnx_simplifier.simplify()`'s own
 specifically paired with constant folding for this -- before `graph_grad`
 ever needs to see it. The refusal message says as much when the unsupported
 op is one of these three.
+
+## Proved rules
+
+A subset of these ops also has a machine-checked implementation, used
+through `onnxsim.proved_grad`: see [proved-grad.md](proved-grad.md).

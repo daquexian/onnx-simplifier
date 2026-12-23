@@ -1,0 +1,2 @@
+onnx_autograd: refused: the weight of Conv does not fit its input and group count
+exit 1

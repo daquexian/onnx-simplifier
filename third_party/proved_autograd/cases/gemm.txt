@@ -1,0 +1,7 @@
+# a linear layer the way exporters write it: y = x · wᵀ + b
+input x 4 3
+input w 5 3
+input b 5
+node y Gemm:tB x w b
+node r Relu y
+output r

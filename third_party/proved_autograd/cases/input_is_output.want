@@ -1,0 +1,4 @@
+seed grad_seed 4 4
+shape b 4 4
+grad a grad_seed
+exit 0

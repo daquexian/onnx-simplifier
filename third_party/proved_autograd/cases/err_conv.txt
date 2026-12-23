@@ -1,0 +1,4 @@
+input x 1 2 5 5
+input w 3 4 3 3
+node c Conv:3,3,1,1,1,1,0,0,0,0 x w
+output c

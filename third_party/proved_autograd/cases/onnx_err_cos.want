@@ -1,0 +1,2 @@
+onnx_autograd: no proved gradient rule for ai.onnx::Cos
+exit 1

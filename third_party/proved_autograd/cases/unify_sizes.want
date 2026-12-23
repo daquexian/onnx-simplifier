@@ -1,0 +1,12 @@
+assume N M
+assume K 5
+node Transpose g_0 V|perm=1,0
+node MatMul g_1 dY g_0|
+node Transpose g_4 W|perm=1,0
+node MatMul g_5 g_1 g_4|
+node Transpose g_6 C|perm=1,0
+node MatMul g_7 g_6 g_1|
+grad A g_5
+grad B g_5
+grad W g_7
+exit 0

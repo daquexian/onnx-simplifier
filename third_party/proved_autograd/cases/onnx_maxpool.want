@@ -1,0 +1,2 @@
+onnx_autograd: MaxPool without kernel_shape
+exit 1

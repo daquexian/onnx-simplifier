@@ -1,0 +1,15 @@
+assume u2 4
+assume u1 u3
+assume 4 u5
+assume u1 u4
+assume 4 u6
+node Transpose g_0 W|perm=1,0
+node MatMul g_1 dY g_0|
+node Transpose g_2 T|perm=1,0
+node MatMul g_3 g_2 dY|
+node Mul g_4 g_1 C|
+node Mul g_5 g_1 S|
+grad A g_4
+grad C g_5
+grad W g_3
+exit 0

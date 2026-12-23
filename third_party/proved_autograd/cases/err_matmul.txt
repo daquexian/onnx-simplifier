@@ -1,0 +1,4 @@
+input a 2 3
+input b 4 5
+node c MatMul a b
+output c

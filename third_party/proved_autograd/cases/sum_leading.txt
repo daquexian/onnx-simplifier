@@ -1,0 +1,8 @@
+# the mean-free part of a batch: x - (sum over the batch axis), and an explicit Expand
+input x 4 3
+input v 3
+node t SumTo:3 x
+node d Sub x t
+node e Expand:4,3 v
+node o Mul d e
+output o
