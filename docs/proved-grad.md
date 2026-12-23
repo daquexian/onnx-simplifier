@@ -263,25 +263,41 @@ permutations, slices, gathers and reshapes under one. This is more than the
 hand-written rules do with a `str` dimension: they refuse a `ReduceMean` over
 one, and fail on a `Reshape`.
 
+## Rules registered by the caller
+
+`graph_grad.register_gradient` gives an op a rule of the caller's. The slice
+is cut at the nodes that have one (`proved_grad.build_backward_with_rules`):
+the proved implementation differentiates what lies between, with each cut
+node's output as one more input, and a cut node's rule turns the gradient of
+its output into gradients of its operands, which are seeds like the caller's
+own. The cut nodes are taken last to first, so each one's gradient is
+complete when its rule runs. The proof covers the parts between; a rule of
+the caller's is the caller's. Each cut differentiates the rest of the slice
+again, so the cost grows with their number.
+
 ## Why the hand-written rules are still there
 
-They cannot be deleted yet. What still runs on them:
+Nothing in this repository's tests needs them any more when the library is
+there: the builtin ops, symbolic sizes and registered rules all run on the
+proved implementation, and what it refuses (an invalid `Conv`, a `ceil_mode`
+pool, a `Max` of three operands) the hand-written rules refuse too. They are
+still in the tree, and still what runs, in these places:
 
-- **Custom rules.** A slice with an op registered through
-  `register_gradient` runs on the hand-written engine, whose interface those
-  rules are written against. Apart from that, nothing in this repository's
-  tests still needs the fallback: what the proved implementation refuses
-  there (an invalid `Conv`, a `ceil_mode` pool, a `Max` of three operands)
-  the hand-written rules refuse too. `Cast` between float types, `Gather`
-  with indices only known at run time (as a one-hot matrix product, the way
-  the hand-written rule does it) and windows over three spatial axes are
-  written out in instructions the proof covers.
+- **`build_backward(..., rules=...)`**, a whole rule table of the caller's.
+  `pocketrl` uses it for a `Pow` rule and for casts whose source type it
+  knows; `tests/test_graph_grad_templates.py` uses it to compare two
+  hand-written variants.
+- **The fallback itself**: a slice the proved implementation refuses, or a
+  library that does not load, still goes to the hand-written rules (or to
+  their C++ port, which the Python rules delegate to when the extension has
+  it).
 - **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the
   same rules in C++, behind the C++ API, the LoRA entry and the browser
   build, with parity tests that pin the Python rules to them byte for byte.
   Nothing proved reaches them: the bridge is Python.
-- **macOS and Windows** ship the library but it has not run there yet; until
-  it has, the fallback is what makes that safe.
+- **macOS and Windows** build the library, but it has not run there yet.
 
-Removing them means deciding each of these: custom rules reimplemented on
-the proved engine, and the bridge ported to C++ (or the C++ gradient engine dropped).
+Removing them is now three steps: `rules=` callers moved to registered
+rules, the Python rules and their tests deleted (and `build_backward` made to
+raise where it fell back), and the bridge ported to C++ so that the C++
+engine can go too.

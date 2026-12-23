@@ -3506,14 +3506,25 @@ def build_backward(
             relationship :func:`torch.autograd.Function.backward` has to a
             custom torch op.
     """
-    if rules is None and not any(node.op_type in _CUSTOM_RULES for node in nodes):
-        # The machine-checked implementation first, where it is configured
-        # (ONNXSIM_PROVED_AUTOGRAD) and covers the slice: see
-        # onnxsim.proved_grad and docs/proved-grad.md. A registered custom
-        # rule is the caller's own override and keeps the slice here.
+    if rules is None:
+        # The machine-checked implementation (onnxsim.proved_grad,
+        # docs/proved-grad.md). A rule registered with register_gradient is
+        # the caller's own: the slice is cut at the ops that have one, and the
+        # proved implementation differentiates what lies between.
         from onnxsim import proved_grad
 
-        proved = proved_grad.try_build_backward(b, nodes, shapes, grad_outputs, targets)
+        custom = {
+            node.op_type: _CUSTOM_RULES[node.op_type]
+            for node in nodes
+            if node.op_type in _CUSTOM_RULES
+        }
+        ctx = None
+        if custom:
+            ctx = _Backward(b, shapes)
+            ctx.add_constants(nodes)
+        proved = proved_grad.try_build_backward(
+            b, nodes, shapes, grad_outputs, targets, custom, ctx
+        )
         if proved is not None:
             return proved
     if rules is None:

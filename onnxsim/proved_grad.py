@@ -1312,6 +1312,83 @@ def build_backward_proved(
     return result
 
 
+def build_backward_with_rules(
+    b: qat_graph.GraphBuilder,
+    nodes: Sequence[onnx.NodeProto],
+    shapes: Dict[str, Sequence[Union[int, str]]],
+    grad_outputs: Dict[str, str],
+    targets: Sequence[str],
+    rules: Dict[str, object],
+    ctx: object,
+    library: Optional[str] = None,
+) -> Dict[str, str]:
+    """:func:`build_backward_proved` for a slice in which some ops have a
+    rule of the caller's (``rules``: op type to a ``graph_grad.Rule``, called
+    with ``ctx``).
+
+    The slice is cut at those nodes. What is left is differentiated by the
+    proved implementation, with each cut node's output as one more input; a
+    cut node's own rule turns the gradient of its output into gradients of
+    its operands, which are seeds like the caller's. Going through the cut
+    nodes last to first, the gradient of each one's output is complete when
+    its rule is called: everything after it has been accounted for, by the
+    proved part directly or by the seeds later rules left on the way.
+
+    The proof covers the parts between the caller's rules, not those rules.
+    Each cut differentiates what is left of the slice again, so the cost grows
+    with their number.
+    """
+    cut = [n for n in nodes if n.domain in ("", "ai.onnx") and n.op_type in rules]
+    plain = [n for n in nodes if not any(n is c for c in cut)]
+    seeds: Dict[str, List[str]] = {t: [seed] for t, seed in grad_outputs.items()}
+
+    def pull(wanted: Sequence[str]) -> Dict[str, Optional[str]]:
+        sums = {}
+        for name, parts in seeds.items():
+            total = parts[0]
+            for part in parts[1:]:
+                total = b.op("Add", [total, part], "proved_sum")
+            seeds[name] = [total]
+            sums[name] = total
+        found: Dict[str, Optional[str]] = {}
+        for name in wanted:
+            try:
+                found[name] = build_backward_proved(
+                    b, plain, shapes, sums, [name], library
+                )[name]
+            except UnsupportedOpError:
+                raise
+            except ValueError:
+                found[name] = None  # no seed reaches it
+        return found
+
+    for node in reversed(cut):
+        if len(node.output) != 1:
+            raise UnsupportedOpError(
+                f"{node.op_type} has {len(node.output)} outputs; a rule of the caller's is for one"
+            )
+        gradient = pull([node.output[0]])[node.output[0]]
+        if gradient is None:
+            continue
+        contributions = rules[node.op_type](ctx, node, gradient)
+        if len(contributions) != len(node.input):
+            raise AssertionError(
+                f"the {node.op_type} rule returned {len(contributions)} gradients "
+                f"for {len(node.input)} inputs"
+            )
+        for name, contribution in zip(node.input, contributions):
+            if name and contribution is not None:
+                seeds.setdefault(name, []).append(contribution)
+    result = pull(targets)
+    for target in targets:
+        if result[target] is None:
+            raise ValueError(
+                f"target {target!r} is not reachable from "
+                f"{sorted(grad_outputs)} through the slice"
+            )
+    return result
+
+
 class _Constants:
     """What the translation reads of a builder: its prefix and its constants,
     here with the Constant nodes of the slice added."""
@@ -2013,8 +2090,15 @@ def try_build_backward(
     shapes: Dict[str, Sequence[Union[int, str]]],
     grad_outputs: Dict[str, str],
     targets: Sequence[str],
+    rules: Optional[Dict[str, object]] = None,
+    ctx: object = None,
 ) -> Optional[Dict[str, str]]:
     """What :func:`onnxsim.graph_grad.build_backward` asks first.
+
+    ``rules`` are the caller's own rules for ops of the slice (those
+    registered with ``graph_grad.register_gradient``): the slice is cut at
+    them (:func:`build_backward_with_rules`). A refusal is then raised, not
+    returned: the rules have written to ``b`` by the time it is known.
 
     Where the proved implementation is not in use (:func:`enabled`) this
     returns ``None`` and nothing changes. Otherwise the slice goes to it; a slice
@@ -2033,6 +2117,13 @@ def try_build_backward(
     if not enabled():
         return None
     try:
+        if rules:
+            _load(None)
+            result = build_backward_with_rules(
+                b, nodes, shapes, grad_outputs, targets, rules, ctx
+            )
+            engine_counts["proved"] += 1
+            return result
         result = build_backward_proved(b, nodes, shapes, grad_outputs, targets)
     except ProvedAutogradUnavailable as error:
         strict = os.environ.get(ENV_STRICT, "0") not in ("", "0")
