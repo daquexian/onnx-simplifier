@@ -40,7 +40,7 @@ permissions:
 env:
   # The nfcxx commit lean/Autograd is taken from. Bump it together with
   # onnxsim/proved_grad.py when the library's text format changes.
-  NFCXX_REF: 22b9db3e3fc0288033b8cbb8a8407c602585e02e
+  NFCXX_REF: 8ec51df711c074dfce01b0a54e54ae7e7de9ee7c
 
 jobs:
   library:

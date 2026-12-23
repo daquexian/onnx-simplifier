@@ -48,7 +48,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     env:
       # Keep in step with .github/workflows/proved-grad.yml and onnxsim/proved_grad.py's text format.
-      NFCXX_REF: 22b9db3e3fc0288033b8cbb8a8407c602585e02e
+      NFCXX_REF: 8ec51df711c074dfce01b0a54e54ae7e7de9ee7c
     steps:
       - uses: actions/checkout@v7
         with:

@@ -215,8 +215,44 @@ Two things stand out. The normalizations cost time: the proved gradient of a
 from the forward node, which shows in the transformer row. And the index
 tables of a convolution cost size: one entry per kernel position per output
 position, twice, so the step graph grows with the feature map -- 5x in the
-last row, and proportionally more for larger images. Building the larger CNN
-took 1.9 s against 0.3 s.
+last row, and proportionally more for larger images.
 
-The hand-written rules are still there, for the slices the proof does not
-cover and for the platforms without the library.
+Building the gradient is linear in the size of the graph. `build_backward` on
+a chain of elementwise nodes with broadcasts and skip connections:
+
+| nodes | proved | hand-written |
+| --- | --- | --- |
+| 2000 | 0.05 s | 0.02 s |
+| 8000 | 0.25 s | 0.08 s |
+| 40000 | 1.57 s | 0.49 s |
+
+and the larger CNN above builds in 0.31 s against 0.25 s. (Before the library
+kept its tables in arrays these were quadratic: 19 s for the 8000 nodes, 1.9 s
+for that CNN.)
+
+## Why the hand-written rules are still there
+
+They cannot be deleted yet. What still runs on them:
+
+- **Slices the proved implementation refuses.** In this repository's own
+  tests 60 of 645 calls fall back. Leaving aside the ones both
+  implementations reject, the reasons are: a symbolic dimension anywhere in
+  the slice (the proof is about fixed shapes, and the index tables need
+  numbers); three spatial axes in `Conv` and the pools; `Cast` between float
+  types; `Max`/`Min` of more than two operands; `ceil_mode`, `auto_pad`;
+  `Gather` indices or reduction axes that are not constants; and any slice
+  with an op registered through `register_gradient`, whose rules are written
+  against the hand-written engine's interface.
+- **Every install without the library.** An sdist or a source checkout builds
+  no library unless nfcxx's sources are at hand (Lean, or the 23 MB generated
+  C); there `build_backward` is the hand-written rules and nothing else.
+- **The C++ engine.** `graph_grad.cpp` and `ported_graph_grad.cpp` are the
+  same rules in C++, behind the C++ API, the LoRA entry and the browser
+  build, with parity tests that pin the Python rules to them byte for byte.
+  Nothing proved reaches them: the bridge is Python.
+- **macOS and Windows** ship the library but it has not run there yet; until
+  it has, the fallback is what makes that safe.
+
+Removing them means deciding each of these: support for symbolic shapes and
+custom rules dropped or reimplemented, the generated C shipped in the sdist,
+and the bridge ported to C++ (or the C++ gradient engine dropped).
