@@ -106,22 +106,22 @@ onnx::ModelProto DeltaModel(const GraphBuilder& b, size_t node_begin,
 }
 
 // Shapes from a model's value_info/input/output, first declaration winning.
-std::map<std::string, Shape> ShapesOf(const onnx::GraphProto& graph) {
-  std::map<std::string, Shape> shapes;
+std::map<std::string, GradShape> ShapesOf(const onnx::GraphProto& graph) {
+  std::map<std::string, GradShape> shapes;
   const auto take = [&](const onnx::ValueInfoProto& vi) {
     if (!vi.type().has_tensor_type() || !vi.type().tensor_type().has_shape()) {
       return;
     }
     if (shapes.count(vi.name()) != 0) return;
-    Shape dims;
+    // A dim_param is a size only known when the graph runs; a dimension with
+    // neither a value nor a name is one too, and a size of its own.
+    GradShape dims;
     for (const auto& d : vi.type().tensor_type().shape().dim()) {
-      if (!d.has_dim_value()) {
-        throw std::invalid_argument(
-            "graph_grad_build_backward: tensor " + Quoted(vi.name()) +
-            " has a symbolic or unknown dimension; only static shapes are "
-            "differentiated here");
+      if (d.has_dim_value()) {
+        dims.push_back({d.dim_value(), ""});
+      } else {
+        dims.push_back({-1, d.has_dim_param() ? d.dim_param() : ""});
       }
-      dims.push_back(d.dim_value());
     }
     shapes.emplace(vi.name(), std::move(dims));
   };
@@ -211,7 +211,7 @@ BackwardFragment GraphGradBackward(
     const onnx::ModelProto& slice,
     const std::vector<std::pair<std::string, std::string>>& grad_outputs,
     const std::vector<std::string>& targets, const std::string& prefix,
-    int64_t counter) {
+    int64_t counter, bool unify) {
   GraphBuilder b(prefix);
   b.ResumeNumbering(counter);
   for (const onnx::TensorProto& t : slice.graph().initializer()) {
@@ -220,13 +220,13 @@ BackwardFragment GraphGradBackward(
   const size_t init_begin = b.initializer().size();
   const std::vector<onnx::NodeProto> nodes(slice.graph().node().begin(),
                                            slice.graph().node().end());
-  const std::map<std::string, Shape> shapes = ShapesOf(slice.graph());
+  const std::map<std::string, GradShape> shapes = ShapesOf(slice.graph());
   std::map<std::string, std::string> seeds;
   for (const auto& entry : grad_outputs) seeds.insert(entry);
 
-  const std::map<std::string, std::string> grads =
-      BuildBackward(b, nodes, shapes, seeds, targets);
   BackwardFragment out;
+  const std::map<std::string, std::string> grads = BuildBackwardSymbolic(
+      b, nodes, shapes, seeds, targets, unify ? &out.assumptions : nullptr);
   out.delta = DeltaModel(b, 0, init_begin);
   for (const std::string& t : targets) {
     out.gradients.emplace_back(t, grads.at(t));
@@ -262,13 +262,17 @@ void RegisterGraphGradPasses() {
             "tensors to return gradients for"),
         OptString("prefix", "", "the builder's name prefix"),
         OptInt("counter", 0, "the builder's name counter before this call"),
+        OptBool("unify", false,
+                "take sizes that must agree and are not known to (two "
+                "dim_params, a dim_param and a number) as equal, and report "
+                "them in info[\"assumptions\"]"),
     };
     p.run = [](const PassArgs& a) {
       BackwardFragment f;
       try {
         f = GraphGradBackward(a.model(0), a.GetStringPairList("grad_outputs"),
                               a.GetStringList("targets"), a.GetString("prefix"),
-                              a.GetInt("counter"));
+                              a.GetInt("counter"), a.GetBool("unify"));
       } catch (const UnsupportedOpError& e) {
         throw std::invalid_argument(std::string(kUnsupportedMarker) + e.what());
       }
@@ -282,6 +286,14 @@ void RegisterGraphGradPasses() {
       r.info.MutableObject()["gradients"] =
           json::Value::Array(std::move(pairs));
       r.info.MutableObject()["counter"] = json::Value::Int(f.counter);
+      std::vector<json::Value> assumed;
+      for (const auto& pair : f.assumptions) {
+        assumed.push_back(
+            json::Value::Array({json::Value::String(pair.first),
+                                json::Value::String(pair.second)}));
+      }
+      r.info.MutableObject()["assumptions"] =
+          json::Value::Array(std::move(assumed));
       return r;
     };
     RegisterPass(std::move(p));

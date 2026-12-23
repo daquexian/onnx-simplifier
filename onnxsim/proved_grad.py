@@ -41,7 +41,7 @@ import ctypes
 import os
 import sys
 import threading
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import onnx
@@ -184,9 +184,19 @@ def build_backward_proved(
     grad_outputs: Dict[str, str],
     targets: Sequence[str],
     library: Optional[str] = None,
+    assumptions: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
     """:func:`onnxsim.graph_grad.build_backward`, with the gradient emitted
     by the proved implementation.
+
+    Two sizes that must agree and are not known to (``N`` against ``M``, a
+    symbol against a number, two dimensions without a name) refuse the slice,
+    unless ``assumptions`` is a list: then they are taken to be equal, and
+    each pair so assumed is appended to it -- ``("N", "M")``, ``("K", "5")``,
+    a dimension without a name as ``"X[1]"``. The gradient graph is right for
+    the runs in which they hold; it is the caller's to accept them. (Two
+    sizes that broadcast at run time because one of them is 1 are not equal:
+    an assumption that they are is then wrong.)
 
     Same contract, on a smaller domain: ``nodes`` is the forward slice in
     topological order, ``shapes`` gives the static shape of the slice's
@@ -221,7 +231,9 @@ def build_backward_proved(
     plans = []
     for output, seed, part, wanted in runs:
         counter += 1
-        plans.append(_plan(b, part, shapes, output, seed, wanted, counter, library))
+        plans.append(
+            _plan(b, part, shapes, output, seed, wanted, counter, library, assumptions)
+        )
     found: Dict[str, List[str]] = {target: [] for target in targets}
     for grads, _ in plans:
         for target, name in grads.items():
@@ -255,6 +267,7 @@ def build_backward_with_rules(
     rules: Dict[str, object],
     ctx: object,
     library: Optional[str] = None,
+    assumptions: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
     """:func:`build_backward_proved` for a slice in which some ops have a
     rule of the caller's (``rules``: op type to a ``graph_grad.Rule``, called
@@ -288,7 +301,7 @@ def build_backward_with_rules(
         for name in wanted:
             try:
                 found[name] = build_backward_proved(
-                    b, plain, shapes, sums, [name], library
+                    b, plain, shapes, sums, [name], library, assumptions
                 )[name]
             except UnsupportedOpError:
                 raise
@@ -388,6 +401,7 @@ def _plan(
     targets: Sequence[str],
     number: int,
     library: Optional[str],
+    assumptions: Optional[List[Tuple[str, str]]] = None,
 ):
     """One run of the library: the gradient of ``output`` (seeded by ``seed``)
     against ``targets``, all inputs of ``nodes``. Returns where each gradient
@@ -404,15 +418,28 @@ def _plan(
     # becomes a symbol of the library's text: the same name is the same size.
     # A dimension without a name is a size of its own.
     symbols: Dict[str, str] = {}
-    unnamed = [0]
+    # What the caller calls each symbol of the text: the name it gave, or
+    # the place of a dimension without one.
+    called: Dict[str, str] = {}
 
-    def normal(d):
+    def normal(d, where):
         if isinstance(d, (int, np.integer)) and d >= 0:
             return int(d)
         if isinstance(d, str) and d:
-            return symbols.setdefault(d, f"s{len(symbols)}")
-        unnamed[0] += 1
-        return f"u{unnamed[0]}"
+            # A product (`2*N`, `N*L`) is one of its factors' symbols.
+            factors = []
+            for factor in d.split("*"):
+                factor = factor.strip()
+                if factor.isdigit():
+                    factors.append(factor)
+                else:
+                    symbol = symbols.setdefault(factor, f"s{len(symbols)}")
+                    called[symbol] = factor
+                    factors.append(symbol)
+            return "*".join(factors)
+        symbol = f"u{len(called) - len(symbols) + 1}"
+        called[symbol] = where
+        return symbol
 
     touched = {output} | set(targets)
     for node in nodes:
@@ -433,7 +460,10 @@ def _plan(
             dims = list(constants[name].dims)
         if dims is not None:
             lines.append(
-                " ".join(["tensor", _token(name)] + [str(normal(d)) for d in dims])
+                " ".join(
+                    ["tensor", _token(name)]
+                    + [str(normal(d, f"{name}[{i}]")) for i, d in enumerate(dims)]
+                )
             )
         tensor = constants.get(name)
         if tensor is not None and tensor.data_type in _INTEGER_TYPES:
@@ -464,6 +494,8 @@ def _plan(
     lines.append(f"output {_token(output)}")
     lines.append(f"emit {_token(seed)}")
     lines.append(" ".join(["want"] + [_token(t) for t in targets]))
+    if assumptions is not None:
+        lines.append("unify")
 
     answer = differentiate_text("\n".join(lines) + "\n", library)
 
@@ -474,6 +506,14 @@ def _plan(
         if kind == "grad":
             _, name, where = line.split(" ")
             grads[name] = None if where == "-" else where
+        elif kind == "assume":
+            # A size is a product of symbols and numbers (`2*s0`).
+            pair = tuple(
+                "*".join(called.get(factor, factor) for factor in size.split("*"))
+                for size in line.split(" ")[1:]
+            )
+            if assumptions is not None and pair not in assumptions:
+                assumptions.append(pair)
         elif kind == "init":
             items.append(_read_initializer(line))
         elif kind == "node":

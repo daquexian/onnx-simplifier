@@ -374,6 +374,7 @@ struct Item {
 struct Plan {
   std::map<std::string, std::optional<std::string>> wanted;
   std::vector<Item> items;
+  SizeAssumptions assumed;
 };
 
 std::vector<std::string> Differentiate(const std::string& text) {
@@ -409,9 +410,10 @@ std::vector<std::string> Differentiate(const std::string& text) {
 // One run of the library: the gradient of `output` (seeded by `seed`) against
 // `targets`, all inputs of `nodes`. Nothing is added to `b` here.
 Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
-              const std::map<std::string, Shape>& shapes,
+              const std::map<std::string, GradShape>& shapes,
               const std::string& output, const std::string& seed,
-              const std::vector<std::string>& targets, int64_t number) {
+              const std::vector<std::string>& targets, int64_t number,
+              bool unify) {
   std::set<std::string> touched(targets.begin(), targets.end());
   touched.insert(output);
   for (const onnx::NodeProto& node : nodes) {
@@ -424,6 +426,11 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
   }
   const std::map<std::string, onnx::TensorProto> constants =
       ConstantsOf(b, nodes);
+  // A size only known when the graph runs becomes a symbol of the library's
+  // text: s0, s1, ... for the names in the order they are met, u1, u2, ...
+  // for each dimension without one. `called` is what the caller calls each.
+  std::map<std::string, std::string> symbols;
+  std::map<std::string, std::string> called;
   int64_t unnamed = 0;
   std::string text;
   // Emitted tensors are named PREFIX0, PREFIX1, ...; the library refuses a
@@ -437,19 +444,51 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
   for (const std::string& name : touched) {
     const auto constant = constants.find(name);
     const auto shape = shapes.find(name);
-    std::optional<Shape> dims;
+    std::optional<GradShape> dims;
     if (shape != shapes.end()) {
       dims = shape->second;
     } else if (constant != constants.end()) {
-      dims =
-          Shape(constant->second.dims().begin(), constant->second.dims().end());
+      dims = GradShape();
+      for (int64_t d : constant->second.dims()) dims->push_back({d, ""});
     }
     if (dims) {
       text += "tensor " + Token(name);
-      for (int64_t d : *dims) {
-        // A size that is not known is a size of its own.
-        text += " " +
-                (d >= 0 ? std::to_string(d) : "u" + std::to_string(++unnamed));
+      for (size_t axis = 0; axis < dims->size(); ++axis) {
+        const GradDim& d = (*dims)[axis];
+        if (!d.name.empty()) {
+          // A product (`2*N`, `N*L`) is one of its factors' symbols.
+          std::string product;
+          std::istringstream factors(d.name);
+          for (std::string factor; std::getline(factors, factor, '*');) {
+            const size_t first = factor.find_first_not_of(" \t");
+            const size_t last = factor.find_last_not_of(" \t");
+            factor = first == std::string::npos
+                         ? std::string()
+                         : factor.substr(first, last - first + 1);
+            const bool number =
+                !factor.empty() &&
+                factor.find_first_not_of("0123456789") == std::string::npos;
+            if (!number) {
+              auto found = symbols.find(factor);
+              if (found == symbols.end()) {
+                found =
+                    symbols
+                        .emplace(factor, "s" + std::to_string(symbols.size()))
+                        .first;
+                called[found->second] = factor;
+              }
+              factor = found->second;
+            }
+            product += (product.empty() ? "" : "*") + factor;
+          }
+          text += " " + Token(product);
+        } else if (d.value >= 0) {
+          text += " " + std::to_string(d.value);
+        } else {
+          const std::string symbol = "u" + std::to_string(++unnamed);
+          called[symbol] = name + "[" + std::to_string(axis) + "]";
+          text += " " + symbol;
+        }
       }
       text += "\n";
     }
@@ -493,6 +532,7 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
   text += "want";
   for (const std::string& target : targets) text += " " + Token(target);
   text += "\n";
+  if (unify) text += "unify\n";
 
   Plan plan;
   std::map<std::string, std::optional<std::string>> grads;
@@ -502,6 +542,21 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
       grads[words.at(1)] = words.at(2) == "-"
                                ? std::optional<std::string>()
                                : std::optional<std::string>(words.at(2));
+    } else if (line.rfind("assume ", 0) == 0) {
+      // A size is a product of symbols and numbers (`2*s0`).
+      const std::vector<std::string> words = Words(line);
+      std::vector<std::string> sides;
+      for (size_t i = 1; i < words.size(); ++i) {
+        std::string side;
+        std::istringstream factors(words[i]);
+        for (std::string factor; std::getline(factors, factor, '*');) {
+          const auto found = called.find(factor);
+          side += (side.empty() ? "" : "*") +
+                  (found == called.end() ? factor : found->second);
+        }
+        sides.push_back(side);
+      }
+      plan.assumed.emplace_back(sides.at(0), sides.at(1));
     } else if (line.rfind("init ", 0) == 0) {
       Item item;
       item.tensor = ReadInitializer(line, b.float_type());
@@ -576,6 +631,20 @@ std::map<std::string, std::string> BuildBackward(
     const std::map<std::string, std::vector<int64_t>>& shapes,
     const std::map<std::string, std::string>& grad_outputs,
     const std::vector<std::string>& targets) {
+  std::map<std::string, GradShape> symbolic;
+  for (const auto& [name, dims] : shapes) {
+    GradShape& shape = symbolic[name];
+    for (int64_t d : dims) shape.push_back({d, ""});
+  }
+  return BuildBackwardSymbolic(b, nodes, symbolic, grad_outputs, targets);
+}
+
+std::map<std::string, std::string> BuildBackwardSymbolic(
+    GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
+    const std::map<std::string, GradShape>& shapes,
+    const std::map<std::string, std::string>& grad_outputs,
+    const std::vector<std::string>& targets, SizeAssumptions* assumptions) {
+  const bool unify = assumptions != nullptr;
   std::set<std::string> produced;
   for (const onnx::NodeProto& node : nodes) {
     for (const std::string& name : node.output()) {
@@ -595,7 +664,7 @@ std::map<std::string, std::string> BuildBackward(
     }
     if (!direct.empty()) {
       plans.push_back(
-          MakePlan(b, nodes, shapes, output, seed, direct, ++counter));
+          MakePlan(b, nodes, shapes, output, seed, direct, ++counter, unify));
     }
     for (const std::string& target : targets) {
       if (!produced.count(target)) continue;
@@ -607,7 +676,7 @@ std::map<std::string, std::string> BuildBackward(
         }
       }
       plans.push_back(
-          MakePlan(b, rest, shapes, output, seed, {target}, ++counter));
+          MakePlan(b, rest, shapes, output, seed, {target}, ++counter, unify));
     }
   }
   std::map<std::string, std::vector<std::string>> found;
@@ -625,6 +694,16 @@ std::map<std::string, std::string> BuildBackward(
       throw std::invalid_argument("target '" + target +
                                   "' is not reachable from [" + seeds +
                                   "] through the slice");
+    }
+  }
+  if (assumptions != nullptr) {
+    for (const Plan& plan : plans) {
+      for (const auto& pair : plan.assumed) {
+        if (std::find(assumptions->begin(), assumptions->end(), pair) ==
+            assumptions->end()) {
+          assumptions->push_back(pair);
+        }
+      }
     }
   }
   // Nothing can be refused from here on: the names under the prefixes are

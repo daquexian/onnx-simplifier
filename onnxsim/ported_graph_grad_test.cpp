@@ -209,13 +209,30 @@ void TestRefusals() {
       },
       "UnsupportedOpError: no proved gradient rule for ai.onnx::Sin",
       "an op without a rule is refused");
-  CheckThrows(
-      [] {
-        Backward(Slice(R"(
-          g (float[N] X) => (float[N] Y) { Y = Relu (X) })"),
-                 "Y", "gY", {"X"});
-      },
-      "symbolic", "a symbolic dimension is refused");
+  {
+    // A dim_param is a size only known when the graph runs: one gradient
+    // graph for every size.
+    const auto r = Backward(Slice(R"(
+      g (float[N, 3] X, float[3, 4] W) => (float[N, 4] Y) { Y = MatMul (X, W) })"),
+                            "Y", "gY", {"X", "W"});
+    Check(!Grad(r, "X").empty() && !Grad(r, "W").empty(),
+          "a symbolic batch is differentiated");
+    Check(r.info.AsObject().at("assumptions").AsArray().empty(),
+          "nothing had to be assumed for it");
+  }
+  {
+    // Two names where the sizes must agree: refused, unless the caller lets
+    // them be taken as equal, and then it is told.
+    const auto two = Slice(R"(
+      g (float[N, 3] X, float[M, 3] B) => (float[N, 3] Y) { Y = Add (X, B) })");
+    CheckThrows([&] { Backward(two, "Y", "gY", {"X", "B"}); },
+                "do not broadcast", "two different sizes are refused");
+    const auto r = Backward(two, "Y", "gY", {"X", "B"}, ", \"unify\": true");
+    const auto& assumed = r.info.AsObject().at("assumptions").AsArray();
+    Check(assumed.size() == 1 && assumed[0].AsArray()[0].AsString() == "N" &&
+              assumed[0].AsArray()[1].AsString() == "M",
+          "with unify, N = M is assumed and reported");
+  }
   CheckThrows(
       [] {
         Backward(Slice(R"(

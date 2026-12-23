@@ -998,10 +998,11 @@ def test_without_a_library_build_backward_says_so(tmp_path, monkeypatch):
     assert b.nodes == []
 
 
-def _cpp_build_backward(b, nodes, shapes, grad_outputs, targets):
+def _cpp_build_backward(b, nodes, shapes, grad_outputs, targets, assumptions=None):
     """``build_backward`` by the C++ client (``graph_grad.cpp``), through the
     ``graph_grad_build_backward`` pass: the slice with its shapes and the
-    builder's initializers goes in, the new nodes and initializers come back."""
+    builder's initializers goes in, the new nodes and initializers come back.
+    A ``str`` in a shape is a dim_param, ``None`` a dimension without a name."""
     from onnxsim.passes import run_pass
 
     touched = set(targets) | set(grad_outputs)
@@ -1017,7 +1018,11 @@ def _cpp_build_backward(b, nodes, shapes, grad_outputs, targets):
         shape = info.type.tensor_type.shape
         shape.SetInParent()
         for d in shapes[name]:
-            shape.dim.add().dim_value = int(d)
+            dim = shape.dim.add()
+            if isinstance(d, str):
+                dim.dim_param = d
+            elif d is not None:
+                dim.dim_value = int(d)
     piece.graph.initializer.extend(t for t in b.initializer if t.name in touched)
     result = run_pass(
         "graph_grad_build_backward",
@@ -1026,8 +1031,11 @@ def _cpp_build_backward(b, nodes, shapes, grad_outputs, targets):
         targets=list(targets),
         prefix=b._prefix,
         counter=b._counter,
+        unify=assumptions is not None,
     )
     qat_graph._absorb_fragment(b, result.model, result.info)
+    if assumptions is not None:
+        assumptions.extend(tuple(pair) for pair in result.info["assumptions"])
     return dict(result.info["gradients"])
 
 
@@ -1073,3 +1081,114 @@ def test_the_cpp_client_refuses_what_the_library_refuses():
     )
     with pytest.raises(ValueError, match="no proved gradient rule"):
         _backward_model(model, ["X"], _cpp_build_backward)
+
+
+def _builder_bytes(b):
+    """What a builder holds, as bytes (see ``_emitted`` for the domain)."""
+    nodes = []
+    for node in b.nodes:
+        node = onnx.NodeProto.FromString(node.SerializeToString())
+        node.ClearField("domain")
+        nodes.append(node.SerializeToString(deterministic=True))
+    return nodes, [t.SerializeToString(deterministic=True) for t in b.initializer]
+
+
+@needs_library
+@pytest.mark.parametrize("case", sorted(_SYMBOLIC_CASES))
+def test_the_cpp_client_builds_the_same_symbolic_backward(case):
+    text, targets = _SYMBOLIC_CASES[case]
+    model = _model(text)
+    shapes = _symbolic_shapes(model)
+    output = model.graph.output[0].name
+    builders = []
+    for build in (proved_grad.build_backward_proved, _cpp_build_backward):
+        b = qat_graph.GraphBuilder("bw_")
+        grads = build(b, list(model.graph.node), shapes, {output: "dY"}, targets)
+        builders.append((_builder_bytes(b), grads))
+    assert builders[0] == builders[1]
+
+
+_UNIFY = """
+    g (float[N,3] X, float[M,3] B, float[K,2] W) => (float[N,2] Y) {
+      S = Add(X, B)
+      Y = MatMul(S, W)
+    }
+    """
+
+
+@needs_library
+@pytest.mark.parametrize(
+    "build", [proved_grad.build_backward_proved, _cpp_build_backward]
+)
+def test_sizes_taken_as_equal_are_reported(build):
+    """Sizes that must agree and are not known to: refused, unless the caller
+    passes a list for what is then assumed -- by the names it gave, or by
+    the place of a dimension that has none."""
+    model = _model(_UNIFY)
+    nodes = list(model.graph.node)
+    # B's first size has no name at all.
+    shapes = {"X": ["N", 3], "B": [None, 3], "W": ["K", 2]}
+    b = qat_graph.GraphBuilder("bw_")
+    with pytest.raises((graph_grad.UnsupportedOpError, ValueError), match="broadcast"):
+        build(b, nodes, shapes, {"Y": "dY"}, ["X", "B", "W"])
+    assert b.nodes == [] and b._counter == 0
+
+    assumed = []
+    grads = build(b, nodes, shapes, {"Y": "dY"}, ["X", "B", "W"], assumptions=assumed)
+    assert assumed == [("N", "B[0]"), ("3", "K")]
+    assert set(grads) == {"X", "B", "W"}
+
+    # With the names already agreeing nothing is assumed, and the backward is
+    # the same one.
+    named = qat_graph.GraphBuilder("bw_")
+    nothing = []
+    build(
+        named,
+        nodes,
+        {"X": ["N", 3], "B": ["N", 3], "W": [3, 2]},
+        {"Y": "dY"},
+        ["X", "B", "W"],
+        assumptions=nothing,
+    )
+    assert nothing == []
+    assert _builder_bytes(named) == _builder_bytes(b)
+
+
+@needs_library
+def test_sizes_with_no_common_reading_stay_refused():
+    """``N`` against ``2*N`` cannot be made equal by renaming one of them."""
+    model = _model(
+        """
+        g (float[N,3] X, float[M,3] Z) => (float[N,3] Y) {
+          Y = Add(X, Z)
+        }
+        """
+    )
+    b = qat_graph.GraphBuilder("bw_")
+    assumed = []
+    with pytest.raises(graph_grad.UnsupportedOpError, match="broadcast"):
+        proved_grad.build_backward_proved(
+            b,
+            list(model.graph.node),
+            {"X": ["N", 3], "Z": ["2*N", 3]},
+            {"Y": "dY"},
+            ["X"],
+            assumptions=assumed,
+        )
+    assert b.nodes == [] and assumed == []
+
+
+@needs_library
+def test_build_backward_passes_assumptions_on():
+    model = _model(_UNIFY)
+    b = qat_graph.GraphBuilder("bw_")
+    assumed = []
+    graph_grad.build_backward(
+        b,
+        list(model.graph.node),
+        {"X": ["N", 3], "B": ["M", 3], "W": [3, 2]},
+        {"Y": "dY"},
+        ["X"],
+        assumptions=assumed,
+    )
+    assert assumed == [("N", "M")]

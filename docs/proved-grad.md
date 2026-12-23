@@ -195,10 +195,28 @@ A shape may hold a size only known when the graph runs (a `str`, ONNX's
   `Shape`. A `Reshape` is told to copy a size (`0`) or work one out (`-1`).
 - **What is refused.** A symbolic channel or spatial size under `Conv` or a
   pool, and anything else whose gradient is an index table along that axis (a
-  symbolic batch is fine: the tables are those of one sample); two different
-  symbols, or a symbol and a number, where sizes must agree; and a reshape
+  symbolic batch is fine: the tables are those of one sample); and a reshape
   that would need a size it can neither copy nor work out (`[N*L, 4]` back to
   `[N, L, 4]`).
+- **Sizes that must agree.** Two different names, a name and a number, or
+  dimensions ONNX left without a name, where the sizes have to be the same
+  (operands that broadcast, the inner sizes of a `MatMul`): refused by
+  default, since the shape check has to hold for every assignment. Pass a
+  list as `assumptions=` (`build_backward`, `build_backward_proved`; in C++
+  `BuildBackwardSymbolic`'s last argument, in the pass `unify: true`) and
+  they are taken to be equal instead; each pair so assumed is appended to it,
+  by the names the caller gave -- `("N", "M")`, `("3", "K")`, a dimension
+  without a name by its place, `"B[0]"`. The gradient graph is right for the
+  runs in which the assumptions hold, and the proof is about the slice with
+  one name for the two sizes. Accepting them is the caller's decision: two
+  sizes that only broadcast because one is 1 when the graph runs are not
+  equal, and the graph built on that assumption would be wrong for that run.
+  `N` against `2*N` has no such reading and stays refused.
+- **Names that are products.** A `dim_param` such as `2*N` or `N*L` is read
+  as the product of its factors, in both clients.
+- **In C++.** `BuildBackwardSymbolic` takes shapes whose dimensions are a
+  number, a name, or neither (`GradDim`); the pass reads `dim_param`. It used
+  to refuse any symbolic dimension.
 
 One gradient graph, run at several sizes, gives what the graph built for each
 size gives: `tests/test_proved_grad.py` checks that for an MLP, broadcasting,
@@ -206,6 +224,12 @@ attention, `LayerNormalization`, a convolution with a symbolic batch, and
 permutations, slices, gathers and reshapes under one. This is more than the
 hand-written rules did with a `str` dimension: they refused a `ReduceMean`
 over one, and failed on a `Reshape`.
+
+Sums of sizes (`N+1`) are not there, and would not help yet: every op that
+makes one (`Concat`, `Pad`, a convolution's output along that axis) has a
+gradient that is an index table along the axis, which needs numbers. That
+changes only when the gradient graph may hold `Slice`, `Pad` and
+`ConvTranspose`, which `BACKWARD_OPS` does not allow today.
 
 ## Rules registered by the caller
 
@@ -258,7 +282,8 @@ pass option `rules` are gone (there is one implementation); emitted names are
 `<prefix>proved_<n>_<k>`; a builder set to float64 gets float64 constants and
 masks; what the C++ rules refused and the library proves (a `PRelu` slope
 per channel, for one) is differentiated.
-A symbolic dimension is still refused in C++: its shapes are integers.
+Symbolic dimensions go through `BuildBackwardSymbolic` (see "Symbolic
+dimensions").
 
 One thing is not done: **macOS and Windows** build the library (CI,
 `proved-grad.yml`), but it has not run there yet, and there is nothing to

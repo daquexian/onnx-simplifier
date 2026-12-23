@@ -491,6 +491,7 @@ def build_backward(
     grad_outputs: Dict[str, str],
     targets: Sequence[str],
     rules: Optional[Dict[str, Rule]] = None,
+    assumptions: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
     """Appends the reverse-mode gradient of ``nodes`` to ``b`` and returns
     where each target's gradient landed.
@@ -547,6 +548,11 @@ def build_backward(
             top of those registered with :func:`register_gradient` (and
             before them for the same op type). The slice is cut at the nodes
             that have one; see :func:`onnxsim.proved_grad.build_backward_with_rules`.
+    :param assumptions: a list to allow sizes that must agree and are not
+            known to (two symbolic dimensions with different names, a symbol
+            and a number, dimensions without a name) to be taken as equal;
+            each pair so assumed is appended to it. Without it such a slice
+            is refused. See :func:`onnxsim.proved_grad.build_backward_proved`.
     """
     from onnxsim import proved_grad
 
@@ -561,10 +567,10 @@ def build_backward(
     }
     if not custom:
         return proved_grad.build_backward_proved(
-            b, nodes, shapes, grad_outputs, targets
+            b, nodes, shapes, grad_outputs, targets, assumptions=assumptions
         )
     ctx = _Backward(b, shapes)
     ctx.add_constants(nodes)
     return proved_grad.build_backward_with_rules(
-        b, nodes, shapes, grad_outputs, targets, custom, ctx
+        b, nodes, shapes, grad_outputs, targets, custom, ctx, assumptions=assumptions
     )

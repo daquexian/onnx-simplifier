@@ -99,3 +99,35 @@ std::map<std::string, std::string> BuildBackward(
     const std::map<std::string, std::vector<int64_t>>& shapes,
     const std::map<std::string, std::string>& grad_outputs,
     const std::vector<std::string>& targets);
+
+// A dimension of a shape that may hold sizes only known when the graph runs:
+// a number (`value` >= 0, no `name`), a named size (ONNX's dim_param; the
+// same name is the same size), or a size without a name (`value` < 0, no
+// `name`), which is a size of its own.
+struct GradDim {
+  int64_t value = -1;
+  std::string name;
+};
+using GradShape = std::vector<GradDim>;
+
+// Sizes taken to be equal: ("N", "M"), ("K", "5"); a dimension without a name
+// is written by its place, "X[1]".
+using SizeAssumptions = std::vector<std::pair<std::string, std::string>>;
+
+// BuildBackward for shapes with symbolic dimensions (a batch, a sequence
+// length). One gradient graph is right for every size; docs/proved-grad.md,
+// "Symbolic dimensions", says what is refused (a symbolic channel or spatial
+// size under a convolution, for one).
+//
+// Two sizes that must agree and are not known to -- two names, a name and a
+// number, dimensions without a name -- refuse the slice, unless
+// `assumptions` is given: then they are taken to be equal and each pair so
+// assumed is appended to it. The gradient graph is right for the runs in
+// which they hold, and accepting them is the caller's decision: two sizes
+// that only broadcast because one of them is 1 at run time are not equal.
+std::map<std::string, std::string> BuildBackwardSymbolic(
+    GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
+    const std::map<std::string, GradShape>& shapes,
+    const std::map<std::string, std::string>& grad_outputs,
+    const std::vector<std::string>& targets,
+    SizeAssumptions* assumptions = nullptr);

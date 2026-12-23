@@ -1,0 +1,13 @@
+prefix g_
+fresh f_
+tensor A u1 u2
+tensor B u3 4
+tensor C u4 u5
+tensor W u6 2
+onnx Add 1 2 S A B
+onnx Mul 1 2 T S C
+onnx MatMul 1 2 Y T W
+output Y
+emit dY
+want A C W
+unify

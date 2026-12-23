@@ -1,0 +1,9 @@
+prefix g_
+fresh f_
+tensor A N 3
+tensor B 2*N 3
+onnx Add 1 2 Y A B
+output Y
+emit dY
+want A B
+unify

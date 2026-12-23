@@ -58,6 +58,7 @@ std::vector<std::string> DefaultBackwardOpTypes();
 struct BackwardFragment {
   onnx::ModelProto delta;  // the new nodes, initializers and functions
   std::vector<std::pair<std::string, std::string>> gradients;  // target order
+  SizeAssumptions assumptions;  // sizes taken as equal (with `unify`)
   int64_t counter = 0;
 };
 
@@ -65,13 +66,14 @@ struct BackwardFragment {
 // (`prefix`, `counter`), seeded with `slice`'s initializers (the builder
 // constants a rule may read: Reshape/Slice/Pad operands, Dropout's
 // training_mode, ...). Shapes come from `slice`'s value_info, input and
-// output entries; an entry with a symbolic dimension throws
-// std::invalid_argument.
+// output entries; a dim_param is a symbolic size, as in
+// BuildBackwardSymbolic. With `unify`, sizes that must agree and are not
+// known to are taken as equal and come back in `assumptions`.
 BackwardFragment GraphGradBackward(
     const onnx::ModelProto& slice,
     const std::vector<std::pair<std::string, std::string>>& grad_outputs,
     const std::vector<std::string>& targets, const std::string& prefix = "",
-    int64_t counter = 0);
+    int64_t counter = 0, bool unify = false);
 
 // Registers the passes listed at the top of this file.
 void RegisterGraphGradPasses();

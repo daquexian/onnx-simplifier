@@ -384,6 +384,49 @@ void TheFloatTypeOfTheBuilderReachesEveryConstantAndMask() {
   }
 }
 
+void SymbolicSizesAndWhatIsAssumedAboutThem() {
+  const std::vector<onnx::NodeProto> nodes = {
+      Node("Add", {"X", "B"}, {"S"}), Node("MatMul", {"S", "W"}, {"Y"})};
+  // X is [N, 3]; B has a first size without a name; W is [K, 2].
+  const std::map<std::string, GradShape> shapes = {
+      {"X", {{-1, "N"}, {3, ""}}},
+      {"B", {{-1, ""}, {3, ""}}},
+      {"W", {{-1, "K"}, {2, ""}}},
+  };
+  GraphBuilder strict;
+  CheckThrows<UnsupportedOpError>(
+      [&] {
+        BuildBackwardSymbolic(strict, nodes, shapes, {{"Y", "dY"}},
+                              {"X", "B", "W"});
+      },
+      "do not broadcast", "sizes not known to agree are refused");
+  Check(strict.nodes().empty() && strict.counter() == 0,
+        "and the builder is untouched");
+
+  GraphBuilder b;
+  SizeAssumptions assumed;
+  const auto grads = BuildBackwardSymbolic(b, nodes, shapes, {{"Y", "dY"}},
+                                           {"X", "B", "W"}, &assumed);
+  Check(grads.size() == 3, "with assumptions allowed, three gradients");
+  const SizeAssumptions want = {{"N", "B[0]"}, {"3", "K"}};
+  Check(assumed == want,
+        "what was assumed: N = B[0] (the size without a name, by its place) "
+        "and K = 3");
+
+  // The same sizes given the same name need no assumption, and give the same
+  // nodes.
+  GraphBuilder named;
+  SizeAssumptions none;
+  BuildBackwardSymbolic(named, nodes,
+                        {{"X", {{-1, "N"}, {3, ""}}},
+                         {"B", {{-1, "N"}, {3, ""}}},
+                         {"W", {{3, ""}, {2, ""}}}},
+                        {{"Y", "dY"}}, {"X", "B", "W"}, &none);
+  Check(none.empty(), "nothing is assumed when the names already agree");
+  Check(named.nodes().size() == b.nodes().size(),
+        "and the backward is the one the assumptions gave");
+}
+
 void ANameTheTextFormatCannotCarryIsRefused() {
   GraphBuilder b;
   CheckThrows<UnsupportedOpError>(
@@ -411,6 +454,7 @@ int main() {
   AConstantNodeIsReadLikeAnInitializer();
   AnAttributeReachesTheLibrary();
   TheFloatTypeOfTheBuilderReachesEveryConstantAndMask();
+  SymbolicSizesAndWhatIsAssumedAboutThem();
   ANameTheTextFormatCannotCarryIsRefused();
 
   if (g_failures != 0) {
