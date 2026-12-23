@@ -101,12 +101,12 @@ print(f"OK: {len(optimizers)} optimizer passes registered, e.g. {optimizers[:3]}
 import os
 from onnxsim import proved_grad
 if os.path.exists(proved_grad.PACKAGED_LIBRARY):
-    assert proved_grad.enabled(), "the wheel ships the proved autograd library but it is not in use"
+    assert proved_grad.available(), "the wheel ships the proved autograd library but it does not load"
     lines = proved_grad.differentiate_text("input x 2 3\\nnode y Tanh x\\noutput y\\n")
     assert any(line.startswith("grad x ") for line in lines), lines
     print(f"OK: proved autograd library answers ({len(lines)} lines)", file=sys.stderr)
 else:
-    print("note: no proved autograd library in this wheel (hand-written gradient rules in use)", file=sys.stderr)
+    print("note: no proved autograd library in this wheel (build_backward is unavailable)", file=sys.stderr)
 `;
   try {
     await pyodide.runPythonAsync(pythonCode);
