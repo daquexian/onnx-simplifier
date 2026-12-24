@@ -7,7 +7,8 @@ works in four layers, cheapest first:
 
 1. **Structural hashing.** Every tensor of both models gets a canonical id built
    from its op, attributes and input ids (initializers by exact bytes, graph
-   inputs by name). Two tensors with the same id are computed identically, so
+   inputs by name; a constant that is only transposed or reshaped is a constant).
+   Two tensors with the same id are computed identically, so
    everything onnxsim left alone is proved equal for free, whatever its size.
 2. **Congruence peeling.** If two differing tensors come from the same op with
    the same attributes, it is enough to prove their inputs pairwise equal. This
@@ -209,6 +210,9 @@ class CertifyReport:
         return "\n".join(lines)
 
 
+_OUT_OF_TIME = "certify time budget exhausted"
+
+
 class _Skip(Exception):
     pass
 
@@ -300,6 +304,35 @@ def _shapes(model: onnx.ModelProto) -> Dict[str, Tuple[Optional[Tuple[int, ...]]
     return out
 
 
+def _moved_constant(
+    node: onnx.NodeProto, inputs: Tuple[int, ...], space: _Space
+) -> Optional[np.ndarray]:
+    """The value of a node that only moves the elements of a constant, which needs no
+    arithmetic and so is exact; None for any other node."""
+    if node.domain not in ("", "ai.onnx") or not inputs or min(inputs) < 0:
+        return None
+    values = [space.defs[i].value for i in inputs]
+    if any(v is None for v in values):
+        return None
+    data = values[0]
+    assert data is not None
+    attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+    if node.op_type == "Identity":
+        return data
+    if node.op_type == "Transpose":
+        return np.transpose(data, attrs.get("perm"))
+    if node.op_type == "Reshape" and len(values) == 2 and not attrs.get("allowzero"):
+        assert values[1] is not None
+        shape = [int(d) for d in values[1]]
+        try:
+            return data.reshape(
+                [data.shape[k] if d == 0 else d for k, d in enumerate(shape)]
+            )
+        except (IndexError, ValueError):  # an invalid model: not for this to report
+            return None
+    return None
+
+
 def _index(
     space: _Space, model: onnx.ModelProto, with_shapes: bool = True
 ) -> Dict[str, int]:
@@ -335,6 +368,13 @@ def _index(
                     note(out, tid[out])
                     continue
             ins = tuple(tid[x] if x else -1 for x in node.input)
+            # onnxsim stores a moved weight as a new one. Moving it here too makes
+            # both sides the same constant, with nothing left to prove about it.
+            moved = _moved_constant(node, ins, space)
+            if moved is not None:
+                tid[out] = space.const(moved)
+                note(out, tid[out])
+                continue
             key = ("op", node.domain, node.op_type, _attr_key(node), ins, o_idx)
             i = space.intern(
                 key,
@@ -353,8 +393,15 @@ def _index(
 
 
 class _Encoder:
-    def __init__(self, space: _Space, input_ranges, max_work: int):
+    def __init__(
+        self,
+        space: _Space,
+        input_ranges,
+        max_work: int,
+        deadline: Optional[float] = None,
+    ):
         self.z3 = _z3()
+        self.deadline = deadline
         self.space = space
         self.input_ranges = input_ranges or {}
         self.max_work = max_work
@@ -388,8 +435,14 @@ class _Encoder:
         out = np.empty(arr.shape, dtype=object)
         flat = out.reshape(-1)
         for k, v in enumerate(arr.reshape(-1)):
+            if k % 4096 == 0:
+                self.check_time()
             flat[k] = self.real(v)
         return out
+
+    def check_time(self):
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise _Skip(_OUT_OF_TIME)
 
     def spend(self, n: int):
         self.work += int(n)
@@ -438,6 +491,7 @@ class _Encoder:
     def value(self, i: int) -> np.ndarray:
         if i in self.memo:
             return self.memo[i]
+        self.check_time()
         d = self.space.defs[i]
         if d.kind == "const":
             r = self.lift(d.value)
@@ -1019,7 +1073,7 @@ class _Prover:
 
     def _smt(self, a, b, mk) -> Window:
         if self.deadline is not None and time.monotonic() > self.deadline:
-            return mk(SKIPPED, "certify time budget exhausted")
+            return mk(SKIPPED, _OUT_OF_TIME)
         ca, cb = _cone(self.space, a), _cone(self.space, b)
         # Shared non-constant tensors are cut points: proven equal by hashing,
         # so they become one shared free variable instead of being re-encoded.
@@ -1187,7 +1241,7 @@ class _Prover:
     def _solve(self, a, b, cut, reduction: Optional[_Reduction] = None) -> "_Result":
         """Solve one window, optionally with its leaves shrunk to ``reduction.shapes``."""
         z3 = _z3()
-        enc = _Encoder(self.space, self.input_ranges, self.max_work)
+        enc = _Encoder(self.space, self.input_ranges, self.max_work, self.deadline)
         enc.cut = cut
         if reduction is not None:
             enc.shape_override = dict(reduction.shapes)
@@ -1207,10 +1261,22 @@ class _Prover:
                 budget = min(
                     budget, max(500, int((self.deadline - time.monotonic()) * 1000))
                 )
-            s.set("timeout", max(500, budget // max(1, min(n, 8))))
+            share = max(500, budget // max(1, min(n, 8)))
+            s.set("timeout", share)
             r = z3.unsat
             bad_flat = -1
+            within_tolerance_of_itself = self.atol >= 0 and self.rtol >= 0
             for k, (x, y) in enumerate(zip(va.reshape(-1), vb.reshape(-1))):
+                # Z3 shares equal terms, so this is a cheap comparison. Windows
+                # that only move data around have nothing else to prove.
+                if within_tolerance_of_itself and x.eq(y):
+                    continue
+                if self.deadline is not None:
+                    left = int((self.deadline - time.monotonic()) * 1000)
+                    if left <= 0:
+                        return _Result("skipped", _OUT_OF_TIME)
+                    if left < share:
+                        s.set("timeout", left)
                 diff = x - y
                 ady = z3.If(y >= 0, y, -y)
                 s.push()
@@ -1425,7 +1491,7 @@ def _zonotope_check(
                 f"too large (about {cost / 1e6:.0f}M elements > {_ZONOTOPE_MAX_ELEMENTS / 1e6:.0f}M)"
             )
         if deadline is not None and time.monotonic() > deadline:
-            return none("certify time budget exhausted")
+            return none(_OUT_OF_TIME)
         bound = _zono.bound_difference(
             _without_range_annotations(orig),
             _without_range_annotations(simplified),
@@ -1620,7 +1686,7 @@ def _certified_tolerance(
                 f"(about {cost / 1e6:.0f}M elements > {_ZONOTOPE_MAX_ELEMENTS / 1e6:.0f}M)"
             )
         if deadline is not None and time.monotonic() > deadline:
-            return None, "certify time budget exhausted"
+            return None, _OUT_OF_TIME
         a, b = _without_range_annotations(orig), _without_range_annotations(simplified)
         tol = _fp.tolerance_for(a, b, boxes, precision)
         hull = _interval.propagate(b, boxes)
