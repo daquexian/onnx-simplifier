@@ -60,7 +60,7 @@ jobs:
       # manylinux_2_28 image provides -- was never actually a concern for that
       # job specifically: it doesn't install z3-solver at all).
       CIBW_TEST_REQUIRES: pytest flake8 onnxruntime onnxscript==0.6.2 timm==1.0.26 sympy onnx-shape-inference onnxslim onnx_safetensors
-      CIBW_BEFORE_TEST: pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu/
+      CIBW_BEFORE_TEST: pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu/
       # The axera/quantization/pruning suites (tests/test_axera_*.py,
       # tests/test_axelera_*.py, tests/test_pulsar2_*.py,
       # tests/test_voyager_sdk_patterns.py, and every file whose name
@@ -292,7 +292,7 @@ jobs:
           # shadow the mozilla-actions/sccache-action-provided binary and
           # break its post-job --show-stats call.
           python -m pip install ninja pytest onnxruntime onnxscript==0.6.2 timm==1.0.26 sympy onnx-shape-inference onnxslim onnx_safetensors ml_dtypes
-          python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu/
+          python -m pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu/
           # tests/test_axera_tinygrad_ax_backend.py runs the tinygrad UOp
           # lowerings, which need the onnxsim/tinygrad fork at
           # TINYGRAD_FORK_SHA (scripts/axera/tinygrad_ax_backend.py) -- PyPI
@@ -409,7 +409,7 @@ jobs:
       - name: Install cross-built wheel + test deps
         shell: bash
         run: |
-          uv pip install --system torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu/
+          uv pip install --system torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu/
           uv pip install --system -r scripts/cross/windows-test-requirements.txt
           # Install the cross-built wheel by path (forces our wheel, not PyPI's).
           whl=$(ls wheelhouse/onnxsim-*.whl)

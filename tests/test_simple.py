@@ -1,6 +1,5 @@
 import os
 import tempfile
-from typing import Optional
 
 import numpy as np
 import onnx
@@ -185,19 +184,23 @@ def test_trilinear():
 
 
 def test_optional_type():
-    class MyModule(torch.nn.Module):
-        def forward(self, x: Optional[torch.Tensor]):
-            return x is not None
-
-    module = MyModule()
-    inputs = (torch.tensor(1),)
-    module = torch.jit.script(module, example_inputs=[inputs, (None,)])
-    export_simplify_and_check_by_python_api(
-        module,
-        inputs,
-        simplify_kwargs={"input_data": {"i": inputs[0].numpy()}},
-        export_kwargs={"opset_version": 15, "input_names": ["i"]},
+    # What torch.onnx.export gave for a scripted `x is not None` of an
+    # Optional[Tensor] argument, before torch dropped torch.jit.script.
+    model = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["": 15]>
+        g (optional(int64) i) => (bool y) {
+          has = OptionalHasElement(i)
+          is_none = Not(has)
+          y = Not(is_none)
+        }
+        """
     )
+    sim_model, check_ok = onnxsim.simplify(
+        model, check_n=3, input_data={"i": np.array(1)}
+    )
+    assert check_ok
+    onnx.checker.check_model(sim_model)
 
 
 def test_ext():

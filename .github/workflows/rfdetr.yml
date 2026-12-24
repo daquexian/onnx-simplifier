@@ -58,7 +58,7 @@ jobs:
       # [onnx] extra). Install CPU torch explicitly first so rfdetr reuses it.
       - name: Install test dependencies
         run: |
-          pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu/
+          pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu/
           pip install pytest onnxruntime rfdetr
 
       # Build the onnxsim under test last so it wins over anything a dependency

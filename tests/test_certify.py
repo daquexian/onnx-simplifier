@@ -7,6 +7,8 @@ bias, an RGB<->BGR channel swap) are refuted with a counterexample that is then
 replayed on the reference evaluator to confirm it is a genuine difference.
 """
 
+import time
+
 import numpy as np
 import onnx
 import pytest
@@ -511,3 +513,61 @@ def test_shrink_refuses_an_input_range_that_varies_over_space():
     report = C.certify(model, sim, input_ranges={"x": (lo, hi)})
     assert report.outputs["y"] == C.SKIPPED and not report.ok
     assert "input range" in report.windows[0].detail
+
+
+# ---- cost: nothing to prove must cost nothing, and the budget must hold -----
+
+
+class _NoSolver:
+    def __init__(self):
+        raise AssertionError("the solver must not be needed")
+
+
+def test_transposed_and_reshaped_weights_need_no_solver(monkeypatch):
+    w = _f32(np.random.default_rng(0), 300, 200)
+    body = "m (float[N,300] x) => (float[N,200] y) {{ {} }}"
+    orig = _model(
+        body.format("t = Transpose(R) f = Reshape(t, s) y = MatMul(x, f)"),
+        dict(R=w.T.reshape(200, 300), s=np.array([0, -1], np.int64)),
+    )
+    same = _model(body.format("y = MatMul(x, W)"), dict(W=w))
+    monkeypatch.setattr(C._z3(), "Solver", _NoSolver)
+    assert C.certify(orig, same).outputs == {"y": C.PROVED_STRUCTURAL}
+
+
+def test_transposed_weight_that_differs_is_refuted():
+    w = _f32(np.random.default_rng(0), 3, 2)
+    body = "m (float[1,3] x) => (float[1,2] y) {{ {} }}"
+    orig = _model(body.format("t = Transpose(R) y = MatMul(x, t)"), dict(R=w.T))
+    wrong = _model(body.format("y = MatMul(x, W)"), dict(W=w + np.float32(1)))
+    assert C.certify(orig, wrong).outputs == {"y": C.REFUTED}
+
+
+def test_moved_activation_elements_need_no_solver_query(monkeypatch):
+    body = "m (float[200,150] x) => (float[200,150] y) {{ {} }}"
+    orig = _model(body.format("t = Transpose(x) y = Transpose(t)"))
+    simplified = _model(body.format("y = Identity(x)"))
+
+    def check(self, *args):
+        raise AssertionError("equal terms must not be sent to the solver")
+
+    monkeypatch.setattr(C._z3().Solver, "check", check)
+    report = C.certify(orig, simplified)
+    assert report.outputs == {"y": C.PROVED_SMT}
+
+
+def test_total_budget_holds_inside_one_window():
+    # Every element needs its own query; all of them take far longer than this.
+    n = 40_000
+    rng = np.random.default_rng(0)
+    a, b = _f32(rng, n), _f32(rng, n)
+    body = f"m (float[{n}] x) => (float[{n}] y) {{{{ {{}} }}}}"
+    orig = _model(body.format("h = Mul(x, A) y = Mul(h, B)"), dict(A=a, B=b))
+    simplified = _model(body.format("y = Mul(x, C)"), dict(C=a * b))
+    start = time.monotonic()
+    report = C.certify(
+        orig, simplified, input_ranges={"x": (-1.0, 1.0)}, total_timeout_ms=1000
+    )
+    assert time.monotonic() - start < 10
+    assert report.outputs == {"y": C.SKIPPED}
+    assert "budget exhausted" in report.windows[0].detail

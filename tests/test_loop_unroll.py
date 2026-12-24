@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import onnx
+import onnx.reference
 import pytest
 from onnx import parser
 
@@ -285,34 +286,83 @@ def test_while_loop_stopped_by_data_must_stay():
     assert _ops(sim)["Loop"] == 1
 
 
-def test_nested_while_loops():
+@pytest.mark.parametrize("limit_input", [False, True])
+def test_nested_while_loops(limit_input):
+    # As exported: every constant is in the main graph, two graphs up from the
+    # inner loop's body.
+    extra_input = ", int64 limit" if limit_input else ""
+    extra_const = "" if limit_input else ", int64 limit = {3}"
     model = parser.parse_model(
-        """
+        f"""
         <ir_version: 10, opset_import: ["": 17]>
-        g (float[2] x) => (float[2] y)
-          <int64 zero = {0}, int64 one = {1}, int64 limit = {3}, bool go = {1}>
-        {
+        g (float[2] x{extra_input}) => (float[2] y)
+          <int64 zero = {{0}}, int64 one = {{1}}, int64 inner = {{2}}{extra_const}>
+        {{
+          go = Less(zero, limit)
+          go2 = Less(zero, inner)
           n, y = Loop <body = b (int64 k, bool c, int64 i, float[2] z)
-                           => (bool c_out, int64 i_out, float[2] z_out) {
-            j0 = Constant<value = int64 {0}>()
-            go2 = Constant<value = bool {1}>()
+                           => (bool c_out, int64 i_out, float[2] z_out) {{
             m, z_out = Loop <body = b2 (int64 k2, bool c2, int64 j, float[2] v)
-                                 => (bool c2_out, int64 j_out, float[2] v_out) {
+                                 => (bool c2_out, int64 j_out, float[2] v_out) {{
               v_out = Sin(v)
-              step = Constant<value = int64 {1}>()
-              end = Constant<value = int64 {2}>()
-              j_out = Add(j, step)
-              c2_out = Less(j_out, end)
-            }> (, go2, j0, z)
+              j_out = Add(j, one)
+              c2_out = Less(j_out, inner)
+            }}> (, go2, zero, z)
             i_out = Add(i, one)
             c_out = Less(i_out, limit)
-          }> (, go, zero, x)
-        }
+          }}> (, go, zero, x)
+        }}
         """
     )
-    sim, ok = onnxsim.simplify(model, check_n=3)
+    onnx.checker.check_model(model)
+    fixed = {"limit": 3} if limit_input else None
+    sim, ok = onnxsim.simplify(model, fix_inputs=fixed, check_n=3)
     assert ok
     assert _ops(sim) == {"Sin": 6}
+
+
+def _nested_for(outer_trips, inner_trips, inputs=""):
+    return parser.parse_model(
+        f"""
+        <ir_version: 10, opset_import: ["": 17]>
+        g (float[2,4] x{inputs}) => (float[2,4] y)
+          <int64 two = {{2}}, int64 three = {{3}}, float[4] s = {{1, 2, 3, 4}}>
+        {{
+          y = Loop <body = b (int64 k, bool c, float[2,4] z)
+                        => (bool c_out, float[2,4] z_out) {{
+            c_out = Identity(c)
+            h = Sin(z)
+            z_out = Loop <body = b2 (int64 k2, bool c2, float[2,4] v)
+                              => (bool c2_out, float[2,4] v_out) {{
+              c2_out = Identity(c2)
+              v_out = Mul(v, s)
+            }}> ({inner_trips}, , h)
+          }}> ({outer_trips}, , x)
+        }}
+        """
+    )
+
+
+def test_nested_loops_with_trip_counts_in_the_main_graph():
+    sim, ok = onnxsim.simplify(_nested_for("two", "three"), check_n=3)
+    assert ok
+    assert _ops(sim)["Loop"] == 0
+    assert _ops(sim)["Sin"] == 2
+
+
+def test_inner_loop_is_unrolled_when_the_outer_one_must_stay():
+    model = _nested_for("r", "three", inputs=", int64 r")
+    sim, ok = onnxsim.simplify(model)
+    assert ok
+    (loop,) = [n for n in sim.graph.node if n.op_type == "Loop"]
+    body = loop.attribute[0].g
+    assert "Loop" not in [n.op_type for n in body.node]
+    x = np.random.default_rng(0).standard_normal((2, 4)).astype(np.float32)
+    feeds = {"x": x, "r": np.array(2, np.int64)}
+    expected, actual = (
+        onnx.reference.ReferenceEvaluator(m).run(None, feeds)[0] for m in (model, sim)
+    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-5)
 
 
 def test_loop_that_never_runs_keeps_input_and_output_names():
