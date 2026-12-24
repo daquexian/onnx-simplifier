@@ -82,6 +82,38 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     return !data.empty() && data[0];
   }
 
+  // Every value of `graph` a loop body can capture, by name: node outputs,
+  // graph inputs and initializers. The last two are not produced by any node in
+  // graph.nodes(). Missing them would leave an inlined body reading its weights
+  // through a kCaptured placeholder, which no later pass recognizes as a
+  // constant until the model is exported and imported again.
+  static std::unordered_map<std::string, Value *> ValuesByName(Graph &graph) {
+    std::unordered_map<std::string, Value *> values;
+    if (!graph.initializers().empty()) {
+      // Graph has no accessor for the node that owns the initializer values;
+      // reach it through a temporary one, as eliminate_duplicate_initializer
+      // does.
+      Tensor dummy;
+      dummy.setName(graph.getNextUniqueName());
+      const std::string dummy_name = dummy.name();
+      Node *initializer_node =
+          graph.addInitializerAndCreateValue(dummy)->node();
+      graph.eraseInitializer(dummy_name);
+      for (auto *v : initializer_node->outputs()) {
+        values[v->uniqueName()] = v;
+      }
+    }
+    for (auto *v : graph.inputs()) {
+      values[v->uniqueName()] = v;
+    }
+    for (auto *x : graph.nodes()) {
+      for (auto *x_output : x->outputs()) {
+        values[x_output->uniqueName()] = x_output;
+      }
+    }
+    return values;
+  }
+
   bool patternMatchPredicate(Node *node) override {
     if (node->kind() != kLoop || !node->hasAttribute(kbody)) {
       return false;
@@ -199,12 +231,7 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     if (trip_count > 0) {
       const auto body = loop_node->g(kbody);
 
-      std::unordered_map<std::string, Value *> unique_name_to_value_in_parent;
-      for (auto *x : parent_graph.nodes()) {
-        for (auto *x_output : x->outputs()) {
-          unique_name_to_value_in_parent[x_output->uniqueName()] = x_output;
-        }
-      }
+      const auto unique_name_to_value_in_parent = ValuesByName(parent_graph);
 
       for (int64_t iter = 0; iter < trip_count; ++iter) {
         Node *iter_const = parent_graph.create(kConstant, 1);

@@ -12,11 +12,13 @@ import tempfile
 import warnings
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Iterable,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -33,7 +35,7 @@ from google.protobuf.message import EncodeError
 
 import onnxsim.onnxsim_cpp2py_export as C
 
-from . import backend, model_checking, model_info, profile_merge, version
+from . import backend, model_checking, model_info, passes, profile_merge, version
 from ._rich_compat import Text, print
 from .calibration import Tensors, generate_random_calibration_data
 from .pruning import EmbeddingPruningResult, _ImportanceNorm
@@ -9799,17 +9801,58 @@ def _simplify(
 
 
 @functools.wraps(_simplify)
+def _fix_inputs(
+    model: Union[str, onnx.ModelProto], values: Mapping[str, Any]
+) -> onnx.ModelProto:
+    """Return ``model`` with the graph inputs named in ``values`` turned into
+    constants (the C++ ``fix_inputs`` pass)."""
+
+    def to_text(name: str, value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        array = np.asarray(value)
+        if array.ndim > 1:
+            raise ValueError(
+                f"fix_inputs: input {name!r}: give a scalar or a flat, row-major list"
+            )
+        return ",".join(str(x) for x in array.reshape(-1).tolist())
+
+    pairs = [[name, to_text(name, value)] for name, value in values.items()]
+    if not isinstance(model, str):
+        return passes.run_pass("fix_inputs", model, values=pairs).model
+    # The pass only reads the graph inputs, so keep external tensor data (which
+    # may not fit in one protobuf message) out of the round trip through C++.
+    fixed = passes.run_pass(
+        "fix_inputs", onnx.load(model, load_external_data=False), values=pairs
+    ).model
+    onnx.load_external_data_for_model(fixed, os.path.dirname(os.path.abspath(model)))
+    return fixed
+
+
 def simplify(
     model: Union[str, onnx.ModelProto],
     *args,
     outline_residual_min_bytes: Optional[int] = None,
+    fix_inputs: Optional[Mapping[str, Any]] = None,
     **kwargs,
 ) -> Tuple[onnx.ModelProto, bool]:
     """Same as ``_simplify``; additionally, when ``outline_residual_min_bytes``
     is given (opt-in, default ``None``), each residual ``Add -> LayerNormalization``
     pair whose measured traffic saving is at least that many bytes is replaced by
     a call to a model-local function. See ``onnxsim.local_function_fusion``.
+
+    ``fix_inputs`` maps graph input names to the value each one always has. Those
+    inputs become constants before simplification and are gone from the result, so
+    e.g. a ``Loop`` whose trip count is an input can be unrolled:
+    ``simplify(model, fix_inputs={"num_steps": 4})``. A value is a scalar (which
+    fills the input's declared shape) or a flat, row-major list; it is converted to
+    the input's element type. ``check_n`` compares against the original model with
+    the same inputs fixed. Cannot be combined with ``output_path``.
     """
+    if fix_inputs:
+        if kwargs.get("output_path") is not None:
+            raise ValueError("fix_inputs cannot be combined with output_path")
+        model = _fix_inputs(model, fix_inputs)
     result, check_ok = _simplify(model, *args, **kwargs)
     if outline_residual_min_bytes is None:
         return result, check_ok
@@ -10001,6 +10044,13 @@ def main():
         help='Overwrite the input shape. The format is "input_name:dim0,dim1,...,dimN" or simply "dim0,dim1,...,dimN" when there is only one input, for example, "data:1,3,224,224" or "1,3,224,224". Note: you might want to use some visualization tools like netron to make sure what the input name and dimension ordering (NCHW or NHWC) is.',
         type=str,
         nargs="+",
+    )
+    parser.add_argument(
+        "--fix-input",
+        help='Turn graph inputs into constants before simplifying, e.g. to unroll a Loop whose trip count is an input. The format is "input_name=value", where the value is the input\'s elements in row-major order separated by commas, or one element for all of them, for example, "num_steps=4". The inputs are removed from the simplified model.',
+        type=str,
+        nargs="+",
+        metavar="NAME=VALUE",
     )
     parser.add_argument(
         "--test-input-shape",
@@ -10610,6 +10660,15 @@ def main():
     test_input_shapes = parse_shapes(args.test_input_shape)
     overwrite_input_shapes = parse_shapes(args.overwrite_input_shape)
 
+    fix_inputs = {}
+    for x in args.fix_input or []:
+        name, sep, value = x.rpartition("=")
+        if not sep or not name:
+            parser.error(f'--fix-input: expected "input_name=value", got "{x}"')
+        if name in fix_inputs:
+            parser.error(f'--fix-input: input "{name}" is given more than once')
+        fix_inputs[name] = value
+
     if args.enable_onnxruntime_optimization:
         if not backend.has_onnxruntime():
             raise RuntimeError(
@@ -10713,6 +10772,7 @@ def main():
         profile=args.profile,
         ort_profile=args.ort_profile,
         merge_ort_profile=args.merge_ort_profile,
+        fix_inputs=fix_inputs,
     )
 
     if args.node_reduction_plot is not None:
