@@ -1076,3 +1076,163 @@ def test_schema_function_fallback_layernorm_is_zero():
     """
     model = _model(body, [_weight([16], "scale"), _weight([16], "bias")], opset=17)
     assert ModelInfo(model).macs == 0
+    # Its memory metrics are those of the node itself: x, scale and bias in, y
+    # out -- not of every intermediate of the body, some of which have a size
+    # shape inference can only name.
+    info = ModelInfo(model)
+    assert info.mem_access == (64 + 16 + 16 + 64) * 4
+    assert info.memory_footprint == (64 + 16 + 16 + 64) * 4
+
+
+def _loop(trips="<int64 r = {5}>", cond="", cond_out="Identity(c)", inputs=""):
+    body = f"""
+    g (float[2,3,4] x{inputs}) => (float[2,3,4] y) {trips}
+    {{
+      y = Loop <body = b (int64 i, bool c, float[2,3,4] z)
+                    => (bool c_out, float[2,3,4] z_out) {{
+        c_out = {cond_out}
+        z_out = MatMul(z, W)
+      }}> (r, {cond}, x)
+    }}
+    """
+    return _model(body, [_weight([4, 4], "W")], opset=17)
+
+
+_ONE_PASS = 2 * 3 * 4 * 4
+
+
+@pytest.mark.parametrize(
+    "model, runs",
+    [
+        (_loop(), 5),
+        (_loop("<int64[1] r = {5}>"), 5),
+        (_loop("<int64 r = {0}>"), 0),
+        # The condition starts true and stays true, or is false from the start.
+        (_loop("<int64 r = {5}, bool go = {1}>", "go"), 5),
+        (_loop(cond_out="Constant<value = bool {1}>()"), 5),
+        (_loop("<int64 r = {5}, bool go = {0}>", "go"), 0),
+        # The number of passes is not known: counted once.
+        (_loop("", inputs=", int64 r"), 1),
+        (_loop(inputs=", bool go", cond="go"), 1),
+        (_loop(cond_out="Less(i, r)"), 1),
+    ],
+)
+def test_loop_body_counts_once_per_pass(model, runs):
+    onnx.checker.check_model(model)
+    info = ModelInfo(model)
+    assert info.macs == runs * _ONE_PASS
+    # The Python counters agree with the C++ core.
+    inferred = onnx.shape_inference.infer_shapes(model)
+    _, macs, mem_access = info.get_info(inferred.graph)
+    assert (macs, mem_access) == (info.macs, info.mem_access)
+
+    annotated = {p.key: p.value for p in annotate_metadata(model).metadata_props}
+    assert annotated[METADATA_PREFIX + "macs"] == str(runs * _ONE_PASS)
+
+
+def test_loop_traffic_scales_with_passes_but_footprint_does_not():
+    one, two, five = (ModelInfo(_loop(f"<int64 r = {{{n}}}>")) for n in (1, 2, 5))
+    per_pass = two.mem_access - one.mem_access
+    assert per_pass > 0
+    assert five.mem_access == one.mem_access + 4 * per_pass
+    assert one.memory_footprint == five.memory_footprint
+
+    matmul = [
+        model_info.kernel_traffic_breakdown(_loop(f"<int64 r = {{{n}}}>"))["MatMul"]
+        for n in (1, 5)
+    ]
+    assert matmul[1] == 5 * matmul[0] > 0
+
+
+def test_nested_loops_multiply_and_see_outer_constants():
+    body = """
+    g (float[2,3,4] x) => (float[2,3,4] y) <int64 r = {3}>
+    {
+      n = Constant<value = int64 {4}>()
+      y = Loop <body = b (int64 i, bool c, float[2,3,4] z)
+                    => (bool c_out, float[2,3,4] z_out) {
+        c_out = Identity(c)
+        z_out = Loop <body = b2 (int64 i2, bool c2, float[2,3,4] v)
+                          => (bool c2_out, float[2,3,4] v_out) {
+          c2_out = Identity(c2)
+          v_out = MatMul(v, W)
+        }> (n, , z)
+      }> (r, , x)
+    }
+    """
+    model = _model(body, [_weight([4, 4], "W")], opset=17)
+    info = ModelInfo(model)
+    assert info.macs == 3 * 4 * _ONE_PASS
+    inferred = onnx.shape_inference.infer_shapes(model)
+    assert info.get_info(inferred.graph)[1] == info.macs
+
+
+def _loops_without_shapes(step):
+    # What exporters emit: a carried value has no shape in the body, nor does
+    # the loop's result. Two loops in a row, so the second needs the first's.
+    body = f"""
+    g (float[2,3,4] x) => (float[2,3,4] y) <int64 r = {{3}}>
+    {{
+      m = Loop <body = b (int64 i, bool c, float[2,3,4] z)
+                    => (bool c_out, float[2,3,4] z_out) {{
+        c_out = Identity(c)
+        z_out = {step}
+      }}> (r, , x)
+      n = Loop <body = b2 (int64 i2, bool c2, float[2,3,4] z2)
+                    => (bool c2_out, float[2,3,4] z2_out) {{
+        c2_out = Identity(c2)
+        z2_out = MatMul(z2, W)
+      }}> (r, , m)
+      y = MatMul(n, W)
+    }}
+    """
+    model = _model(body, [_weight([4, 4], "W")], opset=17)
+    # The text format cannot declare a tensor without a shape field.
+    for node in model.graph.node[:2]:
+        for info in (node.attribute[0].g.input[2], node.attribute[0].g.output[1]):
+            info.type.tensor_type.ClearField("shape")
+    onnx.checker.check_model(model)
+    return model
+
+
+def test_loop_carried_value_of_constant_shape_is_counted():
+    model = _loops_without_shapes("MatMul(z, W)")
+    info = ModelInfo(model)
+    assert info.macs == (3 + 3 + 1) * _ONE_PASS
+    assert model_info.kernel_traffic_breakdown(model)["MatMul"] > 0
+    annotated = {p.key: p.value for p in annotate_metadata(model).metadata_props}
+    assert annotated[METADATA_PREFIX + "macs"] == str(info.macs)
+
+
+def test_loop_carried_value_that_changes_shape_is_not_guessed():
+    # Grows on every pass, so nothing that depends on it has a known shape.
+    model = _loops_without_shapes("Concat<axis = 0>(z, z)")
+    before = model.SerializeToString()
+    inferred = ModelInfo._infer_shapes(model)
+    assert model.SerializeToString() == before
+    body = inferred.graph.node[0].attribute[0].g
+    assert not body.input[2].type.tensor_type.HasField("shape")
+    assert ModelInfo(model).macs == 0
+
+
+def test_nested_loop_carried_shapes():
+    body = """
+    g (float[2,3,4] x) => (float[2,3,4] y) <int64 r = {3}>
+    {
+      y = Loop <body = b (int64 i, bool c, float[2,3,4] z)
+                    => (bool c_out, float[2,3,4] z_out) {
+        c_out = Identity(c)
+        z_out = Loop <body = b2 (int64 i2, bool c2, float[2,3,4] v)
+                          => (bool c2_out, float[2,3,4] v_out) {
+          c2_out = Identity(c2)
+          v_out = MatMul(v, W)
+        }> (r, , z)
+      }> (r, , x)
+    }
+    """
+    model = _model(body, [_weight([4, 4], "W")], opset=17)
+    outer = model.graph.node[0].attribute[0].g
+    for graph in (outer, outer.node[1].attribute[0].g):
+        for info in (graph.input[2], graph.output[1]):
+            info.type.tensor_type.ClearField("shape")
+    assert ModelInfo(model).macs == 9 * _ONE_PASS

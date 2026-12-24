@@ -60,6 +60,15 @@ struct ModelInfo {
 ModelInfo GetModelInfo(const onnx::ModelProto& model,
                        bool run_shape_inference = true);
 
+// Fill in shapes that ONNX shape inference leaves unknown because of a Loop.
+// `model` must already be shape-inferred. ONNX gives a loop-carried value no
+// shape, since it may change from one iteration to the next, so nothing in the
+// body (or after the loop) that depends on it has one either. Here each Loop's
+// carried values are assumed to keep the shape of their initial values, and
+// this is kept only if the body then returns those same shapes, which makes it
+// true for every iteration. Best-effort: `model` keeps its shapes otherwise.
+void PropagateLoopShapes(onnx::ModelProto& model);
+
 // Reduce `model`'s top-level graph to the ``GraphView`` model_metrics.h (and
 // its dependents, e.g. memory_planning.h) operate on: node connectivity plus
 // every fully-known tensor shape/dtype. Shares the exact same shape-inference
