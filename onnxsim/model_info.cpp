@@ -9,10 +9,12 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "model_metrics.h"
+#include "onnx/defs/tensor_proto_util.h"
 #include "onnx/shape_inference/implementation.h"
 
 namespace {
@@ -241,11 +243,107 @@ SymExpr AttentionScoreBytes(const onnx::NodeProto& node, const ShapeMap& shapes,
   return batch * heads * sq * skv * esize;
 }
 
+// A graph together with the graphs enclosing it, innermost first.
+struct Scope {
+  const onnx::GraphProto* graph;
+  const Scope* outer;
+};
+
+// The value of the one-element INT64 or BOOL constant `name` (an initializer or
+// a Constant node's output, seen through Identity) visible from `scope`, or
+// nullopt when it is not one.
+std::optional<int64_t> ConstantScalar(std::string name, const Scope* scope) {
+  auto read = [](const onnx::TensorProto& t) -> std::optional<int64_t> {
+    int64_t elements = 1;
+    for (int64_t d : t.dims()) elements *= d;
+    if (elements != 1 || t.data_location() == onnx::TensorProto::EXTERNAL) {
+      return std::nullopt;
+    }
+    if (t.data_type() == onnx::TensorProto::INT64) {
+      const auto data = onnx::ParseData<int64_t>(&t);
+      if (data.size() == 1) return data[0];
+    } else if (t.data_type() == onnx::TensorProto::BOOL) {
+      if (t.raw_data().size() == 1) return t.raw_data()[0] != 0 ? 1 : 0;
+      if (t.int32_data_size() == 1) return t.int32_data(0) != 0 ? 1 : 0;
+    }
+    return std::nullopt;
+  };
+  for (; scope != nullptr; scope = scope->outer) {
+    const onnx::GraphProto& graph = *scope->graph;
+    for (const auto& initializer : graph.initializer()) {
+      if (initializer.name() == name) return read(initializer);
+    }
+    // Backwards: a node only reads what earlier nodes produce, so one pass
+    // follows a whole chain of Identity nodes.
+    for (int i = graph.node_size() - 1; i >= 0; --i) {
+      const onnx::NodeProto& node = graph.node(i);
+      if (node.output_size() == 0 || node.output(0) != name) continue;
+      if (node.op_type() == "Identity" && node.input_size() == 1) {
+        name = node.input(0);
+        for (const auto& initializer : graph.initializer()) {
+          if (initializer.name() == name) return read(initializer);
+        }
+        continue;
+      }
+      if (node.op_type() == "Constant") {
+        for (const auto& attr : node.attribute()) {
+          if (attr.name() == "value" && attr.has_t()) return read(attr.t());
+          if (attr.name() == "value_int") return attr.i();
+        }
+      }
+      return std::nullopt;
+    }
+    for (const auto& input : graph.input()) {
+      if (input.name() == name) return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+// How often a node's subgraphs run, for NodeView::subgraph_runs: the trip count
+// of a Loop that has a constant one and cannot stop before reaching it, 1 for
+// anything else (a Loop whose number of iterations depends on its data, If,
+// ...).
+int64_t SubgraphRuns(const onnx::NodeProto& node, const Scope& scope) {
+  if (node.op_type() != "Loop" || node.input_size() == 0) return 1;
+  const onnx::GraphProto* body = nullptr;
+  for (const auto& attr : node.attribute()) {
+    if (attr.name() == "body" && attr.has_g()) body = &attr.g();
+  }
+  if (body == nullptr || body->input_size() < 2 || body->output_size() < 1) {
+    return 1;
+  }
+  if (node.input_size() > 1 && !node.input(1).empty()) {
+    const auto start = ConstantScalar(node.input(1), &scope);
+    if (!start) return 1;
+    if (*start == 0) return 0;
+  }
+  if (node.input(0).empty()) return 1;
+  const auto trips = ConstantScalar(node.input(0), &scope);
+  if (!trips) return 1;
+  // The body keeps going when its condition output is its condition input
+  // (possibly through Identity nodes) or a constant true.
+  std::string cond = body->output(0).name();
+  for (int i = body->node_size() - 1; i >= 0; --i) {
+    const onnx::NodeProto& n = body->node(i);
+    if (n.op_type() == "Identity" && n.input_size() == 1 &&
+        n.output_size() == 1 && n.output(0) == cond) {
+      cond = n.input(0);
+    }
+  }
+  if (cond != body->input(1).name()) {
+    const Scope inner{body, &scope};
+    if (ConstantScalar(cond, &inner).value_or(0) == 0) return 1;
+  }
+  return std::max<int64_t>(*trips, 0);
+}
+
 // Reduce a graph (and its control-flow subgraphs) to a GraphView. Shapes and
 // dtypes are inherited by value so a subgraph sees the tensors captured from
 // its enclosing scope, exactly as the Python metrics thread them down.
 GraphView BuildGraphView(const onnx::GraphProto& graph, ShapeMap shapes,
-                         DTypeMap dtypes) {
+                         DTypeMap dtypes, const Scope* outer = nullptr) {
+  const Scope scope{&graph, outer};
   GraphView view;
   view.shapes = std::move(shapes);
   view.dtypes = std::move(dtypes);
@@ -288,6 +386,7 @@ GraphView BuildGraphView(const onnx::GraphProto& graph, ShapeMap shapes,
     node_view.op_type = node.op_type();
     for (const auto& name : node.input()) node_view.inputs.push_back(name);
     for (const auto& name : node.output()) node_view.outputs.push_back(name);
+    node_view.subgraph_runs = SubgraphRuns(node, scope);
     node_view.attention_score_bytes =
         AttentionScoreBytes(node, view.shapes, view.dtypes);
     for (const auto& attr : node.attribute()) {
@@ -298,16 +397,168 @@ GraphView BuildGraphView(const onnx::GraphProto& graph, ShapeMap shapes,
     for (const auto& attr : node.attribute()) {
       if (attr.has_g()) {
         node_view.subgraphs.push_back(
-            BuildGraphView(attr.g(), view.shapes, view.dtypes));
+            BuildGraphView(attr.g(), view.shapes, view.dtypes, &scope));
       }
       for (const auto& subgraph : attr.graphs()) {
         node_view.subgraphs.push_back(
-            BuildGraphView(subgraph, view.shapes, view.dtypes));
+            BuildGraphView(subgraph, view.shapes, view.dtypes, &scope));
       }
     }
     view.nodes.push_back(std::move(node_view));
   }
   return view;
+}
+
+// --- Shapes of loop-carried values -------------------------------------------
+
+// The value infos of a graph and all its subgraphs, to undo a tentative shape.
+class ValueInfoSnapshot {
+ public:
+  explicit ValueInfoSnapshot(onnx::GraphProto* graph)
+      : graph_(graph),
+        input_(graph->input()),
+        output_(graph->output()),
+        value_info_(graph->value_info()) {
+    for (auto& node : *graph->mutable_node()) {
+      for (auto& attr : *node.mutable_attribute()) {
+        if (attr.has_g()) nested_.emplace_back(attr.mutable_g());
+        for (auto& g : *attr.mutable_graphs()) nested_.emplace_back(&g);
+      }
+    }
+  }
+
+  void Restore() const {
+    *graph_->mutable_input() = input_;
+    *graph_->mutable_output() = output_;
+    *graph_->mutable_value_info() = value_info_;
+    for (const auto& nested : nested_) nested.Restore();
+  }
+
+ private:
+  using ValueInfos = std::remove_const_t<
+      std::remove_reference_t<decltype(onnx::GraphProto().input())>>;
+  onnx::GraphProto* graph_;
+  ValueInfos input_, output_, value_info_;
+  std::vector<ValueInfoSnapshot> nested_;
+};
+
+// The shape recorded for `name` in the innermost graph of `scope` that knows
+// the value, or nullopt when it is not fully known.
+std::optional<onnx::TensorShapeProto> RecordedShape(const std::string& name,
+                                                    const Scope* scope) {
+  for (; scope != nullptr; scope = scope->outer) {
+    for (const auto& initializer : scope->graph->initializer()) {
+      if (initializer.name() != name) continue;
+      onnx::TensorShapeProto shape;
+      for (int64_t d : initializer.dims()) shape.add_dim()->set_dim_value(d);
+      return shape;
+    }
+    for (const auto* infos : {&scope->graph->input(), &scope->graph->output(),
+                              &scope->graph->value_info()}) {
+      for (const auto& info : *infos) {
+        if (info.name() != name) continue;
+        if (!info.type().tensor_type().has_shape()) return std::nullopt;
+        const auto& shape = info.type().tensor_type().shape();
+        for (const auto& dim : shape.dim()) {
+          if (!dim.has_dim_value() && dim.dim_param().empty()) {
+            return std::nullopt;
+          }
+        }
+        return shape;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool SameShape(const onnx::TensorShapeProto& a,
+               const onnx::TensorShapeProto& b) {
+  if (a.dim_size() != b.dim_size()) return false;
+  for (int i = 0; i < a.dim_size(); ++i) {
+    if (a.dim(i).has_dim_value() != b.dim(i).has_dim_value() ||
+        a.dim(i).dim_value() != b.dim(i).dim_value() ||
+        a.dim(i).dim_param() != b.dim(i).dim_param()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Record `shape` for the node output `name` of `graph`.
+void RecordShape(onnx::GraphProto* graph, const std::string& name,
+                 int32_t elem_type, const onnx::TensorShapeProto& shape) {
+  for (auto* infos : {graph->mutable_output(), graph->mutable_value_info()}) {
+    for (auto& info : *infos) {
+      if (info.name() == name) {
+        *info.mutable_type()->mutable_tensor_type()->mutable_shape() = shape;
+        return;
+      }
+    }
+  }
+  auto* info = graph->add_value_info();
+  info->set_name(name);
+  info->mutable_type()->mutable_tensor_type()->set_elem_type(elem_type);
+  *info->mutable_type()->mutable_tensor_type()->mutable_shape() = shape;
+}
+
+// PropagateLoopShapes for the Loops of `graph`, a graph of `model`.
+void PropagateLoopShapesIn(onnx::ModelProto& model, onnx::GraphProto* graph,
+                           const Scope* outer) {
+  const Scope scope{graph, outer};
+  for (auto& node : *graph->mutable_node()) {
+    if (node.op_type() != "Loop") {
+      for (auto& attr : *node.mutable_attribute()) {
+        if (attr.has_g()) {
+          PropagateLoopShapesIn(model, attr.mutable_g(), &scope);
+        }
+      }
+      continue;
+    }
+    onnx::GraphProto* body = nullptr;
+    for (auto& attr : *node.mutable_attribute()) {
+      if (attr.name() == "body" && attr.has_g()) body = attr.mutable_g();
+    }
+    if (body == nullptr) continue;
+    const int carried = node.input_size() - 2;
+    if (carried > 0 && body->input_size() == carried + 2 &&
+        body->output_size() > carried && node.output_size() >= carried) {
+      const ValueInfoSnapshot snapshot(&*model.mutable_graph());
+      std::vector<std::pair<int, onnx::TensorShapeProto>> assumed;
+      for (int i = 0; i < carried; ++i) {
+        const auto& type = body->input(i + 2).type();
+        if (!type.has_tensor_type() || type.tensor_type().has_shape()) continue;
+        if (auto shape = RecordedShape(node.input(i + 2), &scope)) {
+          *body->mutable_input(i + 2)
+               ->mutable_type()
+               ->mutable_tensor_type()
+               ->mutable_shape() = *shape;
+          assumed.emplace_back(i, std::move(*shape));
+        }
+      }
+      if (!assumed.empty()) {
+        onnx::shape_inference::InferShapes(model);
+        PropagateLoopShapesIn(model, body, &scope);
+        const Scope inner{body, &scope};
+        bool holds = true;
+        for (const auto& [i, shape] : assumed) {
+          const auto next = RecordedShape(body->output(i + 1).name(), &inner);
+          holds = holds && next && SameShape(*next, shape);
+        }
+        if (holds) {
+          for (const auto& [i, shape] : assumed) {
+            if (node.output(i).empty()) continue;
+            RecordShape(graph, node.output(i),
+                        body->input(i + 2).type().tensor_type().elem_type(),
+                        shape);
+          }
+          onnx::shape_inference::InferShapes(model);
+          continue;
+        }
+        snapshot.Restore();
+      }
+    }
+    PropagateLoopShapesIn(model, body, &scope);
+  }
 }
 
 // The string form of a metric for metadata_props, mirroring Python's
@@ -423,6 +674,15 @@ void AppendCapped(std::string& out, const std::vector<std::string>& lines,
 
 }  // namespace
 
+void PropagateLoopShapes(onnx::ModelProto& model) {
+  const ValueInfoSnapshot snapshot(model.mutable_graph());
+  try {
+    PropagateLoopShapesIn(model, model.mutable_graph(), nullptr);
+  } catch (...) {
+    snapshot.Restore();
+  }
+}
+
 void AnnotateModelInfo(onnx::ModelProto& model) {
   // Model-level totals (and model_size) come from the model as given, before we
   // add any metadata_props, so the reported size matches the Python annotator.
@@ -443,6 +703,7 @@ void AnnotateModelInfo(onnx::ModelProto& model) {
   onnx::ModelProto inferred = model;
   try {
     onnx::shape_inference::InferShapes(inferred);
+    PropagateLoopShapes(inferred);
   } catch (...) {
   }
   const GraphView view =
@@ -495,6 +756,7 @@ onnxsim::GraphView GetGraphView(const onnx::ModelProto& model,
     inferred = model;
     try {
       onnx::shape_inference::InferShapes(inferred);
+      PropagateLoopShapes(inferred);
     } catch (...) {
     }
     graph = &inferred.graph();

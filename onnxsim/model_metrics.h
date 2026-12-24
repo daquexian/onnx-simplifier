@@ -41,6 +41,10 @@ struct NodeView {
   std::vector<std::string> outputs;
   std::map<std::string, int64_t> attr_ints;  // only the INT attributes
   std::vector<GraphView> subgraphs;          // bodies of If / Loop / Scan ...
+  // How many times the subgraphs run: a Loop's trip count when it is known to
+  // run exactly that often, 1 otherwise. Scales MACs and traffic, not the peak
+  // footprint (iterations run one after another).
+  int64_t subgraph_runs = 1;
   // Bytes of the S x S score matrix a *materializing* attention kernel holds
   // for this node (the C++ twin of model_info.py's _attention_score_bytes,
   // filled in by model_info.cpp's BuildGraphView). Zero for non-attention ops
@@ -73,7 +77,8 @@ struct Metrics {
   SymExpr mem_access;
 };
 
-// Total MACs and forward-pass memory traffic of a graph (recursing subgraphs).
+// Total MACs and forward-pass memory traffic of a graph, recursing into
+// subgraphs (each counted NodeView::subgraph_runs times).
 Metrics ComputeMetrics(const GraphView& graph);
 
 // MACs of a single node (0 for ops without a counter or with unknown shapes),

@@ -350,6 +350,85 @@ def _attention_score_traffic(
     return 0 if score is None else 2 * score
 
 
+def _constant_scalar(name: str, scopes: Tuple[onnx.GraphProto, ...]) -> Optional[int]:
+    """The value of the one-element INT64 or BOOL constant ``name`` (an initializer
+    or a ``Constant`` node's output, seen through ``Identity``) visible from
+    ``scopes``, or None. ``scopes`` is a graph and the graphs enclosing it,
+    innermost first."""
+
+    def read(tensor: onnx.TensorProto) -> Optional[int]:
+        if (
+            tensor.data_type not in (onnx.TensorProto.INT64, onnx.TensorProto.BOOL)
+            or math.prod(tensor.dims) != 1
+            or uses_external_data(tensor)
+        ):
+            return None
+        return int(numpy_helper.to_array(tensor).reshape(-1)[0])
+
+    for graph in scopes:
+        initializers = {t.name: t for t in graph.initializer}
+        if name in initializers:
+            return read(initializers[name])
+        # Backwards: a node only reads what earlier nodes produce, so one pass
+        # follows a whole chain of Identity nodes.
+        for node in reversed(graph.node):
+            if not node.output or node.output[0] != name:
+                continue
+            if node.op_type == "Identity" and len(node.input) == 1:
+                name = node.input[0]
+                if name in initializers:
+                    return read(initializers[name])
+                continue
+            if node.op_type == "Constant":
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.HasField("t"):
+                        return read(attr.t)
+                    if attr.name == "value_int":
+                        return attr.i
+            return None
+        if any(i.name == name for i in graph.input):
+            return None
+    return None
+
+
+def _contains_loop(graph: onnx.GraphProto) -> bool:
+    return any(
+        n.op_type == "Loop"
+        or any(_contains_loop(g) for a in n.attribute for g in [a.g, *a.graphs])
+        for n in graph.node
+    )
+
+
+def _subgraph_runs(node: onnx.NodeProto, scopes: Tuple[onnx.GraphProto, ...]) -> int:
+    """How often ``node``'s subgraphs run: the trip count of a ``Loop`` that has a
+    constant one and cannot stop before reaching it, 1 for anything else (a
+    ``Loop`` whose number of iterations depends on its data, ``If``, ...). The
+    Python twin of model_info.cpp's ``SubgraphRuns``."""
+    if node.op_type != "Loop" or not node.input:
+        return 1
+    body = next((a.g for a in node.attribute if a.name == "body"), None)
+    if body is None or len(body.input) < 2 or not body.output:
+        return 1
+    if len(node.input) > 1 and node.input[1]:
+        start = _constant_scalar(node.input[1], scopes)
+        if start is None:
+            return 1
+        if start == 0:
+            return 0
+    trips = _constant_scalar(node.input[0], scopes) if node.input[0] else None
+    if trips is None:
+        return 1
+    # The body keeps going when its condition output is its condition input
+    # (possibly through Identity nodes) or a constant true.
+    cond = body.output[0].name
+    for n in reversed(body.node):
+        if n.op_type == "Identity" and len(n.input) == 1 and n.output[0] == cond:
+            cond = n.input[0]
+    if cond != body.input[1].name and not _constant_scalar(cond, (body,) + scopes):
+        return 1
+    return max(trips, 0)
+
+
 def _node_memory_access(
     node: onnx.NodeProto,
     shapes: ShapeMap,
@@ -391,7 +470,10 @@ def _node_memory_access(
 
 
 def _attention_traffic(
-    graph: onnx.GraphProto, inherited_shapes: ShapeMap, inherited_dtypes: DTypeMap
+    graph: onnx.GraphProto,
+    inherited_shapes: ShapeMap,
+    inherited_dtypes: DTypeMap,
+    outer: Tuple[onnx.GraphProto, ...] = (),
 ) -> Macs:
     """Total extra score-matrix traffic of materialized attention over ``graph``
     and its control-flow subgraphs. Only the attention nodes contribute; this is
@@ -408,7 +490,9 @@ def _attention_traffic(
                 sub_graphs.append(attr.g)
             sub_graphs.extend(attr.graphs)
             for sub_graph in sub_graphs:
-                total += _attention_traffic(sub_graph, shapes, dtypes)
+                total += _subgraph_runs(node, (graph,) + outer) * _attention_traffic(
+                    sub_graph, shapes, dtypes, (graph,) + outer
+                )
     return total
 
 
@@ -815,6 +899,7 @@ def _kernel_traffic(
     stride_aware: bool = False,
     cache_line_bytes: int = _CACHE_LINE_BYTES,
     cache_bytes: int = _STRIDE_CACHE_BYTES,
+    outer: Tuple[onnx.GraphProto, ...] = (),
 ) -> Macs:
     """Total bytes moved by ``graph``'s kernels, control-flow bodies included.
 
@@ -823,6 +908,7 @@ def _kernel_traffic(
     """
     shapes = _collect_shapes(graph, inherited_shapes)
     dtypes = _collect_dtypes(graph, inherited_dtypes)
+    scopes = (graph,) + outer
     consumers: Dict[str, List[int]] = defaultdict(list)
     for i, node in enumerate(graph.node):
         for name in node.input:
@@ -868,22 +954,30 @@ def _kernel_traffic(
                 )
                 if _is_std_domain(node) and node.op_type in _KERNEL_MULTIPASS_OPS:
                     traffic = traffic + nbytes(node.input[0]) if node.input else traffic
+            runs = _subgraph_runs(node, scopes)
             for attr in node.attribute:
                 bodies = ([attr.g] if attr.HasField("g") else []) + list(attr.graphs)
                 for body in bodies:
-                    traffic = traffic + _kernel_traffic(
+                    body_breakdown: Optional[Dict[str, Macs]] = (
+                        None if breakdown is None else {}
+                    )
+                    traffic = traffic + runs * _kernel_traffic(
                         body,
                         shapes,
                         dtypes,
                         attention_tiled,
-                        breakdown,
+                        body_breakdown,
                         view_mode,
                         flash_attention,
                         reduction_fusion,
                         stride_aware,
                         cache_line_bytes,
                         cache_bytes,
+                        scopes,
                     )
+                    if breakdown is not None and body_breakdown is not None:
+                        for op, moved in body_breakdown.items():
+                            breakdown[op] = breakdown.get(op, 0) + runs * moved
             key = node.op_type
         else:
             produced = {o for n in members for o in n.output if o}
@@ -1030,7 +1124,7 @@ def _kernel_graph(model: onnx.ModelProto, decompose: bool) -> onnx.ModelProto:
         # inside local bodies, e.g. a LayerNormalization in an outlined block),
         # then inline the functions the lowering produced.
         inlined = _inline_local_function_calls(copy.deepcopy(model))
-        expanded = ModelInfo._expanded_macs_model(inlined)
+        expanded = ModelInfo._expanded_macs_model(inlined, compute_only=False)
         if expanded is not None:
             inlined = _inline_local_function_calls(expanded)
         return ModelInfo._infer_shapes(inlined)
@@ -1226,7 +1320,16 @@ def _schema_function_body(
     return body
 
 
-def _expand_schema_functions(model: onnx.ModelProto) -> None:
+def _has_counted_op(nodes: Iterable[onnx.NodeProto]) -> bool:
+    """Whether any of ``nodes``, or of the nodes in their subgraphs, has MACs."""
+    return any(
+        n.op_type in _MAC_COUNTERS
+        or any(_has_counted_op(g.node) for a in n.attribute for g in [a.g, *a.graphs])
+        for n in nodes
+    )
+
+
+def _expand_schema_functions(model: onnx.ModelProto, compute_only: bool = True) -> None:
     """In place: turn schema-registered function ops that have no bespoke MAC
     counter into uniquely-named model-local functions, so a later inlining pass
     exposes the compute (MatMuls, Convs, ...) inside their bodies.
@@ -1234,6 +1337,11 @@ def _expand_schema_functions(model: onnx.ModelProto) -> None:
     Best-effort and top-level only: a node whose body cannot be generated is
     left untouched (and thus counts as 0, as before). Ops with a bespoke counter
     are skipped so their exact counters keep winning.
+
+    With ``compute_only``, so is an op whose body holds nothing with MACs (e.g.
+    LayerNormalization, Softmax): expanding it would leave the MACs alone, but
+    charge every intermediate of the body to the memory metrics, and make them
+    symbolic when the body computes shapes at run time.
     """
     opsets = {imp.domain: imp.version for imp in model.opset_import}
     types = _type_map(ModelInfo._infer_shapes(model).graph)
@@ -1243,7 +1351,7 @@ def _expand_schema_functions(model: onnx.ModelProto) -> None:
         if node.op_type in _MAC_COUNTERS or (node.domain, node.op_type) in existing:
             continue
         body = _schema_function_body(node, types, opsets)
-        if body is None:
+        if body is None or (compute_only and not _has_counted_op(body.node)):
             continue
         domain = f"__macs_expand_{i}"
         body.name = f"{node.op_type}__expanded"
@@ -1319,7 +1427,10 @@ class ModelInfo:
        MAC total while op counts still list the function op itself: model-local
        functions (and nested ones) are inlined, and schema-registered function
        ops without a bespoke counter fall back to their context-dependent body
-       (best-effort).
+       (best-effort) if it contains any of the operators above. A ``Loop`` body
+       counts as many times as the loop runs when its trip count is a constant
+       and it cannot stop early, and once otherwise; ``mem_access`` follows the
+       same rule.
     5. Memory metrics, derived statically from the same inferred shapes (no
        runtime execution needed):
        - ``mem_access``: total bytes read and written across a forward pass --
@@ -1348,6 +1459,7 @@ class ModelInfo:
         inherited_shapes: Optional[ShapeMap] = None,
         inherited_dtypes: Optional[DTypeMap] = None,
         attention_tiled: bool = True,
+        outer: Tuple[onnx.GraphProto, ...] = (),
     ) -> Tuple[Dict[str, int], Macs, Macs]:
         if inherited_shapes is None:
             inherited_shapes = {}
@@ -1373,6 +1485,7 @@ class ModelInfo:
             mem_access += _node_memory_access(
                 node, shapes, dtypes, attention_tiled=attention_tiled
             )
+            runs = _subgraph_runs(node, (graph,) + outer)
             for attr in node.attribute:
                 sub_graphs = []
                 if attr.HasField("g"):
@@ -1380,7 +1493,7 @@ class ModelInfo:
                 sub_graphs.extend(attr.graphs)
                 for sub_graph in sub_graphs:
                     sub_op_nums, sub_macs, sub_mem = self.get_info(
-                        sub_graph, shapes, dtypes, attention_tiled
+                        sub_graph, shapes, dtypes, attention_tiled, (graph,) + outer
                     )
                     op_nums = defaultdict(
                         int,
@@ -1389,8 +1502,8 @@ class ModelInfo:
                             for k in set(op_nums) | set(sub_op_nums)
                         },
                     )
-                    macs += sub_macs
-                    mem_access += sub_mem
+                    macs += runs * sub_macs
+                    mem_access += runs * sub_mem
         op_nums["Constant"] += len(graph.initializer)
         return op_nums, macs, mem_access
 
@@ -1479,7 +1592,9 @@ class ModelInfo:
         self.memory_footprint = footprint
 
     @staticmethod
-    def _expanded_macs_model(model: onnx.ModelProto) -> Optional[onnx.ModelProto]:
+    def _expanded_macs_model(
+        model: onnx.ModelProto, compute_only: bool = True
+    ) -> Optional[onnx.ModelProto]:
         """A shape-inferred model with function bodies exposed for MAC counting,
         or None when there is nothing to expand.
 
@@ -1493,7 +1608,7 @@ class ModelInfo:
             return None
         try:
             work = copy.deepcopy(model)
-            _expand_schema_functions(work)
+            _expand_schema_functions(work, compute_only)
             if not work.functions:
                 return None
             inlined = onnx_inliner.inline_local_functions(work)
@@ -1505,6 +1620,18 @@ class ModelInfo:
                 stacklevel=2,
             )
             return None
+
+    @staticmethod
+    def _propagate_loop_shapes(model: onnx.ModelProto) -> onnx.ModelProto:
+        """Add the shapes of loop-carried values, which ONNX shape inference leaves
+        unknown, to the shape-inferred ``model`` (C++ ``PropagateLoopShapes``)."""
+        if not _contains_loop(model.graph):
+            return model
+        from onnxsim import onnxsim_cpp2py_export as _C
+
+        return onnx.load_model_from_string(
+            _C._propagate_loop_shapes(model.SerializeToString())
+        )
 
     @staticmethod
     def _infer_shapes(
@@ -1519,7 +1646,7 @@ class ModelInfo:
         if infer_symbolic_shapes is not None:
             try:
                 inferred = infer_symbolic_shapes(onnx_ir.from_proto(model))
-                return onnx_ir.to_proto(inferred)
+                return ModelInfo._propagate_loop_shapes(onnx_ir.to_proto(inferred))
             except Exception as e:
                 warnings.warn(
                     f"onnx-shape-inference failed ({e}); falling back to "
@@ -1527,7 +1654,9 @@ class ModelInfo:
                     stacklevel=2,
                 )
         try:
-            return shape_inference.infer_shapes(model, data_prop=data_prop)
+            return ModelInfo._propagate_loop_shapes(
+                shape_inference.infer_shapes(model, data_prop=data_prop)
+            )
         except Exception as e:
             # Shape inference can fail (e.g. models > 2GB); MACs then fall back
             # to 0 for nodes without pre-existing value_info.
@@ -1952,6 +2081,7 @@ def _annotate_graph(
     inherited_shapes: ShapeMap,
     inherited_dtypes: DTypeMap,
     attention_tiled: bool = True,
+    outer: Tuple[onnx.GraphProto, ...] = (),
 ) -> Tuple[Macs, Macs]:
     """Write per-node and per-value metrics onto ``graph`` in place and return
     the graph's ``(macs, mem_access)`` subtotal.
@@ -1993,6 +2123,7 @@ def _annotate_graph(
         _set_metadata(node, prefix + "mem_access", _metric_str(node_mem))
         macs += node_macs
         mem_access += node_mem
+        runs = _subgraph_runs(node, (graph,) + outer)
         for attr in node.attribute:
             sub_graphs = []
             if attr.HasField("g"):
@@ -2000,10 +2131,10 @@ def _annotate_graph(
             sub_graphs.extend(attr.graphs)
             for sub_graph in sub_graphs:
                 sub_macs, sub_mem = _annotate_graph(
-                    sub_graph, prefix, shapes, dtypes, attention_tiled
+                    sub_graph, prefix, shapes, dtypes, attention_tiled, (graph,) + outer
                 )
-                macs += sub_macs
-                mem_access += sub_mem
+                macs += runs * sub_macs
+                mem_access += runs * sub_mem
 
     _set_metadata(graph, prefix + "macs", _metric_str(macs))
     _set_metadata(graph, prefix + "flops", _metric_str(macs * 2))

@@ -115,6 +115,37 @@ void TestMemAccessAndPeak() {
   assert(PeakMemoryFootprint(g).to_int() == wb + xb + yb);
 }
 
+void TestSubgraphRuns() {
+  // A MatMul [2,4] x [4,4] in a Loop body that runs 5 times.
+  GraphView body;
+  body.shapes["z"] = {SymExpr(2), SymExpr(4)};
+  body.shapes["w"] = {SymExpr(4), SymExpr(4)};
+  body.shapes["o"] = {SymExpr(2), SymExpr(4)};
+  for (const char* n : {"z", "w", "o"}) body.dtypes[n] = 4;  // float32
+  body.inputs = {"z"};
+  body.outputs = {"o"};
+  body.initializers = {"w"};
+  NodeView matmul;
+  matmul.op_type = "MatMul";
+  matmul.inputs = {"z", "w"};
+  matmul.outputs = {"o"};
+  body.nodes = {matmul};
+
+  GraphView g;
+  NodeView loop;
+  loop.op_type = "Loop";
+  loop.subgraphs = {body};
+  g.nodes = {loop};
+  const int64_t peak = PeakMemoryFootprint(g).to_int();
+  assert(ComputeMetrics(g).macs.to_int() == 32);
+
+  g.nodes[0].subgraph_runs = 5;
+  const Metrics m = ComputeMetrics(g);
+  assert(m.macs.to_int() == 5 * 32);
+  assert(m.mem_access.to_int() == 5 * (8 + 16 + 8) * 4);
+  assert(PeakMemoryFootprint(g).to_int() == peak);  // one pass at a time
+}
+
 void TestFormatting() {
   assert(HumanReadableNum(SymExpr(1500)) == "1.5K");
   assert(HumanReadableSize(SymExpr(1536)) == "1.5KiB");
@@ -141,6 +172,7 @@ int main() {
   TestMatMulSymbolic();
   TestAttention4D();
   TestMemAccessAndPeak();
+  TestSubgraphRuns();
   TestFormatting();
   std::cout << "all model_metrics tests passed\n";
   return 0;

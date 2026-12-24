@@ -245,8 +245,9 @@ Metrics ComputeMetrics(const GraphView& graph) {
         metrics.mem_access + NodeMemAccess(node, graph.shapes, graph.dtypes);
     for (const GraphView& sub : node.subgraphs) {
       const Metrics sub_metrics = ComputeMetrics(sub);
-      metrics.macs = metrics.macs + sub_metrics.macs;
-      metrics.mem_access = metrics.mem_access + sub_metrics.mem_access;
+      const SymExpr runs(node.subgraph_runs);
+      metrics.macs = metrics.macs + sub_metrics.macs * runs;
+      metrics.mem_access = metrics.mem_access + sub_metrics.mem_access * runs;
     }
   }
   return metrics;

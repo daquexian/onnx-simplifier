@@ -433,6 +433,20 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
       },
       "model_bytes"_a, "run_shape_inference"_a = true);
 
+  // Shapes of loop-carried values, for a shape-inferred model (see
+  // PropagateLoopShapes in model_info.h).
+  m.def(
+      "_propagate_loop_shapes",
+      [](const py::bytes& model_bytes) -> py::bytes {
+        onnx::ModelProto model;
+        onnx::ParseProtoFromBytes(&model, model_bytes.c_str(),
+                                  model_bytes.size());
+        PropagateLoopShapes(model);
+        const std::string out = model.SerializeAsString();
+        return py::bytes(out.data(), out.size());
+      },
+      "model_bytes"_a);
+
   // Compute a static activation-memory plan (see memory_planning.h): a byte
   // offset for every tensor whose size is concretely known, packed into one
   // shared arena by reusing space from tensors whose liveness has ended,
