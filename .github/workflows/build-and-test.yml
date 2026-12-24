@@ -135,6 +135,18 @@ jobs:
       uses: pypa/cibuildwheel@v4.4.0
       env:
         CIBW_BUILD: "${{ matrix.py_ver }}-*"
+    # proved-grad.yml's "Portable C build" for macOS: the generated C of the
+    # proved autograd (third_party/proved_autograd), built by itself with the
+    # system compiler, against nfcxx's fixtures. Here because this job has a
+    # macOS runner; after the wheel, so that the library is not packed into it.
+    - name: Check the proved autograd's C against its fixtures
+      if: ${{ !cancelled() && startsWith(matrix.os, 'macos') && matrix.py_ver == 'cp311' }}
+      env:
+        CC: cc
+        PYTHON: python3
+      run: |
+        bash scripts/build_proved_autograd.sh
+        python3 scripts/check_proved_autograd.py "$PWD/onnxsim/libonnx_autograd.dylib" third_party/proved_autograd/cases
     - name: Check ABI3
       run: |
         pip install abi3audit

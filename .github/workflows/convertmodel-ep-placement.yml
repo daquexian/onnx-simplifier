@@ -34,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       require_webnn:
-        description: "Fail the WebNN job if no WebNN device is reachable here (ORT_REQUIRE_WEBNN)"
+        description: "Fail the WebNN check if no WebNN device is reachable here (ORT_REQUIRE_WEBNN)"
         type: boolean
         default: false
   pull_request:
@@ -61,10 +61,14 @@ permissions:
   contents: read
 
 jobs:
-  webgpu-attention-placement:
-    name: WebGPU Attention mask fallback (required)
+  ep-placement:
+    name: WebGPU and WebNN placement (macOS)
     runs-on: macos-15
-    timeout-minutes: 10
+    # One job for all of them: hosted macOS arm64 runners are scarce, and a job
+    # that gets none within 15 minutes is cancelled. The checks take seconds to
+    # a few minutes; installing Chromium is most of the rest. Each is a step of
+    # its own and runs whether or not the ones before it passed.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -74,28 +78,17 @@ jobs:
         working-directory: scripts/convertmodel
         run: npm ci
       - name: Install Chromium for Playwright
+        id: browser
         working-directory: scripts/convertmodel
         run: npx playwright install chromium
-      - name: Run the WebGPU Attention EP-placement check
+      - name: WebGPU Attention mask fallback (required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-attention-placement
-
-  webnn-reshape-placement:
-    name: WebNN Reshape fallback (best-effort)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebNN Reshape EP-placement check
+      - name: WebNN Reshape fallback (best-effort)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         env:
           ORT_REQUIRE_WEBNN: ${{ inputs.require_webnn && '1' || '' }}

@@ -8,8 +8,9 @@ name: Proved Gradients
 #   regenerate  the committed C is what nfcxx generates at the commit
 #               third_party/proved_autograd/NFCXX_REF names, where the proofs
 #               check and the library agrees with Lean's own compiler;
-#   portable    the C, built by each platform's own compiler (Linux, macOS,
-#               Windows) and inside Pyodide, answers nfcxx's fixtures;
+#   portable    the C, built by each platform's own compiler (Linux, Windows;
+#               macOS in build-and-test.yml) and inside Pyodide, answers
+#               nfcxx's fixtures;
 #   build/test  a wheel built the way a release builds it ships the library,
 #               and the gradient tests pass on it.
 
@@ -87,7 +88,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+        # macOS is checked by build-and-test.yml's macOS wheel job: hosted
+        # macOS runners are scarce, and that job has one.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
     defaults:
       run:
         shell: bash

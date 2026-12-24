@@ -38,7 +38,7 @@ name: convertmodel WebGPU + Hugging Face training demos
 # only ever "attempted and reported" there, never required). Separate from
 # that workflow, and not part of `npm run test:all`, for the same reason
 # apple-integration.yml runs on its own schedule rather than gating every PR:
-# a macOS runner (and, for the first two jobs, a live external network call to
+# a macOS runner (and, for the first two demos, a live external network call to
 # the Hugging Face dataset-server API) are real dependencies this repo's
 # fast/offline test suite should not inherit.
 #
@@ -81,14 +81,14 @@ permissions:
   contents: read
 
 jobs:
-  webgpu-hf-demo:
-    name: WebGPU + Hugging Face training demo
+  webgpu-demos:
+    name: WebGPU training demos (macOS)
     runs-on: macos-15
-    # Generous headroom over the pipeline's own few-minutes budget for
-    # Chromium's one-time download/install; the training run itself is the
-    # part meant to be fast (see the test's own printed step count/elapsed
-    # ms -- a few seconds for 40 steps against this repo's own dev sandbox).
-    timeout-minutes: 10
+    # One job for all of them: hosted macOS arm64 runners are scarce, and a job
+    # that gets none within 15 minutes is cancelled. The checks take seconds to
+    # a few minutes; installing Chromium is most of the rest. Each is a step of
+    # its own and runs whether or not the ones before it passed.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -98,80 +98,30 @@ jobs:
         working-directory: scripts/convertmodel
         run: npm ci
       - name: Install Chromium for Playwright
+        id: browser
         working-directory: scripts/convertmodel
         run: npx playwright install chromium
-      - name: Run the WebGPU + Hugging Face training demo
+      # The training runs are a few seconds each (forty to a few hundred steps of
+      # tiny models). No onnxsim wheel is built here: the step graphs are
+      # generated, committed fixtures (test/make_step_graph_fixtures.py,
+      # tools/onnx-finetune/scripts/generate_nas_step_graphs.py).
+      - name: WebGPU + Hugging Face training demo
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-hf-demo
-
-  webgpu-cifar10-pretrain:
-    name: WebGPU + CIFAR-10 pretraining demo
-    runs-on: macos-15
-    # As webgpu-hf-demo's own comment: this job's own training run is a few
-    # seconds for 60 steps against eight photos (this repo's own dev
-    # sandbox); the rest of the budget is Chromium's one-time install.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU + CIFAR-10 pretraining demo
+      - name: WebGPU + CIFAR-10 pretraining demo
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-cifar10
-
-  webgpu-train-loop-demo:
-    name: WebGPU + onnxsim.compile_training_loop demo
-    runs-on: macos-15
-    # As webgpu-hf-demo's own comment: this job's own training run is a few
-    # steps of a tiny linear regression (well under a second); the rest of
-    # the budget is Chromium's one-time install. No onnxsim wheel build here
-    # -- step_train_loop_demo.onnx/.json are pre-generated, committed
-    # fixtures (test/make_step_graph_fixtures.py's build_train_loop_demo),
-    # the same as the other two jobs' own fixtures.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU + onnxsim.compile_training_loop demo
+      - name: WebGPU + onnxsim.compile_training_loop demo
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-train-loop-demo
-
-  webgpu-nas-search:
-    name: WebGPU NAS search demo
-    runs-on: macos-15
-    # As webgpu-train-loop-demo's own comment: no onnxsim wheel build here --
-    # test/nas_search_candidates/ is a pre-generated, committed fixture
-    # (tools/onnx-finetune/scripts/generate_nas_step_graphs.py's own output),
-    # so this job's own training run is a few hundred steps across four tiny
-    # MLPs (well under a second each); the rest of the budget is Chromium's
-    # one-time install.
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU NAS search demo
+      - name: WebGPU NAS search demo
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-nas-search
