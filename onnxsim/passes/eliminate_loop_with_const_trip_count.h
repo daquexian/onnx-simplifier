@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -60,9 +61,9 @@ namespace onnxsim_passes {
 // Unsqueeze+Concat per output, which is a reasonable follow-up but adds
 // opset-version-dependent node construction this pass doesn't need for the
 // common trip-count/accumulator case).
-struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
+struct EliminateLoopWithConstTripCount final : public FullGraphBasedPass {
   explicit EliminateLoopWithConstTripCount()
-      : PredicateBasedPass(PassType::Nop, PassEfficiency::Complete,
+      : FullGraphBasedPass(PassType::Nop, PassEfficiency::Complete,
                            PassOptimizationType::Compute) {}
 
   std::string getPassName() const override {
@@ -73,21 +74,52 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
   // constant-but-huge trip count from blowing up the graph.
   static constexpr int64_t kMaxUnrollIterations = 1024;
 
-  // The trip count of `loop_node` in `graph`, or nullopt when it is not a known
-  // constant.
-  static std::optional<int64_t> TripCount(Node *loop_node, Graph &graph) {
+  PassAnalysisType getPassAnalysisType() const override {
+    return PassAnalysisType::CountBased;
+  }
+
+  std::shared_ptr<PostPassAnalysis> runPass(Graph &graph) override {
+    return std::make_shared<CountBasedPassAnalysis>(
+        this, UnrollLoops(graph, nullptr), false, false);
+  }
+
+  // Unrolls the loops of `graph` and of its subgraphs, innermost first: a loop
+  // whose body holds another subgraph cannot be unrolled. `outer` reads the
+  // graphs around `graph`, where the constants of a nested loop often are. (A
+  // PredicateBasedPass would only see one graph at a time.)
+  unsigned int UnrollLoops(Graph &graph, const ::onnxsim::LoopGraph *outer) {
+    unsigned int num_changes = 0;
+    ::onnxsim::LoopGraph reader = Reader(graph, outer);
+    for (auto it = graph.begin(); it != graph.end(); ++it) {
+      Node *node = *it;
+      num_changes += DescendOnGraphAttributesAndCount(
+          node, [&](Graph &g) { return UnrollLoops(g, &reader); });
+      if (const auto trips = UnrollableTripCount(node, reader)) {
+        Unroll(node, graph, *trips);
+        it.destroyCurrent();
+        ++num_changes;
+        reader = Reader(graph, outer);  // it refers to nodes of the graph
+      }
+    }
+    return num_changes;
+  }
+
+  // The trip count of `loop_node` in the graph that `graph` reads, or nullopt
+  // when it is not a known constant.
+  static std::optional<int64_t> TripCount(Node *loop_node,
+                                          const ::onnxsim::LoopGraph &graph) {
     const auto &inputs = loop_node->inputs();
     const bool has_cond = inputs[1]->node()->kind() != kUndefined;
     if (!has_cond) {
       // Per the Loop spec, when `cond` is omitted the body runs unconditionally
       // for exactly `trip_count` iterations and cond_out is ignored.
-      const auto trips = ConstantScalar(inputs[0]);
+      const auto trips = graph.constant(inputs[0]->uniqueName());
       return trips ? std::optional<int64_t>(std::max<int64_t>(*trips, 0))
                    : std::nullopt;
     }
     const auto body = loop_node->g(kbody);
     ::onnxsim::LoopDescription loop;
-    loop.outer = Reader(graph, nullptr);
+    loop.outer = graph;
     loop.body = Reader(*body, &loop.outer);
     for (const auto *v : inputs) {
       loop.inputs.push_back(v->node()->kind() == kUndefined ? ""
@@ -120,37 +152,48 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     return ConstantScalar(FetchConstantTensor(v));
   }
 
-  // Reads `graph`, and constants of the graph around it through `outer`.
+  // Reads `graph`, and constants of the graphs around it through `outer`, which
+  // must outlive the reader. The graph is indexed on first use: most graphs
+  // hold no loop to ask about.
   static ::onnxsim::LoopGraph Reader(const Graph &graph,
                                      const ::onnxsim::LoopGraph *outer) {
-    std::unordered_map<std::string, const Value *> values;
-    for (const auto *node : graph.nodes()) {
-      if (node->outputs().size() == 1 && node->kind() != kCaptured &&
-          node->kind() != kUndefined) {
-        values[node->output()->uniqueName()] = node->output();
+    struct Index {
+      bool built = false;
+      std::unordered_map<std::string, const Value *> values;
+      std::unordered_set<std::string> inputs;
+    };
+    const auto lazy = std::make_shared<Index>();
+    const auto index = [&graph, lazy]() -> const Index & {
+      if (!lazy->built) {
+        lazy->built = true;
+        for (const auto *node : graph.nodes()) {
+          if (node->outputs().size() == 1 && node->kind() != kCaptured &&
+              node->kind() != kUndefined) {
+            lazy->values[node->output()->uniqueName()] = node->output();
+          }
+        }
+        for (const auto *v : graph.inputs()) {
+          lazy->inputs.insert(v->uniqueName());
+        }
       }
-    }
-    std::unordered_set<std::string> inputs;
-    for (const auto *v : graph.inputs()) {
-      inputs.insert(v->uniqueName());
-    }
+      return *lazy;
+    };
     ::onnxsim::LoopGraph reader;
-    reader.constant = [&graph, values, inputs, outer](
+    reader.constant = [&graph, index, outer](
                           const std::string &name) -> std::optional<int64_t> {
       // An initializer named like an input is only that input's default.
-      if (inputs.count(name) != 0) return std::nullopt;
+      if (index().inputs.count(name) != 0) return std::nullopt;
       if (const Tensor *t = graph.getInitializer(name)) {
         return ConstantScalar(t);
       }
-      const auto it = values.find(name);
-      if (it != values.end()) return ConstantScalar(it->second);
+      const auto it = index().values.find(name);
+      if (it != index().values.end()) return ConstantScalar(it->second);
       return outer != nullptr ? outer->constant(name) : std::nullopt;
     };
     reader.producer =
-        [values](
-            const std::string &name) -> std::optional<::onnxsim::LoopNode> {
-      const auto it = values.find(name);
-      if (it == values.end()) return std::nullopt;
+        [index](const std::string &name) -> std::optional<::onnxsim::LoopNode> {
+      const auto it = index().values.find(name);
+      if (it == index().values.end()) return std::nullopt;
       const Node *node = it->second->node();
       if (!node->domain().empty() && node->domain() != "ai.onnx") {
         return std::nullopt;
@@ -196,35 +239,38 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     return values;
   }
 
-  bool patternMatchPredicate(Node *node) override {
+  // The number of passes to unroll `node` into, or nullopt when it is not a
+  // Loop that can be unrolled. `graph` reads the graph that holds it.
+  static std::optional<int64_t> UnrollableTripCount(
+      Node *node, const ::onnxsim::LoopGraph &graph) {
     if (node->kind() != kLoop || !node->hasAttribute(kbody)) {
-      return false;
+      return std::nullopt;
     }
     const auto &inputs = node->inputs();
     if (inputs.size() < 2) {
-      return false;
+      return std::nullopt;
     }
     const size_t n = inputs.size() - 2;
     if (node->outputs().size() != n) {
       // Has scan-outputs; not handled by this pass.
-      return false;
+      return std::nullopt;
     }
 
     if (inputs[0]->node()->kind() == kUndefined &&
         inputs[1]->node()->kind() == kUndefined) {
-      return false;  // endless
+      return std::nullopt;  // endless
     }
-    const auto trips = TripCount(node, *node->owningGraph());
+    const auto trips = TripCount(node, graph);
     if (!trips || *trips > kMaxUnrollIterations) {
-      return false;
+      return std::nullopt;
     }
     if (*trips == 0) {
-      return true;  // the body is not needed, whatever it holds
+      return trips;  // the body is not needed, whatever it holds
     }
 
     const auto body = node->g(kbody);
     if (body->inputs().size() != 2 + n || body->outputs().size() != 1 + n) {
-      return false;  // unexpected body signature
+      return std::nullopt;  // unexpected body signature
     }
     // copyAttributes does not rewrite lexical captures inside nested graph
     // attributes. The IR tracks subgraph-bearing nodes sparsely, so use its
@@ -234,19 +280,16 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
       has_nested_graph = has_nested_graph || graph != body.get();
     });
     if (has_nested_graph) {
-      return false;
+      return std::nullopt;
     }
 
-    return true;
+    return trips;
   }
 
-  bool runTransform(Node *loop_node, Graph &graph,
-                    NodeDestroyType &destroy_current) override {
-    auto &parent_graph = graph;
+  // Puts the passes in front of `loop_node`, whose outputs are then unused.
+  static void Unroll(Node *loop_node, Graph &parent_graph, int64_t trip_count) {
     const auto &loop_inputs = loop_node->inputs();
     const size_t n = loop_inputs.size() - 2;
-
-    const int64_t trip_count = TripCount(loop_node, graph).value();
 
     std::vector<Value *> carry(n);
     for (size_t j = 0; j < n; ++j) {
@@ -397,8 +440,6 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
       }
       output->replaceAllUsesWith(carry[j]);
     }
-    destroy_current = DestroyOne;
-    return true;
   }
 };
 
