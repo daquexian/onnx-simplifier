@@ -60,25 +60,37 @@ def test_a_model_not_need_simplification():
 
 
 def test_exprimental_simplify_subgraph():
-    class WithSubGraph(torch.nn.Module):
-        def __init__(self):
-            super(WithSubGraph, self).__init__()
-
-        def forward(self, x):
-            if x.sum() > 1.0:
-                # NOTE: even onnxsim cannot simplify it,
-                # a canonical pass in onnx-optimizer is needed for it.
-                # so this test only tests that include_subgraph doesn't
-                # result in invalid model in this case
-                return 3 + x + 3
-            else:
-                return x + 4
-
-    net = torch.jit.script(WithSubGraph())
-    dummy_input = torch.randn(2)
-    sim_model = export_simplify_and_check_by_python_api(
-        net, dummy_input, simplify_kwargs={"include_subgraph": True}
+    # What torch.onnx.export gave for a scripted module with data-dependent
+    # control flow, before torch dropped torch.jit.script:
+    #   return 3 + x + 3 if x.sum() > 1.0 else x + 4
+    model = parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["": 20]>
+        g (float[2] x) => (float[2] y) {
+          sum = ReduceSum<keepdims = 0>(x)
+          one = Constant<value = float {1}>()
+          greater = Greater(sum, one)
+          cond = Cast<to = 9>(greater)
+          y = If(cond) <
+            then_branch = then_graph () => (float[2] t) {
+              three = Constant<value = float {3}>()
+              h = Add(x, three)
+              three2 = Constant<value = float {3}>()
+              t = Add(h, three2)
+            },
+            else_branch = else_graph () => (float[2] e) {
+              four = Constant<value = float {4}>()
+              e = Add(x, four)
+            }
+          >
+        }
+        """
     )
+    # NOTE: even onnxsim cannot simplify it, a canonical pass in onnx-optimizer
+    # is needed for it. So this test only tests that include_subgraph doesn't
+    # result in an invalid model in this case.
+    sim_model, check_ok = onnxsim.simplify(model, check_n=3, include_subgraph=True)
+    assert check_ok
     # The exporter's literal constants (the `1.0` comparison threshold, and the
     # `3`s / `4` added to `x`) are each a genuine Constant node; onnxsim leaves
     # them as-is rather than baking them into initializers, so they now show up

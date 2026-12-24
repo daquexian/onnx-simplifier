@@ -52,7 +52,7 @@ jobs:
       # needed at all -- just torch + transformers.
       - name: Install test dependencies
         run: |
-          pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu/
+          pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu/
           pip install pytest onnxruntime transformers
 
       # Build the onnxsim under test last so it wins over anything a dependency

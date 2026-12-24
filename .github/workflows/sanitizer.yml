@@ -84,7 +84,7 @@ jobs:
       id: test_deps
       background: true
       run: |
-        pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu/
+        pip install torch==2.16.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu/
         pip install pytest flake8 onnxruntime onnxscript==0.6.2 timm==1.0.26 sympy
 
     - name: Build
