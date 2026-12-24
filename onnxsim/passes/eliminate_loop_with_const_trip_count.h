@@ -7,11 +7,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "counted_loop.h"
 #include "onnxoptimizer/pass.h"
 #include "onnxoptimizer/passes/pass_util.h"
 
@@ -34,7 +38,7 @@ namespace onnxsim_passes {
 // -- is a common case: TVM's Relax ONNX frontend, for one, has no `Loop`
 // support at all.
 //
-// Two forms of `Loop` are unrolled:
+// Three forms of `Loop` are unrolled:
 //
 //  1. Trip-count loop, with or without a break condition, where the break
 //     condition (if present) can never fire: the initial `cond` input is a
@@ -46,6 +50,10 @@ namespace onnxsim_passes {
 //     constant `false`: per the Loop spec the condition is checked before
 //     every iteration including the first, so the body never runs at all --
 //     the loop's outputs are just its initial loop-carried inputs.
+//  3. A loop, with or without a trip count, whose condition compares a counter
+//     that has a constant start and step with a constant, e.g.
+//     `while i < 4: ...; i = i + 1`. torch.while_loop is exported like this.
+//     See counted_loop.h.
 //
 // Only loop-carried dependencies are handled; a `Loop` with scan-outputs is
 // left alone (scan-output unrolling needs to synthesize an
@@ -65,21 +73,95 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
   // constant-but-huge trip count from blowing up the graph.
   static constexpr int64_t kMaxUnrollIterations = 1024;
 
-  // True if `cond_out` (a loop body's `cond_out` output) is guaranteed to
-  // evaluate to `true` on every iteration: either it is a direct passthrough
-  // of the body's own `cond` input (so it never actually changes across
-  // iterations), or it is itself a compile-time constant `true`.
-  static bool IsProvablyAlwaysTrue(const Value *cond_out,
-                                   const Value *body_cond_in) {
-    if (cond_out == body_cond_in) {
-      return true;
+  // The trip count of `loop_node` in `graph`, or nullopt when it is not a known
+  // constant.
+  static std::optional<int64_t> TripCount(Node *loop_node, Graph &graph) {
+    const auto &inputs = loop_node->inputs();
+    const bool has_cond = inputs[1]->node()->kind() != kUndefined;
+    if (!has_cond) {
+      // Per the Loop spec, when `cond` is omitted the body runs unconditionally
+      // for exactly `trip_count` iterations and cond_out is ignored.
+      const auto trips = ConstantScalar(inputs[0]);
+      return trips ? std::optional<int64_t>(std::max<int64_t>(*trips, 0))
+                   : std::nullopt;
     }
-    const Tensor *t = FetchConstantTensor(cond_out);
+    const auto body = loop_node->g(kbody);
+    ::onnxsim::LoopDescription loop;
+    loop.outer = Reader(graph, nullptr);
+    loop.body = Reader(*body, &loop.outer);
+    for (const auto *v : inputs) {
+      loop.inputs.push_back(v->node()->kind() == kUndefined ? ""
+                                                            : v->uniqueName());
+    }
+    for (const auto *v : body->inputs()) {
+      loop.body_inputs.push_back(v->uniqueName());
+    }
+    for (const auto *v : body->outputs()) {
+      loop.body_outputs.push_back(v->uniqueName());
+    }
+    return ::onnxsim::LoopTrips(loop);
+  }
+
+  static std::optional<int64_t> ConstantScalar(const Tensor *t) {
     if (t == nullptr) {
-      return false;
+      return std::nullopt;
     }
-    const auto data = ParseTensorData<bool>(t);
-    return !data.empty() && data[0];
+    if (t->elem_type() == TensorProto_DataType_INT64) {
+      const auto data = ParseTensorData<int64_t>(t);
+      if (data.size() == 1) return data[0];
+    } else if (t->elem_type() == TensorProto_DataType_BOOL) {
+      const auto data = ParseTensorData<bool>(t);
+      if (data.size() == 1) return data[0] ? 1 : 0;
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<int64_t> ConstantScalar(const Value *v) {
+    return ConstantScalar(FetchConstantTensor(v));
+  }
+
+  // Reads `graph`, and constants of the graph around it through `outer`.
+  static ::onnxsim::LoopGraph Reader(const Graph &graph,
+                                     const ::onnxsim::LoopGraph *outer) {
+    std::unordered_map<std::string, const Value *> values;
+    for (const auto *node : graph.nodes()) {
+      if (node->outputs().size() == 1 && node->kind() != kCaptured &&
+          node->kind() != kUndefined) {
+        values[node->output()->uniqueName()] = node->output();
+      }
+    }
+    std::unordered_set<std::string> inputs;
+    for (const auto *v : graph.inputs()) {
+      inputs.insert(v->uniqueName());
+    }
+    ::onnxsim::LoopGraph reader;
+    reader.constant = [&graph, values, inputs, outer](
+                          const std::string &name) -> std::optional<int64_t> {
+      // An initializer named like an input is only that input's default.
+      if (inputs.count(name) != 0) return std::nullopt;
+      if (const Tensor *t = graph.getInitializer(name)) {
+        return ConstantScalar(t);
+      }
+      const auto it = values.find(name);
+      if (it != values.end()) return ConstantScalar(it->second);
+      return outer != nullptr ? outer->constant(name) : std::nullopt;
+    };
+    reader.producer =
+        [values](
+            const std::string &name) -> std::optional<::onnxsim::LoopNode> {
+      const auto it = values.find(name);
+      if (it == values.end()) return std::nullopt;
+      const Node *node = it->second->node();
+      if (!node->domain().empty() && node->domain() != "ai.onnx") {
+        return std::nullopt;
+      }
+      ::onnxsim::LoopNode out{node->kind().toString(), {}};
+      for (const auto *v : node->inputs()) {
+        out.inputs.push_back(v->uniqueName());
+      }
+      return out;
+    };
+    return reader;
   }
 
   // Every value of `graph` a loop body can capture, by name: node outputs,
@@ -128,38 +210,16 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
       return false;
     }
 
-    const Value *m_value = inputs[0];
-    const Value *cond_value = inputs[1];
-    const bool has_m = m_value->node()->kind() != kUndefined;
-    const bool has_cond = cond_value->node()->kind() != kUndefined;
-    if (!has_m && !has_cond) {
-      return false;  // malformed: Loop requires at least one of the two
+    if (inputs[0]->node()->kind() == kUndefined &&
+        inputs[1]->node()->kind() == kUndefined) {
+      return false;  // endless
     }
-
-    // Case 2 from the file comment: constant-false initial condition means
-    // zero iterations regardless of the trip count (which need not even be
-    // constant).
-    if (has_cond) {
-      const Tensor *cond_tensor = FetchConstantTensor(cond_value);
-      if (cond_tensor != nullptr) {
-        const auto cond_data = ParseTensorData<bool>(cond_tensor);
-        if (!cond_data.empty() && !cond_data[0]) {
-          return true;
-        }
-      }
-    }
-
-    // Case 1: need a concrete, boundable trip count.
-    if (!has_m) {
+    const auto trips = TripCount(node, *node->owningGraph());
+    if (!trips || *trips > kMaxUnrollIterations) {
       return false;
     }
-    const Tensor *m_tensor = FetchConstantTensor(m_value);
-    if (m_tensor == nullptr) {
-      return false;
-    }
-    const auto m_data = ParseTensorData<int64_t>(m_tensor);
-    if (m_data.empty() || m_data[0] < 0 || m_data[0] > kMaxUnrollIterations) {
-      return false;
+    if (*trips == 0) {
+      return true;  // the body is not needed, whatever it holds
     }
 
     const auto body = node->g(kbody);
@@ -177,23 +237,6 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
       return false;
     }
 
-    if (has_cond) {
-      const Tensor *cond_tensor = FetchConstantTensor(cond_value);
-      if (cond_tensor == nullptr) {
-        return false;
-      }
-      const auto cond_data = ParseTensorData<bool>(cond_tensor);
-      if (cond_data.empty() || !cond_data[0]) {
-        return false;  // constant-false already handled above; anything
-                       // else non-true here means "not provably true"
-      }
-      if (!IsProvablyAlwaysTrue(body->outputs()[0], body->inputs()[1])) {
-        return false;
-      }
-    }
-    // has_cond == false: per the Loop spec, when `cond` is omitted the body
-    // runs unconditionally for exactly `trip_count` iterations and cond_out
-    // is ignored, so there is nothing further to prove.
     return true;
   }
 
@@ -203,25 +246,7 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     const auto &loop_inputs = loop_node->inputs();
     const size_t n = loop_inputs.size() - 2;
 
-    // Re-derive which of the two matched cases this is (see
-    // patternMatchPredicate): a constant-false initial cond forces zero
-    // iterations regardless of the trip count.
-    int64_t trip_count = 0;
-    const Value *cond_value = loop_inputs[1];
-    bool zero_by_cond = false;
-    if (cond_value->node()->kind() != kUndefined) {
-      const Tensor *cond_tensor = FetchConstantTensor(cond_value);
-      if (cond_tensor != nullptr) {
-        const auto cond_data = ParseTensorData<bool>(cond_tensor);
-        if (!cond_data.empty() && !cond_data[0]) {
-          zero_by_cond = true;
-        }
-      }
-    }
-    if (!zero_by_cond) {
-      const Tensor *m_tensor = FetchConstantTensor(loop_inputs[0]);
-      trip_count = ParseTensorData<int64_t>(m_tensor)[0];
-    }
+    const int64_t trip_count = TripCount(loop_node, graph).value();
 
     std::vector<Value *> carry(n);
     for (size_t j = 0; j < n; ++j) {
@@ -353,7 +378,24 @@ struct EliminateLoopWithConstTripCount final : public PredicateBasedPass {
     }
 
     for (size_t j = 0; j < n; ++j) {
-      loop_node->outputs()[j]->replaceAllUsesWith(carry[j]);
+      Value *output = loop_node->outputs()[j];
+      // A graph output keeps its name by giving it to the value that replaces
+      // it. That must not rename a graph input, nor another graph output.
+      const auto graph_outputs = parent_graph.outputs();
+      const auto is_graph_output = [&](const Value *v) {
+        return std::find(graph_outputs.begin(), graph_outputs.end(), v) !=
+               graph_outputs.end();
+      };
+      const auto kind = carry[j]->node()->kind();
+      if (is_graph_output(output) &&
+          (kind == kParam || kind == kCaptured || is_graph_output(carry[j]))) {
+        Node *identity = parent_graph.create(kIdentity, 1);
+        identity->addInput(carry[j]);
+        identity->insertBefore(loop_node);
+        identity->output()->copyMetadata(carry[j]);
+        carry[j] = identity->output();
+      }
+      output->replaceAllUsesWith(carry[j]);
     }
     destroy_current = DestroyOne;
     return true;

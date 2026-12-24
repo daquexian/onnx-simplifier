@@ -10,9 +10,11 @@
 #include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "counted_loop.h"
 #include "model_metrics.h"
 #include "onnx/defs/tensor_proto_util.h"
 #include "onnx/shape_inference/implementation.h"
@@ -300,42 +302,49 @@ std::optional<int64_t> ConstantScalar(std::string name, const Scope* scope) {
   return std::nullopt;
 }
 
-// How often a node's subgraphs run, for NodeView::subgraph_runs: the trip count
-// of a Loop that has a constant one and cannot stop before reaching it, 1 for
-// anything else (a Loop whose number of iterations depends on its data, If,
-// ...).
-int64_t SubgraphRuns(const onnx::NodeProto& node, const Scope& scope) {
-  if (node.op_type() != "Loop" || node.input_size() == 0) return 1;
-  const onnx::GraphProto* body = nullptr;
-  for (const auto& attr : node.attribute()) {
-    if (attr.name() == "body" && attr.has_g()) body = &attr.g();
-  }
-  if (body == nullptr || body->input_size() < 2 || body->output_size() < 1) {
-    return 1;
-  }
-  if (node.input_size() > 1 && !node.input(1).empty()) {
-    const auto start = ConstantScalar(node.input(1), &scope);
-    if (!start) return 1;
-    if (*start == 0) return 0;
-  }
-  if (node.input(0).empty()) return 1;
-  const auto trips = ConstantScalar(node.input(0), &scope);
-  if (!trips) return 1;
-  // The body keeps going when its condition output is its condition input
-  // (possibly through Identity nodes) or a constant true.
-  std::string cond = body->output(0).name();
-  for (int i = body->node_size() - 1; i >= 0; --i) {
-    const onnx::NodeProto& n = body->node(i);
-    if (n.op_type() == "Identity" && n.input_size() == 1 &&
-        n.output_size() == 1 && n.output(0) == cond) {
-      cond = n.input(0);
+// Reads `scope` for LoopTrips (counted_loop.h).
+onnxsim::LoopGraph LoopReader(const Scope& scope) {
+  std::unordered_map<std::string, const onnx::NodeProto*> producers;
+  for (const auto& node : scope.graph->node()) {
+    if (node.output_size() == 1 &&
+        (node.domain().empty() || node.domain() == "ai.onnx")) {
+      producers[node.output(0)] = &node;
     }
   }
-  if (cond != body->input(1).name()) {
-    const Scope inner{body, &scope};
-    if (ConstantScalar(cond, &inner).value_or(0) == 0) return 1;
+  onnxsim::LoopGraph reader;
+  reader.constant = [&scope](const std::string& name) {
+    return ConstantScalar(name, &scope);
+  };
+  reader.producer =
+      [producers = std::move(producers)](
+          const std::string& name) -> std::optional<onnxsim::LoopNode> {
+    const auto it = producers.find(name);
+    if (it == producers.end()) return std::nullopt;
+    const onnx::NodeProto& node = *it->second;
+    return onnxsim::LoopNode{node.op_type(),
+                             {node.input().begin(), node.input().end()}};
+  };
+  return reader;
+}
+
+// How often a node's subgraphs run, for NodeView::subgraph_runs: the number of
+// passes of a Loop when that is known (see LoopTrips), 1 for anything else (a
+// Loop whose number of passes depends on its data, If, ...).
+int64_t SubgraphRuns(const onnx::NodeProto& node, const Scope& scope) {
+  if (node.op_type() != "Loop") return 1;
+  for (const auto& attr : node.attribute()) {
+    if (attr.name() != "body" || !attr.has_g()) continue;
+    const onnx::GraphProto& body = attr.g();
+    const Scope inner{&body, &scope};
+    onnxsim::LoopDescription loop;
+    loop.outer = LoopReader(scope);
+    loop.body = LoopReader(inner);
+    loop.inputs.assign(node.input().begin(), node.input().end());
+    for (const auto& v : body.input()) loop.body_inputs.push_back(v.name());
+    for (const auto& v : body.output()) loop.body_outputs.push_back(v.name());
+    return onnxsim::LoopTrips(loop).value_or(1);
   }
-  return std::max<int64_t>(*trips, 0);
+  return 1;
 }
 
 // Reduce a graph (and its control-flow subgraphs) to a GraphView. Shapes and

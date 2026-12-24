@@ -399,34 +399,156 @@ def _contains_loop(graph: onnx.GraphProto) -> bool:
     )
 
 
-def _subgraph_runs(node: onnx.NodeProto, scopes: Tuple[onnx.GraphProto, ...]) -> int:
-    """How often ``node``'s subgraphs run: the trip count of a ``Loop`` that has a
-    constant one and cannot stop before reaching it, 1 for anything else (a
-    ``Loop`` whose number of iterations depends on its data, ``If``, ...). The
-    Python twin of model_info.cpp's ``SubgraphRuns``."""
-    if node.op_type != "Loop" or not node.input:
-        return 1
-    body = next((a.g for a in node.attribute if a.name == "body"), None)
-    if body is None or len(body.input) < 2 or not body.output:
-        return 1
+# Bounds of counted_loop.cpp.
+_LOOP_MAX_COEFFICIENT = 1 << 40
+_LOOP_MAX_COUNTED_TRIPS = 1 << 20
+_LOOP_MAX_DEPTH = 8
+
+
+def _loop_trips(
+    node: onnx.NodeProto, body: onnx.GraphProto, scopes: Tuple[onnx.GraphProto, ...]
+) -> Optional[int]:
+    """The number of times the ``Loop`` ``node`` runs ``body``, or None when it is
+    not known. The Python twin of ``LoopTrips`` in counted_loop.cpp, which has the
+    comments. A linear value is the pair (value on the first pass, step)."""
+    Linear = Optional[Tuple[int, int]]
+    body_inputs = [v.name for v in body.input]
+    body_outputs = [v.name for v in body.output]
+    if not node.input or len(body_inputs) < 2 or not body_outputs:
+        return None
+    inner = (body,) + scopes
+
+    def producers(graph: onnx.GraphProto) -> Dict[str, onnx.NodeProto]:
+        return {
+            n.output[0]: n
+            for n in graph.node
+            if len(n.output) == 1 and _is_std_domain(n)
+        }
+
+    outer_nodes, body_nodes = producers(scopes[0]), producers(body)
+
+    def skip_identity(name: str, nodes: Dict[str, onnx.NodeProto]) -> str:
+        while name in nodes and nodes[name].op_type == "Identity":
+            name = nodes[name].input[0]
+        return name
+
+    def bounded(start: int, step: int) -> Linear:
+        ok = max(abs(start), abs(step)) <= _LOOP_MAX_COEFFICIENT
+        return (start, step) if ok else None
+
+    def carried_step(index: int) -> Optional[int]:
+        if index + 1 >= len(body_outputs):
+            return None
+        before = body_inputs[index + 2]
+        after = skip_identity(body_outputs[index + 1], body_nodes)
+        if after == before:
+            return 0
+        n = body_nodes.get(after)
+        if n is None or n.op_type not in ("Add", "Sub"):
+            return None
+        a, b = n.input
+        if skip_identity(a, body_nodes) == before:
+            step = _constant_scalar(b, inner)
+            return -step if step is not None and n.op_type == "Sub" else step
+        if n.op_type == "Add" and skip_identity(b, body_nodes) == before:
+            return _constant_scalar(a, inner)
+        return None
+
+    def linear(name: str, in_body: bool, depth: int = 0) -> Linear:
+        if depth > _LOOP_MAX_DEPTH:
+            return None
+        value = _constant_scalar(name, inner if in_body else scopes)
+        if value is not None:
+            return bounded(value, 0)
+        if in_body and name == body_inputs[0]:
+            return (0, 1)
+        if in_body and name in body_inputs[2:]:
+            i = body_inputs.index(name, 2)
+            if i >= len(node.input):
+                return None
+            start, step = _constant_scalar(node.input[i], scopes), carried_step(i - 2)
+            return None if start is None or step is None else bounded(start, step)
+        n = (body_nodes if in_body else outer_nodes).get(name)
+        if n is None or n.op_type not in ("Identity", "Add", "Sub"):
+            return None
+        terms = []
+        for operand in n.input:
+            term = linear(operand, in_body, depth + 1)
+            if term is None:
+                return None
+            terms.append(term)
+        if n.op_type == "Identity":
+            return terms[0]
+        sign = 1 if n.op_type == "Add" else -1
+        return bounded(
+            terms[0][0] + sign * terms[1][0], terms[0][1] + sign * terms[1][1]
+        )
+
+    def negative_while_true(name: str, in_body: bool) -> Linear:
+        nodes = body_nodes if in_body else outer_nodes
+        n = nodes.get(skip_identity(name, nodes))
+        if n is None or n.op_type not in (
+            "Less",
+            "LessOrEqual",
+            "Greater",
+            "GreaterOrEqual",
+        ):
+            return None
+        a, b = (linear(operand, in_body) for operand in n.input)
+        if a is None or b is None:
+            return None
+        low, high = (a, b) if n.op_type.startswith("Less") else (b, a)
+        or_equal = int(n.op_type.endswith("OrEqual"))
+        return bounded(low[0] - high[0] - or_equal, low[1] - high[1])
+
     if len(node.input) > 1 and node.input[1]:
         start = _constant_scalar(node.input[1], scopes)
         if start is None:
-            return 1
-        if start == 0:
+            compared = negative_while_true(node.input[1], False)
+            if compared is None:
+                return None
+            start = compared[0] < 0
+        if not start:
             return 0
-    trips = _constant_scalar(node.input[0], scopes) if node.input[0] else None
-    if trips is None:
+
+    limit = None
+    if node.input[0]:
+        limit = _constant_scalar(node.input[0], scopes)
+        if limit is None:
+            return None
+        limit = max(limit, 0)
+
+    go_on = skip_identity(body_outputs[0], body_nodes)
+    if go_on == body_inputs[1]:
+        return limit
+    value = _constant_scalar(go_on, inner)
+    if value is not None:
+        if value:
+            return limit
+        return 1 if limit is None else min(limit, 1)
+    compared = negative_while_true(go_on, True)
+    if compared is None:
+        return None
+    limit_is_small = limit is not None and limit <= _LOOP_MAX_COUNTED_TRIPS
+    trips = 1
+    if compared[0] < 0:
+        if compared[1] <= 0:  # never stops by itself
+            return limit if compared[1] == 0 or limit_is_small else None
+        trips = -(compared[0] // compared[1]) + 1
+    if trips > _LOOP_MAX_COUNTED_TRIPS and not limit_is_small:
+        return None
+    return trips if limit is None else min(trips, limit)
+
+
+def _subgraph_runs(node: onnx.NodeProto, scopes: Tuple[onnx.GraphProto, ...]) -> int:
+    """How often ``node``'s subgraphs run: the number of passes of a ``Loop`` when
+    that is known (see ``_loop_trips``), 1 for anything else (a ``Loop`` whose
+    number of passes depends on its data, ``If``, ...)."""
+    if node.op_type != "Loop":
         return 1
-    # The body keeps going when its condition output is its condition input
-    # (possibly through Identity nodes) or a constant true.
-    cond = body.output[0].name
-    for n in reversed(body.node):
-        if n.op_type == "Identity" and len(n.input) == 1 and n.output[0] == cond:
-            cond = n.input[0]
-    if cond != body.input[1].name and not _constant_scalar(cond, (body,) + scopes):
-        return 1
-    return max(trips, 0)
+    body = next((a.g for a in node.attribute if a.name == "body"), None)
+    trips = None if body is None else _loop_trips(node, body, scopes)
+    return 1 if trips is None else trips
 
 
 def _node_memory_access(
@@ -1428,9 +1550,9 @@ class ModelInfo:
        functions (and nested ones) are inlined, and schema-registered function
        ops without a bespoke counter fall back to their context-dependent body
        (best-effort) if it contains any of the operators above. A ``Loop`` body
-       counts as many times as the loop runs when its trip count is a constant
-       and it cannot stop early, and once otherwise; ``mem_access`` follows the
-       same rule.
+       counts as many times as the loop runs when that is known, from a constant
+       trip count or a counter compared with a constant, and once otherwise;
+       ``mem_access`` follows the same rule.
     5. Memory metrics, derived statically from the same inferred shapes (no
        runtime execution needed):
        - ``mem_access``: total bytes read and written across a forward pass --
