@@ -23,9 +23,19 @@
 // NOTE: This is a node-count / graph-shape rewrite (it trades a batched MatMul
 // for Reshape + Gemm + Reshape). Batched MatMul and 2-D Gemm are equivalent
 // work and modern runtimes execute batched MatMul natively, so this is not
-// guaranteed to be faster. It is registered as PassType::Other so it is NOT in
-// the default fuse set; invoke it explicitly by name when a Gemm-centric graph
-// is wanted.
+// guaranteed to be faster. It is registered as PassType::Other, so
+// GetFuseAndEliminationPass does not select it, but Simplify() names it
+// explicitly and it therefore DOES run by default (see onnxsim.cpp); use
+// skip_optimization to turn it off.
+//
+// How the output shape [d0, ..., d_{r-2}, N] is rebuilt depends on how many
+// leading dims are unknown:
+//   - none: a constant shape.
+//   - one:  still a constant shape, with -1 in that position.
+//   - more: it has to be computed at runtime, Concat(Slice(Shape(X)), [N]).
+//     That trades MatMul + Add for seven nodes, so under the default
+//     GemmFusionBackend::kOrtCpu the pass leaves such a MatMul alone;
+//     kUnrestricted still rewrites it.
 
 #include <vector>
 
@@ -70,6 +80,27 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
     t.elem_type() = TensorProto_DataType_INT64;
     t.int64s() = std::move(data);
     return graph.addInitializerAndCreateValue(std::move(t));
+  }
+
+  // The leading dims of the output shape as Reshape operands, with -1 standing
+  // for the (at most one) unknown dim. Returns false when no constant shape can
+  // express them: two or more unknown dims, or an unknown dim next to a zero
+  // one, where Reshape cannot infer the -1.
+  static bool ConstantLeadingDims(const std::vector<Dimension>& x_shape,
+                                  std::vector<int64_t>& leading_dims) {
+    int unknown = 0;
+    bool has_zero = false;
+    leading_dims.clear();
+    for (size_t i = 0; i + 1 < x_shape.size(); ++i) {
+      if (x_shape[i].is_int) {
+        has_zero |= x_shape[i].dim == 0;
+        leading_dims.push_back(x_shape[i].dim);
+      } else {
+        ++unknown;
+        leading_dims.push_back(-1);
+      }
+    }
+    return unknown == 0 || (unknown == 1 && !has_zero);
   }
 
   // Add is commutative, so the MatMul may be either operand. Exporters differ:
@@ -149,12 +180,15 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
       return false;
     }
 
-    // Dynamic leading dims need Shape/Slice, i.e. opset >= 10.
-    bool leading_static = true;
-    for (size_t i = 0; i + 1 < x_shape.size(); ++i) {
-      leading_static &= x_shape[i].is_int;
-    }
-    if (!leading_static) {
+    std::vector<int64_t> leading_dims;
+    if (!ConstantLeadingDims(x_shape, leading_dims)) {
+      // The output shape would have to be computed at runtime; see the file
+      // comment for why that is not worth it by default.
+      if (onnxsim::GetGemmFusionBackend() ==
+          onnxsim::GemmFusionBackend::kOrtCpu) {
+        return false;
+      }
+      // Slice with its bounds as inputs needs opset >= 10.
       const int opset = getOpsetVersion(*node->owningGraph());
       if (opset != 0 && opset < 10) {
         return false;
@@ -194,14 +228,8 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
     gemm->i_(ktransB, 0);
 
     // Reconstruct the output shape [d0, ..., d_{r-2}, N].
-    bool leading_static = true;
     std::vector<int64_t> leading_dims;
-    for (int64_t i = 0; i + 1 < rank; ++i) {
-      leading_static &= x_shape[i].is_int;
-      if (x_shape[i].is_int) {
-        leading_dims.push_back(x_shape[i].dim);
-      }
-    }
+    const bool constant_shape = ConstantLeadingDims(x_shape, leading_dims);
 
     // A = Reshape(G, out_shape)
     Node* post = graph.create(kReshape, n->outputs().size());
@@ -211,8 +239,8 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
     pre->insertBefore(n);
     gemm->insertBefore(n);
 
-    if (leading_static) {
-      std::vector<int64_t> out_shape = leading_dims;
+    if (constant_shape) {
+      std::vector<int64_t> out_shape = std::move(leading_dims);
       out_shape.push_back(out_n);
       post->addInput(MakeInt64Constant(graph, std::move(out_shape),
                                        nextReservedName(graph)));

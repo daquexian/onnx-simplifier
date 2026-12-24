@@ -251,9 +251,10 @@ def test_fuse_matmul_add_bias_into_gemm_batched():
 
 
 def test_fuse_matmul_add_bias_into_gemm_batched_dynamic_many_matches():
-    # X has dynamic leading dims (symbolic "batch"/"seq"), so runTransform
-    # takes the Shape/Slice/Concat path (see the pass's own comment) instead
-    # of a plain Reshape-to-a-constant-shape -- that path mints up to 5 fresh
+    # X has two dynamic leading dims (symbolic "batch"/"seq"), so with
+    # gemm_fusion_backend="unrestricted" runTransform takes the
+    # Shape/Slice/Concat path (see the pass's own comment) instead of a
+    # plain Reshape-to-a-constant-shape -- that path mints up to 5 fresh
     # initializer names per match instead of 2. Many independent linear
     # layers over the same input force many such matches within one
     # runPass() call, exercising FuseMatMulAddBiasIntoGemmBatched's batched
@@ -281,7 +282,11 @@ def test_fuse_matmul_add_bias_into_gemm_batched_dynamic_many_matches():
         initializer=initializers,
         opset=13,
     )
-    sim, ops = _simplify(model, test_input_shapes={"X": (2, 3, 4)})
+    sim, ops = _simplify(
+        model,
+        test_input_shapes={"X": (2, 3, 4)},
+        gemm_fusion_backend="unrestricted",
+    )
     assert ops["Gemm"] >= n_layers
     assert "MatMul" not in ops
 
@@ -289,6 +294,55 @@ def test_fuse_matmul_add_bias_into_gemm_batched_dynamic_many_matches():
     assert len(names) == len(set(names)), (
         "duplicate initializer name: reserved-name collision"
     )
+
+
+def _linear_layer(x_shape):
+    return _model(
+        f"""
+        g (float[{x_shape},4] X) => (float[{x_shape},5] A)
+        {{
+          Z = MatMul(X, W)
+          A = Add(Z, B)
+        }}
+        """,
+        initializer=[_f32(np.random.randn(4, 5), "W"), _f32(np.random.randn(5), "B")],
+    )
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_one_dynamic_dim():
+    # A single unknown leading dim, wherever it is, fits a constant Reshape
+    # shape as -1, so nothing has to be computed at runtime.
+    for x_shape, test_shape in (
+        ("batch,3", (2, 3, 4)),
+        ("2,seq", (2, 3, 4)),
+        ("batch,3,6", (2, 3, 6, 4)),
+        ("2,height,6", (2, 3, 6, 4)),
+    ):
+        sim, ops = _simplify(
+            _linear_layer(x_shape), test_input_shapes={"X": test_shape}
+        )
+        assert ops == {"Reshape": 2, "Gemm": 1}, x_shape
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_keeps_matmul_when_shape_is_dynamic():
+    # With two or more unknown leading dims the output shape would need
+    # Shape/Slice/Concat nodes, growing the graph (e.g. a ConvNeXt exported with
+    # dynamic N/H/W), so the default backend leaves MatMul + Add as they are.
+    for x_shape, test_shape in (
+        ("batch,seq", (2, 3, 4)),
+        ("batch,height,width", (2, 3, 6, 4)),
+    ):
+        sim, ops = _simplify(
+            _linear_layer(x_shape), test_input_shapes={"X": test_shape}
+        )
+        assert ops == {"MatMul": 1, "Add": 1}, x_shape
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_zero_dim_beside_dynamic_dim():
+    # Reshape cannot infer -1 next to a zero dim, so this must not take the
+    # constant-shape path.
+    _, ops = _simplify(_linear_layer("batch,0"), check_n=0)
+    assert "Gemm" not in ops
 
 
 # --------------------------------------------------------------------------- #

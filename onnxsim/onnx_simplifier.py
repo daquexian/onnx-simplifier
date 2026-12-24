@@ -9160,8 +9160,11 @@ def _simplify(
             Runtime's CPU execution provider has no fast Gemm kernel for FLOAT16 (it
             falls back to a naive path) even though its MatMul kernel does, so
             fusing a FLOAT16 MatMul+Add there was measured making that op ~70x
-            *slower* to run, not faster. ``"unrestricted"`` fuses regardless of
-            operand dtype (onnx-optimizer's original, backend-agnostic behavior) --
+            *slower* to run, not faster. It also leaves a rank >= 3 MatMul+Add
+            alone when two or more of its leading dims are dynamic, since the Gemm
+            form then needs extra Shape/Slice/Concat nodes to restore the output
+            shape. ``"unrestricted"`` fuses regardless of operand dtype and of
+            dynamic dims (onnx-optimizer's original, backend-agnostic behavior) --
             use it when the simplified model will run somewhere ORT CPU's FP16 Gemm
             slowness does not apply (a different runtime, a different execution
             provider such as CUDA, or an ONNX Runtime build with a real FP16 Gemm
