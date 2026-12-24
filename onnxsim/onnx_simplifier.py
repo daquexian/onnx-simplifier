@@ -9800,7 +9800,6 @@ def _simplify(
     return model_opt, check_ok
 
 
-@functools.wraps(_simplify)
 def _fix_inputs(
     model: Union[str, onnx.ModelProto], values: Mapping[str, Any]
 ) -> onnx.ModelProto:
@@ -9829,6 +9828,7 @@ def _fix_inputs(
     return fixed
 
 
+@functools.wraps(_simplify)
 def simplify(
     model: Union[str, onnx.ModelProto],
     *args,
