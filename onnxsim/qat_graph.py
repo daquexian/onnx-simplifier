@@ -168,9 +168,12 @@ _IR_VERSION = 8
 # onnxruntime's ``js/web/docs`` (December 2026): the WebGPU EP lists the three
 # without a restriction, and the WebNN EP maps them onto ``slice``, ``pad``
 # and ``concat`` at any rank, on two conditions the emitted nodes meet -- a
-# slice's bounds are constants, and a pad's mode is not ``wrap``. They are
-# emitted along a symbolic axis only, so no graph with static shapes changed
-# when they were admitted.
+# slice's bounds are constants, and a pad's mode is not ``wrap``. And run:
+# ``step_next_token.onnx`` holds all three, and Chromium 159 placed every node
+# of it on the WebGPU provider (software adapter) and on the WebNN one (cpu
+# device), with the losses onnxruntime gives. They are emitted along a
+# symbolic axis only, so no graph with static shapes changed when they were
+# admitted.
 #
 # ``Conv`` and ``ConvTranspose`` were considered for this set and deliberately
 # left out, which is worth recording because the case for them looks strong:

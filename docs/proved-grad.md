@@ -242,9 +242,10 @@ written for an unknown one, so there it is a `Pad` with constant amounts, or,
 where the amount is not a number, a `Concat` with zeros, and the gradient of
 those is a `Slice`. That is why the three are in `BACKWARD_OPS`: the WebGPU
 and WebNN providers list them at any rank (`qat_graph.py` has the
-conditions). `step_next_token.onnx`, which holds all three, was run on WebGPU
-in Chromium with every node placed there; WebNN was not run. They are emitted
-along a symbolic axis only, so no graph with static shapes changed.
+conditions). `step_next_token.onnx`, which holds all three, was run in
+Chromium on WebGPU and on WebNN (its cpu device), with every node placed
+there. They are emitted along a symbolic axis only, so no graph with static
+shapes changed.
 
 - **The size that is left** is `L-1`, which a shape may also say (`"L-1"`,
   `"L - 1"`, `"L+2"`). The graph is right for sizes that have the places
