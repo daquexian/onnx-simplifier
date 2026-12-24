@@ -337,8 +337,42 @@ def test_loop_that_never_runs_keeps_input_and_output_names():
     assert [o.name for o in sim.graph.output] == ["y", "w"]
 
 
+def _assert_exported_while_loop_unrolls(model):
+    assert _ops(model)["Loop"] == 1
+    sim, ok = onnxsim.simplify(model, fix_inputs={"r": 3}, check_n=3)
+    assert ok
+    assert _ops(sim) == {"Gemm": 3, "Tanh": 3}
+
+
+def test_graph_that_torch_while_loop_is_exported_to():
+    # What test_exported_torch_while_loop gets from torch 2.16, with shorter
+    # names, for the torch versions that cannot export it.
+    model = parser.parse_model(
+        """
+        <ir_version: 10, opset_import: ["": 18]>
+        g (float[2,4] x, int64 r) => (float[2,4] output)
+          <int64 zeros = {0}, int64 one = {1}>
+        {
+          go = Less(zeros, r)
+          n, output = Loop <body = b (int64 k, bool c, int64 i, float[2,4] z)
+                                => (bool lt, int64 add, float[2,4] tanh) {
+            add = Add(i, one)
+            linear = Gemm<transB = 1>(z, W, B)
+            tanh = Tanh(linear)
+            lt = Less(add, r)
+          }> (, go, zeros, x)
+        }
+        """
+    )
+    model.graph.initializer.extend([_f32((4, 4), "W"), _f32((4,), "B")])
+    onnx.checker.check_model(model)
+    _assert_exported_while_loop_unrolls(model)
+
+
 def test_exported_torch_while_loop(tmp_path):
-    torch = pytest.importorskip("torch", minversion="2.9")
+    # Before 2.11 the exporter fails on every torch.while_loop: "'Node' object is
+    # not iterable" for the condition's single output.
+    torch = pytest.importorskip("torch", minversion="2.11")
     pytest.importorskip("onnxscript")
     from onnxsim.export_torch import export_torch_model
 
@@ -358,9 +392,4 @@ def test_exported_torch_while_loop(tmp_path):
     export_torch_model(
         Looped(), example, path, input_names=["x", "r"], opset_version=18
     )
-    model = onnx.load(path)
-    assert _ops(model)["Loop"] == 1
-    sim, ok = onnxsim.simplify(model, fix_inputs={"r": 3}, check_n=3)
-    assert ok
-    assert _ops(sim)["Loop"] == 0
-    assert _ops(sim)["Tanh"] == 3
+    _assert_exported_while_loop_unrolls(onnx.load(path))
