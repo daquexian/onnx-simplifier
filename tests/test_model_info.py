@@ -1114,7 +1114,9 @@ _ONE_PASS = 2 * 3 * 4 * 4
         # The number of passes is not known: counted once.
         (_loop("", inputs=", int64 r"), 1),
         (_loop(inputs=", bool go", cond="go"), 1),
-        (_loop(cond_out="Less(i, r)"), 1),
+        (_loop(cond_out="Less(i, r)"), 5),
+        (_loop("<int64 r = {5}, int64 n = {2}>", cond_out="Less(i, n)"), 3),
+        (_loop(inputs=", int64 n", cond_out="Less(i, n)"), 1),
     ],
 )
 def test_loop_body_counts_once_per_pass(model, runs):
@@ -1236,3 +1238,45 @@ def test_nested_loop_carried_shapes():
         for info in (graph.input[2], graph.output[1]):
             info.type.tensor_type.ClearField("shape")
     assert ModelInfo(model).macs == 9 * _ONE_PASS
+
+
+def _while(start, step, limit, compare="Less", update="Add"):
+    # while i < limit: z = MatMul(z, W); i = i + step
+    body = f"""
+    g (float[2,3,4] x) => (int64 n, float[2,3,4] y)
+      <int64 zero = {{{start}}}, int64 limit = {{{limit}}}>
+    {{
+      go = {compare}(zero, limit)
+      n, y = Loop <body = b (int64 k, bool c, int64 i, float[2,3,4] z)
+                       => (bool c_out, int64 i_out, float[2,3,4] z_out) {{
+        step = Constant<value = int64 {{{step}}}>()
+        i_out = {update}(i, step)
+        z_out = MatMul(z, W)
+        c_out = {compare}(i_out, limit)
+      }}> (, go, zero, x)
+    }}
+    """
+    return _model(body, [_weight([4, 4], "W")], opset=17)
+
+
+@pytest.mark.parametrize(
+    "args, runs",
+    [
+        ((0, 1, 4), 4),
+        ((0, 1, 0), 0),
+        ((0, 3, 7), 3),
+        ((0, 3, 6, "LessOrEqual"), 3),
+        ((5, 2, 0, "Greater", "Sub"), 3),
+        ((4, -2, 0, "GreaterOrEqual"), 3),
+        ((0, 1, 5000), 5000),  # too long for simplify to unroll
+        ((0, 0, 4), 1),  # endless
+        ((1, 2, 9, "Less", "Mul"), 1),  # not a constant step
+    ],
+)
+def test_loop_controlled_by_a_counter(args, runs):
+    model = _while(*args)
+    assert ModelInfo(model).macs == runs * _ONE_PASS
+    # The totals come from C++, the per-graph ones from the Python twin.
+    traffic = model_info.kernel_traffic_breakdown(model).get("MatMul", 0)
+    one = model_info.kernel_traffic_breakdown(_while(0, 1, 1))["MatMul"]
+    assert traffic == runs * one

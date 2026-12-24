@@ -229,7 +229,7 @@ cmake --build "${BUILD_DIR}" --target sym_expr_test model_metrics_test \
   tensor_pool_dtype_test tensor_pool_test tensor_pool_hash_test \
   gguf_dtype_test ggml_kquant_test ggml_mxfp4_test ggml_legacy_quant_test \
   tensor_pool_gguf_test read_gguf_metadata_test memory_planning_test \
-  view_lattice_core_test \
+  view_lattice_core_test counted_loop_test \
   -j "${JOBS}"
 # tensor_pool_bridge_test, tensor_pool_gguf_bridge_test,
 # tensor_pool_archive_test, precision_estimator_test,

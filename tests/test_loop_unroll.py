@@ -1,5 +1,6 @@
-"""Unrolling a ``Loop`` that applies the same weights on every pass, as in a
-weight-shared ("looped") network, and ``fix_inputs``, which makes a trip count
+"""Unrolling a ``Loop``: one that applies the same weights on every pass, as in a
+weight-shared ("looped") network, one that is controlled by a counter as in what
+``torch.while_loop`` is exported to, and ``fix_inputs``, which makes a trip count
 that is a model input known."""
 
 import collections
@@ -188,3 +189,207 @@ def test_fix_inputs_drops_the_default_value():
     sim, ok = onnxsim.simplify(model, fix_inputs={"r": 2}, check_n=3)
     assert ok
     _assert_unrolled_with_shared_weights(sim, passes=2)
+
+
+def _while(limit, start=0, step=1, compare="Less", update="Add", trips="", declare=""):
+    """``while i < limit: x = MatMul(x, W) + i; i = i + 1``"""
+    limit_input = "" if limit is not None else ", int64 limit"
+    limit_const = "" if limit is None else f", int64 limit = {{{limit}}}"
+    model = parser.parse_model(
+        f"""
+        <ir_version: 10, opset_import: ["": 17]>
+        g (float[2,4] x{limit_input}{declare}) => (int64 n, float[2,4] y)
+          <int64 start = {{{start}}}, int64 step = {{{step}}}{limit_const}>
+        {{
+          go = {compare}(start, limit)
+          n, y = Loop <body = b (int64 k, bool c, int64 i, float[2,4] z)
+                           => (bool c_out, int64 i_out, float[2,4] z_out) {{
+            f = Cast<to = 1>(i)
+            h = MatMul(z, W)
+            z_out = Add(h, f)
+            i_out = {update}(i, step)
+            c_out = {compare}(i_out, limit)
+          }}> ({trips}, go, start, x)
+        }}
+        """
+    )
+    model.graph.initializer.append(_f32((4, 4), "W"))
+    onnx.checker.check_model(model)
+    return model
+
+
+def _passes(model):
+    ops = _ops(model)
+    return ops["MatMul"] + ops["Gemm"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, passes",
+    [
+        (dict(limit=4), 4),
+        (dict(limit=1), 1),
+        (dict(limit=0), 0),
+        (dict(limit=7, step=3), 3),
+        (dict(limit=6, step=3), 2),
+        (dict(limit=6, step=3, compare="LessOrEqual"), 3),
+        (dict(limit=0, start=5, step=2, compare="Greater", update="Sub"), 3),
+        (dict(limit=0, start=4, step=-2, compare="GreaterOrEqual"), 3),
+    ],
+)
+def test_while_loop_with_a_counter_is_unrolled(kwargs, passes):
+    # check_n compares the outputs, the final counter included.
+    sim, ok = onnxsim.simplify(_while(**kwargs), check_n=3)
+    assert ok
+    assert _ops(sim)["Loop"] == 0
+    assert _passes(sim) == passes
+
+
+def test_while_loop_limit_as_input_needs_fix_inputs():
+    model = _while(None)
+    sim, _ = onnxsim.simplify(model)
+    assert _ops(sim)["Loop"] == 1
+    sim, ok = onnxsim.simplify(model, fix_inputs={"limit": 3}, check_n=3)
+    assert ok
+    assert _ops(sim)["Loop"] == 0
+    assert _passes(sim) == 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(limit=5000),  # over the pass's limit
+        dict(limit=100, start=1, step=2, update="Mul"),  # not a constant step
+        dict(limit=4, trips="m", declare=", int64 m"),  # may stop earlier
+    ],
+)
+def test_while_loop_that_must_stay(kwargs):
+    sim, _ = onnxsim.simplify(_while(**kwargs))
+    assert _ops(sim)["Loop"] == 1
+
+
+def test_while_loop_stopped_by_data_must_stay():
+    model = parser.parse_model(
+        """
+        <ir_version: 10, opset_import: ["": 17]>
+        g (float x) => (float y) <float top = {8}, bool go = {1}>
+        {
+          y = Loop <body = b (int64 k, bool c, float z)
+                        => (bool c_out, float z_out) {
+            z_out = Add(z, z)
+            c_out = Less(z_out, top)
+          }> (, go, x)
+        }
+        """
+    )
+    sim, _ = onnxsim.simplify(model)
+    assert _ops(sim)["Loop"] == 1
+
+
+def test_nested_while_loops():
+    model = parser.parse_model(
+        """
+        <ir_version: 10, opset_import: ["": 17]>
+        g (float[2] x) => (float[2] y)
+          <int64 zero = {0}, int64 one = {1}, int64 limit = {3}, bool go = {1}>
+        {
+          n, y = Loop <body = b (int64 k, bool c, int64 i, float[2] z)
+                           => (bool c_out, int64 i_out, float[2] z_out) {
+            j0 = Constant<value = int64 {0}>()
+            go2 = Constant<value = bool {1}>()
+            m, z_out = Loop <body = b2 (int64 k2, bool c2, int64 j, float[2] v)
+                                 => (bool c2_out, int64 j_out, float[2] v_out) {
+              v_out = Sin(v)
+              step = Constant<value = int64 {1}>()
+              end = Constant<value = int64 {2}>()
+              j_out = Add(j, step)
+              c2_out = Less(j_out, end)
+            }> (, go2, j0, z)
+            i_out = Add(i, one)
+            c_out = Less(i_out, limit)
+          }> (, go, zero, x)
+        }
+        """
+    )
+    sim, ok = onnxsim.simplify(model, check_n=3)
+    assert ok
+    assert _ops(sim) == {"Sin": 6}
+
+
+def test_loop_that_never_runs_keeps_input_and_output_names():
+    model = parser.parse_model(
+        """
+        <ir_version: 10, opset_import: ["": 17]>
+        g (float[2] x) => (float[2] y, float[2] w) <int64 r = {0}>
+        {
+          y, w = Loop <body = b (int64 k, bool c, float[2] z, float[2] q)
+                           => (bool c_out, float[2] z_out, float[2] q_out) {
+            c_out = Identity(c)
+            z_out = Sin(z)
+            q_out = Cos(q)
+          }> (r, , x, x)
+        }
+        """
+    )
+    sim, ok = onnxsim.simplify(model, check_n=3)
+    assert ok
+    assert _ops(sim) == {"Identity": 2}
+    assert [i.name for i in sim.graph.input] == ["x"]
+    assert [o.name for o in sim.graph.output] == ["y", "w"]
+
+
+def _assert_exported_while_loop_unrolls(model):
+    assert _ops(model)["Loop"] == 1
+    sim, ok = onnxsim.simplify(model, fix_inputs={"r": 3}, check_n=3)
+    assert ok
+    assert _ops(sim) == {"Gemm": 3, "Tanh": 3}
+
+
+def test_graph_that_torch_while_loop_is_exported_to():
+    # What test_exported_torch_while_loop gets from torch 2.16, with shorter
+    # names, for the torch versions that cannot export it.
+    model = parser.parse_model(
+        """
+        <ir_version: 10, opset_import: ["": 18]>
+        g (float[2,4] x, int64 r) => (float[2,4] output)
+          <int64 zeros = {0}, int64 one = {1}>
+        {
+          go = Less(zeros, r)
+          n, output = Loop <body = b (int64 k, bool c, int64 i, float[2,4] z)
+                                => (bool lt, int64 add, float[2,4] tanh) {
+            add = Add(i, one)
+            linear = Gemm<transB = 1>(z, W, B)
+            tanh = Tanh(linear)
+            lt = Less(add, r)
+          }> (, go, zeros, x)
+        }
+        """
+    )
+    model.graph.initializer.extend([_f32((4, 4), "W"), _f32((4,), "B")])
+    onnx.checker.check_model(model)
+    _assert_exported_while_loop_unrolls(model)
+
+
+def test_exported_torch_while_loop(tmp_path):
+    # Before 2.11 the exporter fails on every torch.while_loop: "'Node' object is
+    # not iterable" for the condition's single output.
+    torch = pytest.importorskip("torch", minversion="2.11")
+    pytest.importorskip("onnxscript")
+    from onnxsim.export_torch import export_torch_model
+
+    class Looped(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Tanh())
+
+        def forward(self, x, r):
+            i = torch.zeros((), dtype=torch.int64)
+            return torch.while_loop(
+                lambda i, z: i < r, lambda i, z: (i + 1, self.block(z)), (i, x)
+            )[1]
+
+    path = str(tmp_path / "looped.onnx")
+    example = (torch.randn(2, 4), torch.tensor(3))
+    export_torch_model(
+        Looped(), example, path, input_names=["x", "r"], opset_version=18
+    )
+    _assert_exported_while_loop_unrolls(onnx.load(path))
