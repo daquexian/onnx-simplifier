@@ -8,7 +8,7 @@ LIBRARY is what scripts/build_proved_autograd.sh built (a .so, .dylib or
 a program and NAME.want what Lean's own compiler prints for it. Standard
 library only (ctypes): this runs on a machine that has the library and
 nothing else of onnxsim, which is how the macOS and Windows builds are checked
-before any wheel exists (.github/workflows/proved-grad.yml).
+before any wheel exists (.github/workflows/build-and-test.yml, proved-grad.yml).
 """
 
 import ctypes

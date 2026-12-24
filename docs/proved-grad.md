@@ -125,10 +125,12 @@ The portable C form (`lean-pathb-run.sh -c` in nfcxx) is the same lowered
 module written as C99 instead of assembly, with the runtime built without its
 POSIX-only parts. Built on Linux it answers every fixture as the assembly
 build does, and the whole gradient suite passes on it; built for wasm32 (WASI
-and Emscripten) it answers the same fixtures identically. `proved-grad.yml`'s
-`portable` and `pyodide` jobs build it with each platform's own compiler on
-every pull request and compare with the fixtures
-(`scripts/check_proved_autograd.py`, standard library only).
+and Emscripten) it answers the same fixtures identically. On every pull request
+`build-and-test.yml`'s wheel jobs build it by itself with each platform's own
+compiler and compare with the fixtures (`scripts/check_proved_autograd.py`,
+standard library only), and run the gradient tests on the wheel;
+`proved-grad.yml` checks the proofs, that the committed C is what nfcxx
+generates, and the C inside Pyodide.
 
 Two things differ by platform:
 
@@ -323,10 +325,6 @@ masks; what the C++ rules refused and the library proves (a `PRelu` slope
 per channel, for one) is differentiated.
 Symbolic dimensions go through `BuildBackwardSymbolic` (see "Symbolic
 dimensions").
-
-One thing is not done: **macOS and Windows** build the library (CI,
-`proved-grad.yml`), but it has not run there yet, and there is nothing to
-fall back on if it does not.
 
 What the proved path does differently from the rules it replaced, for a
 caller: the step graph is larger where a convolution is involved (see "What

@@ -1424,3 +1424,13 @@ def test_a_static_slice_still_goes_through_a_table():
         b, list(model.graph.node), _static_shapes(model), {"Y": "dY"}, targets
     )
     assert not {"Slice", "Pad"} & {n.op_type for n in b.nodes}
+
+
+def test_this_build_has_the_proved_autograd():
+    """Everything marked ``needs_library`` skips without it, so this does not:
+    a wheel that lost the library must fail its tests, not pass by skipping.
+    (An extension built with MSVC has none, and cannot differentiate.)"""
+    from onnxsim import onnxsim_cpp2py_export as extension
+
+    assert extension._has_proved_autograd()
+    assert proved_grad.available()
