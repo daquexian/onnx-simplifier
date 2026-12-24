@@ -70,6 +70,9 @@ constant folding until the model stops changing. Around that it offers:
   the default), `ones`, `zeros` or `arange`.
 - **Fixed and dynamic input shapes.** Pin a dynamic model's shapes for
   simplification/checking with `--overwrite-input-shape` and `--test-input-shape`.
+- **Fixed input values.** Turn inputs that never change into constants with
+  `--fix-input num_steps=4` (Python: `fix_inputs={"num_steps": 4}`), e.g. to unroll
+  a `Loop` whose trip count is a model input.
 - **[Custom operators](#custom-operators).** Keeps custom ops (TensorRT plugins,
   vendor domains, or custom ops in the default ONNX domain) unchanged and picks
   up schemas registered via `onnx.defs.register_schema` automatically.

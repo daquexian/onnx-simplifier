@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "fix_inputs.h"
 #include "lora_entry.h"
 #include "onnxsim.h"
 #include "pass_registry.h"
@@ -3925,6 +3926,7 @@ void RegisterBuiltinPasses() {
   RegisterQuarkMiscPasses();
   RegisterQdqGraphPasses();
   RegisterViewLatticePasses();
+  RegisterFixInputsPass();
 }
 
 }  // namespace onnxsim
