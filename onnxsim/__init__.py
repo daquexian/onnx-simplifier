@@ -90,6 +90,12 @@ from onnxsim.flexround import apply_flexround
 from onnxsim.foem import apply_foem
 from onnxsim.fp6_llm import apply_fp6_llm_quantization, quantize_dequantize_fp6
 from onnxsim.fptq import apply_fptq
+from onnxsim.gaussian_splat_export import (
+    SplatScene,
+    export_splat_projection,
+    export_splat_renderer,
+    load_splat_ply,
+)
 from onnxsim.gear import apply_gear
 from onnxsim.gguf_kquant import apply_gguf_q4_k_quantization, quantize_dequantize_q4_k
 from onnxsim.gguf_legacy_quant import (
@@ -855,6 +861,10 @@ __all__ = [
     "export_diffusion_model",
     "export_detectron_model",
     "export_sam2_model",
+    "SplatScene",
+    "export_splat_projection",
+    "export_splat_renderer",
+    "load_splat_ply",
     "export_drivetransformer_model",
     "export_mlir",
     "apply_attention_quantization_cpp",

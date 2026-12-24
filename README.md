@@ -1616,6 +1616,26 @@ A same-named `sam2` package that *is* on PyPI is an unrelated, unofficial
 third-party upload as of this writing, not Meta's code -- don't substitute
 it for this.
 
+## 3D Gaussian Splatting export
+
+A trained splat scene (from [InstantGS](https://github.com/jonggul2/InstantGS)
+or any tool that saves the usual 3DGS `.ply`) becomes an ONNX model that takes
+a camera and returns the image, or the projected 2D Gaussians for a renderer
+that draws them itself. No torch or CUDA is needed:
+
+```python
+import onnxsim
+
+scene = onnxsim.load_splat_ply("output/bicycle/point_cloud/iteration_1000/point_cloud.ply")
+model = onnxsim.export_splat_renderer(scene, width=640, height=360, compact_box_mult=0.25)
+model, ok = onnxsim.simplify(model)
+```
+
+`compact_box_mult` must match the value the scene was trained with (1 for
+trainers other than InstantGS). See
+[`docs/gaussian-splatting.md`](docs/gaussian-splatting.md) for the model's
+inputs, accuracy, cost, and why training is not covered.
+
 ## DriveTransformer export
 
 [DriveTransformer](https://github.com/Thinklab-SJTU/DriveTransformer)

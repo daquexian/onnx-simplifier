@@ -105,8 +105,9 @@ caveats to check against the target backend rather than assume:
   lowering.
 
 For completeness: `splatfacto` is a different story -- `gsplat` is fused CUDA, so
-its rasteriser has no ONNX representation at all. That is a property of the
-model, not of this exporter work.
+its rasteriser cannot be traced to ONNX. A trained scene can still be exported
+from its `.ply`, with the rasteriser rewritten in ONNX operators:
+[gaussian-splatting.md](gaussian-splatting.md).
 
 ## Environment notes
 
