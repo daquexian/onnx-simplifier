@@ -387,21 +387,7 @@ struct Plan {
 };
 
 std::vector<std::string> Differentiate(const std::string& text) {
-#ifdef ONNXSIM_NO_PROVED_AUTOGRAD
-  (void)text;
-  throw std::runtime_error(
-      "this build of onnxsim has no proved autograd library, so it cannot "
-      "differentiate (docs/proved-grad.md)");
-#else
-  size_t length = 0;
-  char* answer = leanrt_call_string(text.data(), text.size(), &length);
-  if (answer == nullptr) {
-    const char* why = leanrt_last_panic();
-    throw std::runtime_error(std::string("the proved autograd failed: ") +
-                             (why ? why : ""));
-  }
-  const std::string result(answer, length);
-  leanrt_free_string(answer);
+  const std::string result = ProvedDifferentiateText(text);
   std::vector<std::string> lines;
   std::istringstream in(result);
   for (std::string line; std::getline(in, line);) lines.push_back(line);
@@ -413,7 +399,23 @@ std::vector<std::string> Differentiate(const std::string& text) {
     throw UnsupportedOpError(lines[0].substr(7));
   }
   throw std::runtime_error("unexpected answer from the proved autograd");
-#endif
+}
+
+// A size that is another one plus or less a number (`L-1`, `L + 2`), as that
+// size and the rest without spaces (`-1`); any other name has no rest.
+std::pair<std::string, std::string> SplitShift(const std::string& size) {
+  const size_t digits = size.find_last_not_of("0123456789");
+  if (digits == std::string::npos || digits + 1 == size.size()) {
+    return {size, ""};
+  }
+  const size_t sign = size.find_last_not_of(" \t", digits);
+  if (sign == std::string::npos || sign == 0 ||
+      (size[sign] != '-' && size[sign] != '+')) {
+    return {size, ""};
+  }
+  const size_t end = size.find_last_not_of(" \t", sign - 1);
+  if (end == std::string::npos) return {size, ""};
+  return {size.substr(0, end + 1), size[sign] + size.substr(digits + 1)};
 }
 
 // One run of the library: the gradient of `output` (seeded by `seed`) against
@@ -478,15 +480,15 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
                 !factor.empty() &&
                 factor.find_first_not_of("0123456789") == std::string::npos;
             if (!number) {
-              auto found = symbols.find(factor);
+              const auto [base, shift] = SplitShift(factor);
+              auto found = symbols.find(base);
               if (found == symbols.end()) {
                 found =
-                    symbols
-                        .emplace(factor, "s" + std::to_string(symbols.size()))
+                    symbols.emplace(base, "s" + std::to_string(symbols.size()))
                         .first;
-                called[found->second] = factor;
+                called[found->second] = base;
               }
-              factor = found->second;
+              factor = found->second + shift;
             }
             product += (product.empty() ? "" : "*") + factor;
           }
@@ -560,9 +562,10 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
           std::string side;
           std::istringstream factors(words[i]);
           for (std::string factor; std::getline(factors, factor, '*');) {
-            const auto found = called.find(factor);
+            const auto [base, shift] = SplitShift(factor);
+            const auto found = called.find(base);
             side += (side.empty() ? "" : "*") +
-                    (found == called.end() ? factor : found->second);
+                    (found == called.end() ? base : found->second) + shift;
           }
           sides.push_back(side);
         }
@@ -596,14 +599,42 @@ Plan MakePlan(const GraphBuilder& b, const std::vector<onnx::NodeProto>& nodes,
 
 }  // namespace
 
+bool HasProvedAutograd() {
+#ifdef ONNXSIM_NO_PROVED_AUTOGRAD
+  return false;
+#else
+  return true;
+#endif
+}
+
+std::string ProvedDifferentiateText(const std::string& text) {
+#ifdef ONNXSIM_NO_PROVED_AUTOGRAD
+  (void)text;
+  throw std::runtime_error(
+      "this build of onnxsim has no proved autograd library, so it cannot "
+      "differentiate (docs/proved-grad.md)");
+#else
+  size_t length = 0;
+  char* answer = leanrt_call_string(text.data(), text.size(), &length);
+  if (answer == nullptr) {
+    const char* why = leanrt_last_panic();
+    throw std::runtime_error(std::string("the proved autograd failed: ") +
+                             (why ? why : ""));
+  }
+  std::string result(answer, length);
+  leanrt_free_string(answer);
+  return result;
+#endif
+}
+
 const std::set<std::string>& BackwardOps() {
   // The complete set of operators a gradient graph may contain; the library
   // writes everything with these (graph_grad.py's BACKWARD_OPS says why each
   // is there, and why Where, Expand, Shape and control flow are not).
   static const std::set<std::string>* ops = new std::set<std::string>{
-      "Add",       "Cast",    "Div",    "Exp", "Gather",   "Greater",
-      "Identity",  "Less",    "MatMul", "Mul", "Neg",      "ReduceMean",
-      "ReduceSum", "Reshape", "Sqrt",   "Sub", "Transpose"};
+      "Add",       "Cast",    "Concat", "Div",  "Exp", "Gather",   "Greater",
+      "Identity",  "Less",    "MatMul", "Mul",  "Neg", "Pad",      "ReduceMean",
+      "ReduceSum", "Reshape", "Slice",  "Sqrt", "Sub", "Transpose"};
   return *ops;
 }
 

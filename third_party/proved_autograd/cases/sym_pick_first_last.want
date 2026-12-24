@@ -1,0 +1,43 @@
+node Mul g_0 dY B|
+node Mul g_1 dY A|
+init g_e0 i64 3| 0 1 4
+node Reshape g_2 g_1 g_e0|
+init g_e1 ones 1,1,4
+node Less g_e2 X X|
+node Cast g_e3 g_e2|to=1
+init g_e4 i64 2| 1 2
+node ReduceSum g_e5 g_e3 g_e4|keepdims=0
+init g_e6 f32 | float:1
+node Add g_e7 g_e5 g_e6|
+init g_e8 i64 3| -1 1 1
+node Reshape g_e9 g_e7 g_e8|
+node Mul g_e10 g_e1 g_e9|
+node Less g_e11 X X|
+node Cast g_e12 g_e11|to=1
+init g_e13 i64 2| 0 2
+node ReduceSum g_e14 g_e12 g_e13|keepdims=0
+node Add g_e15 g_e14 g_e6|
+init g_e16 i64 1| 1
+init g_e17 i64 1| 9223372036854775807
+init g_e18 i64 1| 0
+node Slice g_e19 g_e15 g_e16 g_e17 g_e18|
+init g_e20 i64 3| 1 -1 1
+node Reshape g_e21 g_e19 g_e20|
+node Mul g_e22 g_e10 g_e21|
+init g_e23 f32 | float:0
+node Mul g_e24 g_e22 g_e23|
+node Concat g_3 g_e24 g_2|axis=1
+init g_e25 i64 3| 0 1 4
+node Reshape g_4 g_0 g_e25|
+init g_e26 ones 1,1,4
+init g_e27 i64 3| -1 1 1
+node Reshape g_e28 g_e7 g_e27|
+node Mul g_e29 g_e26 g_e28|
+init g_e30 i64 3| 1 -1 1
+node Reshape g_e31 g_e19 g_e30|
+node Mul g_e32 g_e29 g_e31|
+node Mul g_e33 g_e32 g_e23|
+node Concat g_5 g_4 g_e33|axis=1
+node Add g_6 g_3 g_5|
+grad X g_6
+exit 0

@@ -274,122 +274,6 @@ jobs:
         working-directory: scripts/convertmodel
         run: npm run test:webgpu-kernel-profile
 
-  webgpu-kernel-dispatcher:
-    name: WebGPU custom kernel dispatch (required)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU custom kernel dispatcher check
-        working-directory: scripts/convertmodel
-        run: npm run test:webgpu-kernel-dispatcher
-
-  webgpu-tinygrad-codegen:
-    name: WebGPU tinygrad-generated kernel dispatch (required)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU tinygrad-generated kernel dispatcher check
-        working-directory: scripts/convertmodel
-        run: npm run test:webgpu-tinygrad-codegen
-
-  webgpu-kernel-tuning:
-    name: WebGPU kernel tuning (browser-timed candidates, required)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU kernel tuning check
-        working-directory: scripts/convertmodel
-        run: npm run test:webgpu-kernel-tuning
-
-  webgpu-kernel-tuning-vs-webnn:
-    name: WebGPU kernel tuning vs WebNN (best-effort)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU kernel tuning vs WebNN check
-        working-directory: scripts/convertmodel
-        env:
-          ORT_REQUIRE_WEBNN: ${{ inputs.require_webnn && '1' || '' }}
-        run: npm run test:webgpu-kernel-tuning-vs-webnn
-
-  webgpu-kernel-tuner-ui:
-    name: WebGPU kernel tuner UI (Pyodide + tinygrad, live in page, required)
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU kernel tuner UI check
-        working-directory: scripts/convertmodel
-        run: npm run test:webgpu-kernel-tuner-ui
-
-  webgpu-custom-kernel-runtime:
-    name: WebGPU custom kernel runtime (ort-web splice, required)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (onnxruntime-web, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the WebGPU custom kernel runtime check
-        working-directory: scripts/convertmodel
-        run: npm run test:webgpu-custom-kernel-runtime
-
   pyodide-tinygrad-codegen:
     name: tinygrad WGSL codegen inside Pyodide (no browser, no GPU)
     runs-on: ubuntu-latest
@@ -406,40 +290,65 @@ jobs:
         working-directory: scripts/convertmodel
         run: npm run test:pyodide-tinygrad-codegen
 
-  pyodide-single-node-codegen:
-    name: Live single-node WebGPU kernel generation (Pyodide + real GPU)
+  webgpu-kernels:
+    name: WebGPU kernels (macOS)
     runs-on: macos-15
-    timeout-minutes: 10
+    # One job for all of them: hosted macOS arm64 runners are scarce, and a job
+    # that gets none within 15 minutes is cancelled. The checks take seconds to
+    # a few minutes; installing Chromium is most of the rest. Each is a step of
+    # its own and runs whether or not the ones before it passed.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Install dependencies (pyodide, playwright)
+      - name: Install dependencies (onnxruntime-web, playwright, pyodide)
         working-directory: scripts/convertmodel
         run: npm ci
       - name: Install Chromium for Playwright
+        id: browser
         working-directory: scripts/convertmodel
         run: npx playwright install chromium
-      - name: Run the single-node live WebGPU codegen check
+      - name: WebGPU custom kernel dispatch (required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: scripts/convertmodel
+        run: npm run test:webgpu-kernel-dispatcher
+      - name: WebGPU tinygrad-generated kernel dispatch (required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: scripts/convertmodel
+        run: npm run test:webgpu-tinygrad-codegen
+      - name: WebGPU kernel tuning (browser-timed candidates, required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: scripts/convertmodel
+        run: npm run test:webgpu-kernel-tuning
+      - name: WebGPU kernel tuning vs WebNN (best-effort)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: scripts/convertmodel
+        env:
+          ORT_REQUIRE_WEBNN: ${{ inputs.require_webnn && '1' || '' }}
+        run: npm run test:webgpu-kernel-tuning-vs-webnn
+      - name: WebGPU kernel tuner UI (Pyodide + tinygrad, live in page, required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 15
+        working-directory: scripts/convertmodel
+        run: npm run test:webgpu-kernel-tuner-ui
+      - name: WebGPU custom kernel runtime (ort-web splice, required)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: scripts/convertmodel
+        run: npm run test:webgpu-custom-kernel-runtime
+      - name: Live single-node WebGPU kernel generation (Pyodide + real GPU)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:pyodide-single-node-codegen
-
-  pyodide-onnxrunner-codegen:
-    name: Live whole-graph WebGPU kernel generation via tinygrad's ONNX importer (Pyodide + real GPU)
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - name: Install dependencies (pyodide, playwright)
-        working-directory: scripts/convertmodel
-        run: npm ci
-      - name: Install Chromium for Playwright
-        working-directory: scripts/convertmodel
-        run: npx playwright install chromium
-      - name: Run the OnnxRunner whole-graph live WebGPU codegen check
+      - name: Live whole-graph WebGPU kernel generation via tinygrad's ONNX importer (Pyodide + real GPU)
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        timeout-minutes: 10
         working-directory: scripts/convertmodel
         run: npm run test:pyodide-onnxrunner-codegen

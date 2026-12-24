@@ -78,8 +78,7 @@ run time.
 `compile_training` and everything else that differentiates through it --
 emits what the library answers; there is no other implementation behind it.
 
-- Every build compiles the library into the package (see "Where the library
-  comes from" and "Platforms").
+- Every build compiles the library in (see "Platforms").
   `ONNXSIM_PROVED_AUTOGRAD=/path/to/libonnx_autograd.so` names another build
   of it. Without a library, `build_backward` raises
   `ProvedAutogradUnavailable`.
@@ -103,24 +102,35 @@ added. A weight broadcast over a batch for a matrix product is not written out:
 
 ## Platforms
 
-The library is one Lean module, compiled by nfcxx's Lean frontend, in two
-forms. `scripts/build_proved_autograd.sh` takes either:
+The library is one Lean module, compiled by nfcxx's Lean frontend to portable
+C (`third_party/proved_autograd`). There is one copy of it in a wheel: it is
+linked into onnxsim's extension (`CMakeLists.txt`, `ONNXSIM_PROVED_AUTOGRAD`),
+where the C++ API and `onnxsim.proved_grad` both call it.
 
-| wheel | library in the package | built from | checked how |
-|---|---|---|---|
-| Linux x86-64, arm64 | `libonnx_autograd.so` | assembly (QBE), in the manylinux container | the gradient tests, in CI and locally |
-| macOS | `libonnx_autograd.dylib` | portable C, by the runner's clang | CI only: never built or run outside it |
-| Windows | `onnx_autograd.dll` | portable C, cross-compiled with llvm-mingw | cross-built locally (imports: the UCRT and `KERNEL32` only); run in CI only |
-| Pyodide (wasm32) | `libonnx_autograd.so`, an Emscripten side module | portable C, by `emcc` | run locally inside Pyodide 0.29.4 with `ctypes`; CI |
+| wheel | where the library is | compiled by |
+|---|---|---|
+| Linux x86-64, arm64 | the extension | the manylinux container's gcc |
+| macOS | the extension | the runner's clang |
+| Windows | the extension | llvm-mingw, cross-compiled |
+| Pyodide (wasm32) | `libonnx_autograd.so` beside it, an Emscripten side module loaded with `ctypes` | `emcc` |
+
+Under Pyodide the extension has a copy too, but it is the file that is tested
+there, so it is the file that is used. A build with MSVC, which cannot compile
+the runtime, also gets a file, when there is a gcc to make it.
+`ONNXSIM_PROVED_AUTOGRAD` names another build (`scripts/build_proved_autograd.sh`
+makes one, from the C or from nfcxx's assembly form) and is used before the
+extension's.
 
 The portable C form (`lean-pathb-run.sh -c` in nfcxx) is the same lowered
 module written as C99 instead of assembly, with the runtime built without its
 POSIX-only parts. Built on Linux it answers every fixture as the assembly
 build does, and the whole gradient suite passes on it; built for wasm32 (WASI
-and Emscripten) it answers the same fixtures identically. `proved-grad.yml`'s
-`portable` and `pyodide` jobs build it with each platform's own compiler on
-every pull request and compare with the fixtures
-(`scripts/check_proved_autograd.py`, standard library only).
+and Emscripten) it answers the same fixtures identically. On every pull request
+`build-and-test.yml`'s wheel jobs build it by itself with each platform's own
+compiler and compare with the fixtures (`scripts/check_proved_autograd.py`,
+standard library only), and run the gradient tests on the wheel;
+`proved-grad.yml` checks the proofs, that the committed C is what nfcxx
+generates, and the C inside Pyodide.
 
 Two things differ by platform:
 
@@ -134,10 +144,9 @@ Two things differ by platform:
   a 256 kB stack for 3000 nodes and a 50000-entry table, and inside Pyodide a
   5000-node chain and a 200000-entry table go through. A graph deeper than
   anything tried would still end the interpreter rather than raise.
-- **What has not been run.** macOS and Windows builds exist only as CI jobs
-  that have not run yet. Nothing in the C is specific to Linux, and the
-  Windows DLL links, but "it compiles" is all that is known until those jobs
-  do run.
+
+CI has run it on Linux x86-64 and arm64, macOS arm64, Windows, s390x (big
+endian, under qemu) and Pyodide.
 
 The C++ library links the same generated C (`CMakeLists.txt`,
 `ONNXSIM_PROVED_AUTOGRAD`). MSVC cannot compile it (the runtime uses GNU C),
@@ -225,11 +234,43 @@ permutations, slices, gathers and reshapes under one. This is more than the
 hand-written rules did with a `str` dimension: they refused a `ReduceMean`
 over one, and failed on a `Reshape`.
 
-Sums of sizes (`N+1`) are not there, and would not help yet: every op that
-makes one (`Concat`, `Pad`, a convolution's output along that axis) has a
-gradient that is an index table along the axis, which needs numbers. That
-changes only when the gradient graph may hold `Slice`, `Pad` and
-`ConvTranspose`, which `BACKWARD_OPS` does not allow today.
+### Parts of a symbolic axis
+
+Slices, zero pads, `Concat`, `Split` before the axis, and `Gather` of
+constant places differentiate along an axis of unknown size: `logits[:, :-1]`,
+`x[:, -3:]`, `x[:, 0]`, a prefix put before a sequence. With a known size the
+gradient of a slice is a `Gather` through an index table; no table can be
+written for an unknown one, so there it is a `Pad` with constant amounts, or,
+where the amount is not a number, a `Concat` with zeros, and the gradient of
+those is a `Slice`. That is why the three are in `BACKWARD_OPS`: the WebGPU
+and WebNN providers list them at any rank (`qat_graph.py` has the
+conditions). `step_next_token.onnx`, which holds all three, was run in
+Chromium on WebGPU and on WebNN (its cpu device), with every node placed
+there. They are emitted along a symbolic axis only, so no graph with static
+shapes changed.
+
+- **The size that is left** is `L-1`, which a shape may also say (`"L-1"`,
+  `"L - 1"`, `"L+2"`). The graph is right for sizes that have the places
+  named: `L` of at least 3 for `x[:, :3]`.
+- **Names shape inference makes up** (`unk__0`) need no assumption. A name
+  that no input of the slice has says nothing but "the size of this tensor",
+  and is read as what the program works out. A name an input has is a claim
+  about that input and is checked: `[N, L-1]` against an input `[N, M]` is
+  refused, or reported as `("L-1", "M")` with `assumptions=`.
+- **Still refused:** a `Concat` of two operands of unknown size (the slice
+  back would have no constant bound), places counted from both ends in one
+  `Gather`, and a step other than 1.
+
+### Images of varying size
+
+A convolution or pool with a symbolic channel or spatial size stays refused:
+its gradient is an index table, and `qat_graph.py` says why `Conv` and
+`ConvTranspose` are not in the set. What serves instead is a graph per size.
+`compile_training_loop` does that: a model whose inputs have dimensions of no
+fixed size is compiled once for each combination of sizes the feeds bring,
+with one set of parameters and optimizer state across them, and the last
+eight are kept (`MAX_COMPILED_SIZES`). `step_graph` is not available before
+the first call then, and `quantize_forward` needs static shapes.
 
 ## Rules registered by the caller
 
@@ -284,10 +325,6 @@ masks; what the C++ rules refused and the library proves (a `PRelu` slope
 per channel, for one) is differentiated.
 Symbolic dimensions go through `BuildBackwardSymbolic` (see "Symbolic
 dimensions").
-
-One thing is not done: **macOS and Windows** build the library (CI,
-`proved-grad.yml`), but it has not run there yet, and there is nothing to
-fall back on if it does not.
 
 What the proved path does differently from the rules it replaced, for a
 caller: the step graph is larger where a convolution is involved (see "What

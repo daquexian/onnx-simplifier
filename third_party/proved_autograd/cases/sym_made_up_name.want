@@ -1,0 +1,12 @@
+init g_e0 i64 6| 0 1 0 0 1 0
+node Pad g_0 dY g_e0|
+node Mul g_1 T T|
+node Mul g_2 g_0 g_1|
+node Sub g_3 g_0 g_2|
+init g_e1 i64 1| 1
+init g_e2 i64 1| -1
+init g_e3 i64 1| 1
+node Slice g_4 g_3 g_e1 g_e2 g_e3|
+node Add g_5 dY g_4|
+grad X g_5
+exit 0

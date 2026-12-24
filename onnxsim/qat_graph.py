@@ -159,6 +159,22 @@ _IR_VERSION = 8
 # is rejected in :func:`run_step_graph`'s own docstring, where the trade-off
 # it loses is spelled out.
 #
+# ``Slice``, ``Pad`` and ``Concat`` are here for sizes only known when the graph runs. The
+# gradient of ``logits[:, :-1]`` puts back the place left out, and with a known
+# length that is a ``Gather`` through an index table; with a symbolic one no
+# table can be written, and nothing else in this set changes the size of an
+# axis. ``Concat`` with zeros is the same where the amount to put back is not
+# a number (``x[:, -3:]``), which a ``Pad`` would need. Coverage, checked in
+# onnxruntime's ``js/web/docs`` (December 2026): the WebGPU EP lists the three
+# without a restriction, and the WebNN EP maps them onto ``slice``, ``pad``
+# and ``concat`` at any rank, on two conditions the emitted nodes meet -- a
+# slice's bounds are constants, and a pad's mode is not ``wrap``. And run:
+# ``step_next_token.onnx`` holds all three, and Chromium 159 placed every node
+# of it on the WebGPU provider (software adapter) and on the WebNN one (cpu
+# device), with the losses onnxruntime gives. They are emitted along a
+# symbolic axis only, so no graph with static shapes changed when they were
+# admitted.
+#
 # ``Conv`` and ``ConvTranspose`` were considered for this set and deliberately
 # left out, which is worth recording because the case for them looks strong:
 # the gradient of a convolution is built (:mod:`onnxsim.proved_grad`), and the
@@ -209,6 +225,7 @@ EP_FRIENDLY_OPS = frozenset(
         "Add",
         "Cast",
         "Clip",
+        "Concat",
         "Div",
         "Exp",
         "Gather",
@@ -218,12 +235,14 @@ EP_FRIENDLY_OPS = frozenset(
         "MatMul",
         "Mul",
         "Neg",
+        "Pad",
         "Pow",
         "ReduceMean",
         "ReduceSum",
         "Reshape",
         "Sigmoid",
         "Sign",
+        "Slice",
         "Sqrt",
         "Sub",
         "Transpose",

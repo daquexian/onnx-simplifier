@@ -1,0 +1,19 @@
+node Mul g_0 Y Y|
+node Mul g_1 dY g_0|
+node Sub g_2 dY g_1|
+init g_e0 i64 1| -1
+init g_e1 i64 1| 9223372036854775807
+init g_e2 i64 1| 1
+node Slice g_3 g_2 g_e0 g_e1 g_e2|
+init g_e3 i64 1| 2
+init g_e4 i64 1| -1
+init g_e5 i64 1| 1
+node Slice g_4 g_2 g_e3 g_e4 g_e5|
+init g_e6 i64 1| 0
+init g_e7 i64 1| 2
+init g_e8 i64 1| 1
+node Slice g_5 g_2 g_e6 g_e7 g_e8|
+grad P g_5
+grad X g_4
+grad Q g_3
+exit 0

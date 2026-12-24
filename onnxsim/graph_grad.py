@@ -14,8 +14,8 @@ is the interface: :func:`build_backward`, the op types it covers
 (:func:`register_gradient`), which the slice is cut at.
 
 There used to be a hand-written rule per op here, some 3000 lines, with a
-C++ port held to them byte for byte. They are gone from this module; the C++
-engine (``graph_grad.cpp``, ``ported_graph_grad.cpp``) still has its own.
+C++ port held to them byte for byte. Both are gone; ``graph_grad.cpp`` is a
+client of the same library.
 """
 
 from __future__ import annotations
@@ -37,11 +37,14 @@ from onnxsim import qat_graph
 # ``Where`` and boolean logic (a mask is a float 0/1 from
 # ``Cast(Greater(...))``, multiplied in), ``Expand`` (a broadcast is a multiply
 # by ones), ``Shape`` (a size only known at run time is read off a tensor that
-# has it), and anything resembling control flow.
+# has it), and anything resembling control flow. ``Slice``, ``Pad`` and
+# ``Concat`` are used along an axis whose size is only known at run time;
+# along any other axis an index table does (qat_graph.py says why they pass).
 BACKWARD_OPS = frozenset(
     {
         "Add",
         "Cast",
+        "Concat",
         "Div",
         "Exp",
         "Gather",
@@ -51,9 +54,11 @@ BACKWARD_OPS = frozenset(
         "MatMul",
         "Mul",
         "Neg",
+        "Pad",
         "ReduceMean",
         "ReduceSum",
         "Reshape",
+        "Slice",
         "Sqrt",
         "Sub",
         "Transpose",

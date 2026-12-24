@@ -327,6 +327,95 @@ def _cast_backward_to_fp16(
     return new_grads
 
 
+#: Compiled steps a :class:`TrainingLoop` keeps for inputs of varying size.
+#: Each holds an onnxruntime session.
+MAX_COMPILED_SIZES = 8
+
+#: What the feeds of a call say about an open model: every open input's shape.
+_Sizes = Tuple[Tuple[str, Tuple[int, ...]], ...]
+
+#: What :meth:`TrainingLoop._compile` leaves behind that belongs to one size.
+_COMPILED = (
+    "_step",
+    "_runner",
+    "_runner_fwd",
+    "_runner_bwd",
+    "_needed",
+    "_tail_feeds",
+    "_bwd_state",
+    "gradient_report",
+)
+
+
+def _open_inputs(model: onnx.ModelProto) -> Dict[str, List[Union[int, str, None]]]:
+    """The model's inputs that have a dimension without a fixed size, with
+    their dimensions: a number, a name, or ``None``."""
+    initializers = {t.name for t in model.graph.initializer}
+    found: Dict[str, List[Union[int, str, None]]] = {}
+    for value in model.graph.input:
+        tensor = value.type.tensor_type
+        if value.name in initializers or not tensor.HasField("shape"):
+            continue
+        dims: List[Union[int, str, None]] = [
+            d.dim_value if d.HasField("dim_value") else (d.dim_param or None)
+            for d in tensor.shape.dim
+        ]
+        if not all(isinstance(d, int) for d in dims):
+            found[value.name] = dims
+    return found
+
+
+def _feed_sizes(
+    inputs: Dict[str, List[Union[int, str, None]]], feeds: Dict[str, Any]
+) -> _Sizes:
+    """The shapes ``feeds`` has for ``inputs``, checked against what the
+    model says: a number is that number, and a name one size everywhere."""
+    named: Dict[str, Tuple[int, str]] = {}
+    sizes = []
+    for name, dims in inputs.items():
+        if name not in feeds:
+            raise ValueError(f"no value for the model input {name!r}")
+        value = feeds[name]
+        shape = tuple(int(d) for d in getattr(value, "shape", np.shape(value)))
+        if len(shape) != len(dims):
+            raise ValueError(f"input {name!r} has shape {shape}, the model says {dims}")
+        for size, dim in zip(shape, dims):
+            if isinstance(dim, int) and size != dim:
+                raise ValueError(
+                    f"input {name!r} has shape {shape}, the model says {dims}"
+                )
+            if isinstance(dim, str):
+                known, where = named.setdefault(dim, (size, name))
+                if known != size:
+                    raise ValueError(
+                        f"dimension {dim!r} is {known} in {where!r} and {size} "
+                        f"in {name!r}"
+                    )
+        sizes.append((name, shape))
+    return tuple(sizes)
+
+
+def _with_sizes(
+    model: onnx.ModelProto,
+    inputs: Dict[str, List[Union[int, str, None]]],
+    sizes: _Sizes,
+) -> onnx.ModelProto:
+    """``model`` with its open inputs of the given shapes. What it says about
+    other tensors is left to shape inference, except where it is a number."""
+    fixed = onnx.ModelProto()
+    fixed.CopyFrom(model)
+    shapes = dict(sizes)
+    for value in fixed.graph.input:
+        if value.name in shapes:
+            for dim, size in zip(value.type.tensor_type.shape.dim, shapes[value.name]):
+                dim.dim_value = size
+    for values in (fixed.graph.output, fixed.graph.value_info):
+        for value in values:
+            for dim in value.type.tensor_type.shape.dim:
+                dim.ClearField("dim_param")
+    return fixed
+
+
 def _static_shapes_and_types(
     model: onnx.ModelProto,
 ) -> Tuple[Dict[str, Sequence[Union[int, str]]], Dict[str, int]]:
@@ -490,6 +579,15 @@ class TrainingLoop:
     the next call, the way :func:`onnxsim.qat_graph.run_step_graph` threads a
     step graph's state across a fixed-length loop, except here the caller's
     own loop decides when to stop and what each step's batch is.
+
+    **Inputs of varying size.** An input of the model may have dimensions
+    without a fixed size (a ``dim_param``, or none at all): a batch, a
+    sequence length, the height and width of an image. A step graph is still
+    built for fixed shapes; one is compiled for each combination of sizes the
+    feeds turn out to have, on the first call that brings it, and used again
+    after that. Parameters, optimizer state and the step count are one and
+    the same across them. The :data:`MAX_COMPILED_SIZES` last used are kept,
+    so sizes that never repeat pay a compilation per call: pad or bucket them.
     """
 
     #: The forward model: its nodes are copied verbatim into the compiled
@@ -585,6 +683,8 @@ class TrainingLoop:
     _runner_fwd: Optional[backend.Runner] = field(default=None, init=False, repr=False)
     _runner_bwd: Optional[backend.Runner] = field(default=None, init=False, repr=False)
     _needed: Tuple[str, ...] = field(default=(), init=False, repr=False)
+    #: The model inputs the backward session reads besides.
+    _tail_feeds: Tuple[str, ...] = field(default=(), init=False, repr=False)
     #: Split mode's state map (state input name -> updated-state output
     #: name), mirroring :attr:`step_graph`'s own for the backward session.
     _bwd_state: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
@@ -595,6 +695,18 @@ class TrainingLoop:
     #: Read through :func:`_to_numpy`, never assumed to be either.
     _state: Dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _t: int = field(default=0, init=False, repr=False)
+    #: The inputs with a dimension of no fixed size, as :func:`_open_inputs`
+    #: gives them; empty for a static model, which none of what follows is
+    #: used for.
+    _open: Dict[str, List[Union[int, str, None]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    #: The sizes the compiled step at hand is for, and what was compiled for
+    #: each, least recently used first.
+    _sizes: Optional[_Sizes] = field(default=None, init=False, repr=False)
+    _by_sizes: Dict[_Sizes, Dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.optimizer, CustomOptimizer) and self.optimizer not in (
@@ -616,6 +728,12 @@ class TrainingLoop:
             raise ValueError(
                 "backward_precision must be 'float32' or 'float16', "
                 f"got {self.backward_precision!r}"
+            )
+        self._open = _open_inputs(self.model)
+        if self._open and self.quantize_forward:
+            raise ValueError(
+                "quantize_forward calibrates one graph and needs static input "
+                f"shapes; {sorted(self._open)} have dimensions of no fixed size"
             )
 
     @property
@@ -639,7 +757,12 @@ class TrainingLoop:
         it only builds the graph and the onnxruntime session for it.
         """
         if self._runner is None and self._runner_fwd is None:
-            self._compile()
+            if self._open:
+                raise RuntimeError(
+                    f"the inputs {sorted(self._open)} have dimensions of no fixed "
+                    "size, so there is no step graph before the first call"
+                )
+            self._compile(self.model)
         assert self._step is not None
         return self._step
 
@@ -675,8 +798,10 @@ class TrainingLoop:
         why that avoids a copy, and :func:`onnxsim.backend.as_ort_value` for
         exactly what "implementing DLPack" buys here.
         """
-        if self._runner is None and self._runner_fwd is None:
-            self._compile()
+        if self._open:
+            self._use_sizes(_feed_sizes(self._open, feeds))
+        elif self._runner is None and self._runner_fwd is None:
+            self._compile(self.model)
         assert self._step is not None
         if self._runner_fwd is not None:
             return self._call_split(feeds, lr)
@@ -685,6 +810,30 @@ class TrainingLoop:
         if self._runner.supports_ort_values():
             return self._call_with_ort_values(feeds, lr)
         return self._call_with_numpy(feeds, lr)
+
+    def _use_sizes(self, sizes: _Sizes) -> None:
+        """Makes the step compiled for inputs of ``sizes`` the current one,
+        compiling it if there is none, with the state the loop is in."""
+        if sizes == self._sizes:
+            return
+        values, t, first = list(self._state.values()), self._t, self._sizes is None
+        known = self._by_sizes.pop(sizes, None)
+        if known is None:
+            self._runner = self._runner_fwd = self._runner_bwd = None
+            self._compile(_with_sizes(self.model, self._open, sizes))
+            known = {name: getattr(self, name) for name in _COMPILED}
+            known["state"] = list(self._state)
+        for name in _COMPILED:
+            setattr(self, name, known[name])
+        if not first:
+            # Same parameters and optimizer, so the same state in the same
+            # order; its inputs may be named differently from graph to graph.
+            self._state = dict(zip(known["state"], values))
+            self._t = t
+        self._sizes = sizes
+        self._by_sizes[sizes] = known
+        while len(self._by_sizes) > MAX_COMPILED_SIZES:
+            del self._by_sizes[next(iter(self._by_sizes))]
 
     def _call_with_ort_values(self, feeds: Dict[str, Any], lr: float) -> float:
         """:meth:`__call__`'s onnxruntime path: every tensor that crosses
@@ -760,8 +909,9 @@ class TrainingLoop:
                 init.CopyFrom(onnx.numpy_helper.from_array(value, init.name))
         return model
 
-    def _compile(self) -> None:
-        """Builds the step graph and creates its onnxruntime session.
+    def _compile(self, model: onnx.ModelProto) -> None:
+        """Builds the step graph of ``model`` (:attr:`model`, with the sizes
+        of its inputs filled in) and creates its onnxruntime session.
 
         Differentiates the *whole* forward graph (not a caller-chosen slice,
         unlike :mod:`onnxsim.qat`'s block-wise machinery) with
@@ -777,7 +927,6 @@ class TrainingLoop:
         moment buffers, which no forward node references, get a fresh
         :meth:`onnxsim.qat_graph.GraphBuilder.name`.
         """
-        model = self.model
         if self.quantize_forward:
             model = _quantize_forward_for_training(
                 model, self.params, self.calibration_data
@@ -985,6 +1134,8 @@ class TrainingLoop:
             opset_imports += [onnx.helper.make_opsetid(d, 1) for d in domains]
 
         model_inputs = [i.name for i in model.graph.input if i.name not in inits]
+        # The gradient of a first layer reads the batch itself.
+        tail_feeds = [i for i in model_inputs if i in tail_in and i not in state]
         fwd_model = onnx.helper.make_model(
             onnx.helper.make_graph(
                 fwd_nodes,
@@ -998,7 +1149,7 @@ class TrainingLoop:
             ir_version=model.ir_version,
         )
         bwd_inputs = (
-            [vinfo(t) for t in needed]
+            [vinfo(t) for t in [*needed, *tail_feeds]]
             # State inputs (trained params and optimizer moments) carry
             # their own recorded shapes: backward-internal names like the
             # moment buffers never appear in the forward shapes dict.
@@ -1038,6 +1189,7 @@ class TrainingLoop:
             fwd_model = onnx.inliner.inline_local_functions(fwd_model)
             bwd_model = onnx.inliner.inline_local_functions(bwd_model)
         self._needed = tuple(needed)
+        self._tail_feeds = tuple(tail_feeds)
         self._bwd_state = {k: o for k, (_, o) in state.items()}
         self._runner_fwd = backend.Runner(
             fwd_model,
@@ -1073,6 +1225,8 @@ class TrainingLoop:
                 fwd_in[p] = np.asarray(self._state[p], dtype=np.float32)
         fout = self._runner_fwd(fwd_in)
         bwd_in = {t: np.asarray(fout[t], dtype=np.float32) for t in self._needed}
+        for t in self._tail_feeds:
+            bwd_in[t] = np.asarray(feeds[t], dtype=np.float32)
         for k, v in self._state.items():
             bwd_in[k] = np.asarray(v, dtype=np.float32)
         bwd_in["lr"] = np.asarray(lr, dtype=np.float32)
@@ -1108,8 +1262,10 @@ def compile_training_loop(
     wrapped callable would first trace. See :class:`TrainingLoop` for the
     calling convention.
 
-    :param model: the forward model. Every tensor's shape must be static (no
-            symbolic dimensions) and every node's op type must be one
+    :param model: the forward model. Its inputs may have dimensions of no
+            fixed size (see :class:`TrainingLoop`, "Inputs of varying size");
+            with those given, every tensor's shape must be static, and every
+            node's op type must be one
             :func:`onnxsim.graph_grad.build_backward` can differentiate
             (:func:`onnxsim.graph_grad.supported_ops`) -- checked at compile
             time, on the first call, not here.

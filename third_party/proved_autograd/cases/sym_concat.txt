@@ -1,0 +1,10 @@
+prefix g_
+fresh f_
+tensor P N 2 4
+tensor X N L 4
+tensor Q N 1 4
+onnx Concat 1 3 C P X Q axis=i:1
+onnx Tanh 1 1 Y C
+output Y
+emit dY
+want P X Q

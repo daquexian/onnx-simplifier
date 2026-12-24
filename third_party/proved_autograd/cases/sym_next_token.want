@@ -1,0 +1,11 @@
+init g_e0 i64 6| 0 0 0 0 1 0
+node Pad g_0 dY g_e0|
+node Transpose g_1 W|perm=1,0
+node MatMul g_2 g_0 g_1|
+node Transpose g_3 X|perm=0,2,1
+node MatMul g_4 g_3 g_0|
+init g_e1 i64 1| 0
+node ReduceSum g_5 g_4 g_e1|keepdims=0
+grad X g_2
+grad W g_5
+exit 0

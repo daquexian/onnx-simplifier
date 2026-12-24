@@ -1,0 +1,13 @@
+prefix g_
+fresh f_
+tensor X N L 4
+tensor T N K 4
+ints s 1 1
+ints e 1 9223372036854775807
+ints ax 1 1
+onnx Slice 1 4 S X s e ax
+onnx Mul 1 2 Y S T
+output Y
+emit dY
+want X T
+unify

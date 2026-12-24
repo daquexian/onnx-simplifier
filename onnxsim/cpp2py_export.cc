@@ -29,6 +29,7 @@
 #include "custom_optimizer_passes.h"
 #include "dlpack_bridge.h"
 #include "function_rewriter.h"
+#include "graph_grad.h"
 #include "memory_planning.h"
 #include "model_info.h"
 #include "onnx/defs/schema.h"
@@ -364,6 +365,18 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
   // entry point the C ABI (onnxsim_run_pass), Rust and WebAssembly bindings
   // use. onnxsim/passes.py wraps these as onnxsim.run_pass /
   // onnxsim.list_passes.
+  // The proved autograd linked into this extension (graph_grad.h), for
+  // onnxsim/proved_grad.py: its text format in and out.
+  m.def("_has_proved_autograd", &HasProvedAutograd);
+  m.def("_proved_differentiate", [](const py::bytes& text) {
+    const std::string program(text.c_str(), text.size());
+    std::string answer;
+    {
+      py::gil_scoped_release release;
+      answer = ProvedDifferentiateText(program);
+    }
+    return py::bytes(answer.data(), answer.size());
+  });
   m.def("_list_passes", []() { return onnxsim::DescribePassesJson(); });
   m.def(
       "_run_pass",

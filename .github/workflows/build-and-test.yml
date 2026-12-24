@@ -135,6 +135,23 @@ jobs:
       uses: pypa/cibuildwheel@v4.4.0
       env:
         CIBW_BUILD: "${{ matrix.py_ver }}-*"
+    # The generated C of the proved autograd (third_party/proved_autograd),
+    # built by itself with the platform's own compiler, against the answers
+    # Lean's compiler gives (docs/proved-grad.md); the tests above ran it
+    # linked into the wheel. Windows does this in test_wheels_windows_cross.
+    # After the wheel, so that the library is not packed into it: a wheel has
+    # it once, in the extension.
+    - name: Check the proved autograd's C against its fixtures
+      if: ${{ !cancelled() && matrix.py_ver == 'cp311' }}
+      env:
+        CC: cc
+        PYTHON: python3
+      run: |
+        if unzip -l "$(ls wheelhouse/*.whl)" | grep onnx_autograd; then
+          echo "::error::the wheel carries the proved autograd a second time"; exit 1
+        fi
+        bash scripts/build_proved_autograd.sh
+        python3 scripts/check_proved_autograd.py "$(ls "$PWD"/onnxsim/libonnx_autograd.*)" third_party/proved_autograd/cases
     - name: Check ABI3
       run: |
         pip install abi3audit
@@ -418,6 +435,16 @@ jobs:
           pytest -v -k "not test_ext" -m "not axera and not quantization and not pruning" "${GITHUB_WORKSPACE}/tests"
           onnxsim -h
           onnxsim --list-default-optimizers
+      # As in build_wheels, with the runner's MinGW-w64 gcc.
+      - name: Check the proved autograd's C against its fixtures
+        if: ${{ !cancelled() && matrix.py_ver == '3.11' }}
+        shell: bash
+        env:
+          CC: gcc
+          PYTHON: python
+        run: |
+          bash scripts/build_proved_autograd.sh
+          python scripts/check_proved_autograd.py "$PWD/onnxsim/onnx_autograd.dll" third_party/proved_autograd/cases
 
   build_sdist:
     name: Build source distribution
