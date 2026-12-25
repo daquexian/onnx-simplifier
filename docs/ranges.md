@@ -110,9 +110,9 @@ print(value)
 ### Why model-level, and not on the input or output
 
 ONNX also lets you attach `metadata_props` to an individual input or output
-(`ValueInfoProto.metadata_props`), which would be the more natural place. It does not
-survive `simplify`. This was checked rather than assumed, with the block below: a note on
-the graph input is gone after simplification, a note on the model is kept.
+(`ValueInfoProto.metadata_props`), which would be the more natural place. But that field
+exists only from IR version 10 on, and older models are common; an entry on the model works
+in all of them. `simplify` keeps both kinds, as the block below checks.
 
 <!-- doctest -->
 ```python
@@ -120,13 +120,12 @@ probe = parser.parse_model(
     '<ir_version: 10, opset_import: ["" : 21]> '
     "m (float[1,3,4,4] x) => (float[1,3,4,4] y) { y = Relu(x) }"
 )
-entry = probe.graph.input[0].metadata_props.add()
-entry.key, entry.value = "range.min", "0"
-entry = probe.metadata_props.add()
-entry.key, entry.value = "my.note", "kept"
+for place in (probe, probe.graph.input[0]):
+    entry = place.metadata_props.add()
+    entry.key, entry.value = "my.note", "kept"
 
 simplified, _ = onnxsim.simplify(probe, certify=False)
-assert list(simplified.graph.input[0].metadata_props) == []
+assert [p.value for p in simplified.graph.input[0].metadata_props] == ["kept"]
 assert [p.value for p in simplified.metadata_props if p.key == "my.note"] == ["kept"]
 ```
 
@@ -248,7 +247,7 @@ assert verdict == "unproven-no-ranges"
 ```
 
 ```
-Certify: proved (proved-congruence)
+Certify: proved (proved-bound)
 Certify: unproven-no-ranges (differs only for very large inputs (rounding of re-computed constants?); annotate input ranges with onnxsim.ranges.set_range to decide)
 ```
 

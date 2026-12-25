@@ -239,6 +239,13 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           pytest -v "${GITHUB_WORKSPACE}"/tests/test_formal_verify_*.py "${GITHUB_WORKSPACE}/tests/test_fusion_patterns.py" "${GITHUB_WORKSPACE}/tests/test_ort_matmul_nbits_workaround.py"
+      # The wheel jobs have no z3-solver either, so the tests of onnxsim.certify and of
+      # what builds on it run only here: every file that asks for z3 by itself.
+      - name: Run the tests of onnxsim.certify and the others that need Z3
+        working-directory: ${{ runner.temp }}
+        run: |
+          files=$(grep -l 'importorskip("z3"' "${GITHUB_WORKSPACE}"/tests/test_*.py)
+          pytest -v --durations=10 $files
 
   # Runs onnxsim's Axera/Axelera/Pulsar2 NPU-backend suite plus the
   # quantization- and pruning-algorithm suites (tests/test_axera_*.py,

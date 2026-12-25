@@ -51,7 +51,7 @@ def test_doc_snippets_run_and_quoted_output_is_real(capsys):
             ) from e
     out = capsys.readouterr().out
     # lines the page shows as output
-    assert "Certify: proved (proved-congruence)" in out
+    assert "Certify: proved (proved-bound)" in out
     assert "Certify: unproven-no-ranges (differs only for very large inputs" in out
     assert "leaves the annotated range" in out
     assert "MatMul_0" in out and "1625600" in out
