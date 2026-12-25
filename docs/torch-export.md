@@ -12,7 +12,7 @@ open for spectrogram and attention models. It needs torch >= 2.9 and onnxscript.
 | `scaled_dot_product_attention` | at opset >= 23 the native `Attention` op; a non-causal call whose scores would exceed `attention_max_score_elements` is split along the query axis (identical result) |
 | big intermediate activations | `chunk_modules` slices named sub-modules along one dim so each one's widest tensor stays under `max_activation_elements` |
 | batch size | `batch_loop=True` exports at batch 1 and wraps the graph in an ONNX `Loop`: dynamic batch, one sample at a time |
-| a repeated block | write it as `torch.while_loop` with a counter (needs torch >= 2.11) to get an ONNX `Loop`; `simplify(..., fix_inputs={"r": 4})` then sets the number of passes and unrolls it |
+| a repeated block | write it as `torch.while_loop` with a counter (needs torch >= 2.11) to get an ONNX `Loop`; `simplify(..., fix_inputs={"r": 4})` then sets the number of passes and unrolls it. [Accuracy of simplified looped models](looped-convnext-accuracy.md) |
 
 `ai.onnxsim::ISTFT` (`contrib_schemas.cpp`; domain `ai.onnxsim`, never
 `com.microsoft`) computes `torch.istft(view_as_complex(spec), ...)` on the
