@@ -1,5 +1,6 @@
 // Self-contained tests for LoopTrips. Compile & run:
-//   g++ -std=c++20 counted_loop.cpp counted_loop_test.cpp -o t && ./t
+//   g++ -std=c++20 counted_loop.cpp proved_arith.cpp counted_loop_test.cpp &&
+//   ./a.out
 // Exits non-zero (via assert) on the first failure.
 
 #undef NDEBUG
@@ -142,7 +143,36 @@ void TestIterationNumberAndExpressions() {
 
 }  // namespace
 
+// Two sides that grow alike keep their distance only until one of them passes
+// the end of int64. A trip count that is large enough does not save the loop
+// from that, so there is no answer.
+void TestBothSidesWrap() {
+  const int64_t step = int64_t{1} << 40, limit = int64_t{1} << 24;
+  int64_t trips = 0;
+  for (uint64_t low = 0, high = step; trips < limit;
+       low += step, high += step) {
+    ++trips;
+    if (static_cast<int64_t>(low) >= static_cast<int64_t>(high)) break;
+  }
+  assert(trips == int64_t{1} << 23);
+
+  const Constants constants{{"zero", 0}, {"step", step}, {"limit", limit}};
+  LoopDescription loop;
+  loop.outer = Reader(constants, {});
+  loop.body = Reader(constants, {{"next_a", {"Add", {"a", "step"}}},
+                                 {"next_b", {"Add", {"b", "step"}}},
+                                 {"go", {"Less", {"a", "b"}}}});
+  loop.inputs = {"limit", "", "zero", "step"};
+  loop.body_inputs = {"iter", "cond", "a", "b"};
+  loop.body_outputs = {"go", "next_a", "next_b"};
+  assert(!LoopTrips(loop));
+  // With few passes neither gets there.
+  loop.outer = Reader({{"zero", 0}, {"step", step}, {"limit", 1000}}, {});
+  assert(LoopTrips(loop) == 1000);
+}
+
 int main() {
+  TestBothSidesWrap();
   TestMatchesExecution();
   TestInitialCondition();
   TestUnknown();

@@ -1,6 +1,6 @@
-# Proved arithmetic: symbolic sizes and integer accumulators
+# Proved arithmetic: sizes, accumulators, loops, memory and views
 
-Two pieces of arithmetic in onnxsim are machine-checked, and the checked definitions are the code that runs. They are
+Some of onnxsim's arithmetic is machine-checked, and the checked definitions are the code that runs. They are
 written and proved in Lean 4 in nfcxx's `lean/Arith`, compiled to C by nfcxx, and linked in from
 `third_party/proved_autograd` together with the [proved gradients](proved-grad.md).
 
@@ -35,10 +35,48 @@ An integer matrix product or convolution sums `b + Σ w_k·d_k` in a 32-bit word
 - `max_safe_depth`, and `MaxSafeInt32Depth()` in C++: the longest sum that cannot wrap whatever the weights are. For
   int8 weights within ±127 and uint8 activations it is 66311, the limit the dynamic quantization passes apply.
 
+## Loops
+
+`LoopTrips` (`onnxsim/counted_loop.h`) tells how many passes a `Loop` makes, for the pass that unrolls loops and for the
+metrics. Proved (`trips_correct`): an answer `n` means the loop makes exactly `n` passes, in int64 arithmetic that wraps
+around, **whatever the values are that could not be read**. "Unknown" is always allowed.
+
+The proof found a wrong answer in the C++ that did this before. When both sides of the comparison grow alike (`a < b`,
+both `+ 2^40` a pass), the loop was taken to run to its trip count, but `b` passes the end of int64 first and stops it.
+Such a loop now has an answer only up to 2^20 passes.
+
+## Memory plans
+
+`PlaceInArena` (`onnxsim/arena.h`) gives the activation tensors of `plan_activation_memory` their places. Proved for
+**every list of tensors and lifetimes**:
+
+- two tensors that are alive at the same node have no byte in common, unless one is written over the other
+  (`plan_apart`);
+- that happens only to a tensor the caller named as a donor, of the same size, at the node that reads it last
+  (`plan_handover`);
+- every tensor has a place, within the arena (`plan_covers`, `plan_member`, `arena_bounds`).
+
+That the arena is as small as possible is not claimed, and is not so: it is best fit, the largest first.
+
+The lifetimes are the caller's to get right, and they were wrong for a tensor that the body of an `If`, `Loop` or `Scan`
+reads without its being an input of that node: its place could be given away while it was still needed. Such reads now
+count, here and in the peak memory footprint, which can be larger than before for models with control flow.
+
+## Reshape and transpose chains
+
+`FoldChain` (`onnxsim/view_lattice_core.h`, behind `fold_view_chains`) replaces a chain of Reshape, Transpose, Expand,
+Slice and Identity by one operator. Proved (`fold_correct`): for **every value of the sizes** of at least 1, if the
+chain runs, its result has the shape given, and element for element it is what the one Identity, Reshape or Transpose
+makes of the input. "Irreducible" and "skipped" claim nothing. An axis that is sliced must have fewer than 2^62
+elements.
+
 ## What is not proved
 
 - The callers. In C++, the numbering of the symbols and the text of the request (`sym_expr.cpp`); in Python, adding up
   the positive and the negative weights of a channel (`proved_arith.py`); the parsing and printing on the Lean side.
+- The reading of the model: which values of a loop are constants, sums or carried (`counted_loop.cpp`, `_loop_trips` in
+  `model_info.py`); the lifetimes of tensors and which operators may work in place (`memory_planning.cpp`); the
+  attributes of the operators in a chain (`ported_view_lattice.cpp`).
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
 - The rest of `quant_int_verify`: the rescaling of an accumulator to its output type, which is floating point; the model
   of saturating AVX2 kernels; and that the runtime computes the integer sum at all.
@@ -48,6 +86,10 @@ An integer matrix product or convolution sums `b + Σ w_k·d_k` in a 32-bit word
 
 ## Builds without the library
 
-MSVC builds have no proved library. There `SymExpr` uses the C++ in `unproved::` (`sym_expr.cpp`), which
-`sym_expr_proved_test` holds to the proved code on 20,000 random pairs of polynomials, and `onnxsim.proved_arith` raises
-`ProvedAutogradUnavailable`.
+MSVC builds have no proved library. There the C++ in the `unproved` namespaces runs, which `sym_expr_proved_test` holds
+to the proved code on 20,000 random pairs of polynomials and `proved_graph_test` on 40,000 loops, 4,000 memory plans and
+20,000 chains (it also runs the loops and looks for tensors that overlap). `onnxsim.proved_arith` raises
+`ProvedAutogradUnavailable`. One difference is allowed: after a Reshape that has to copy, the C++ gives up on more than
+`max_elements` elements at every later step, the proved code only at the copy.
+
+The pure-Python `fold_view_chains_py` is not proved. It is the reference the tests compare with.

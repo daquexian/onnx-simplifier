@@ -1,5 +1,6 @@
 import copy
 import dataclasses
+import itertools
 import math
 import warnings
 from collections import defaultdict
@@ -399,9 +400,6 @@ def _contains_loop(graph: onnx.GraphProto) -> bool:
     )
 
 
-# Bounds of counted_loop.cpp.
-_LOOP_MAX_COEFFICIENT = 1 << 40
-_LOOP_MAX_COUNTED_TRIPS = 1 << 20
 _LOOP_MAX_DEPTH = 8
 
 
@@ -409,14 +407,16 @@ def _loop_trips(
     node: onnx.NodeProto, body: onnx.GraphProto, scopes: Tuple[onnx.GraphProto, ...]
 ) -> Optional[int]:
     """The number of times the ``Loop`` ``node`` runs ``body``, or None when it is
-    not known. The Python twin of ``LoopTrips`` in counted_loop.cpp, which has the
-    comments. A linear value is the pair (value on the first pass, step)."""
-    Linear = Optional[Tuple[int, int]]
+    not known. Reads the loop as ``LoopTrips`` in counted_loop.cpp does, which has
+    the comments; the counting is the same proved code for both (``CountTrips``)."""
+    from onnxsim import onnxsim_cpp2py_export as _C
+
     body_inputs = [v.name for v in body.input]
     body_outputs = [v.name for v in body.output]
     if not node.input or len(body_inputs) < 2 or not body_outputs:
         return None
     inner = (body,) + scopes
+    unknowns = itertools.count()
 
     def producers(graph: onnx.GraphProto) -> Dict[str, onnx.NodeProto]:
         return {
@@ -427,117 +427,104 @@ def _loop_trips(
 
     outer_nodes, body_nodes = producers(scopes[0]), producers(body)
 
+    def unknown() -> str:
+        return f"?{next(unknowns)}"
+
     def skip_identity(name: str, nodes: Dict[str, onnx.NodeProto]) -> str:
         while name in nodes and nodes[name].op_type == "Identity":
             name = nodes[name].input[0]
         return name
 
-    def bounded(start: int, step: int) -> Linear:
-        ok = max(abs(start), abs(step)) <= _LOOP_MAX_COEFFICIENT
-        return (start, step) if ok else None
+    def value(name: str, in_body: bool, depth: int = 0) -> str:
+        if depth > _LOOP_MAX_DEPTH:
+            return unknown()
+        constant = _constant_scalar(name, inner if in_body else scopes)
+        if constant is not None:
+            return str(int(constant))
+        if in_body and name == body_inputs[0]:
+            return "i"
+        if in_body and name in body_inputs[2:]:
+            return f"c{body_inputs.index(name, 2) - 2}"
+        n = (body_nodes if in_body else outer_nodes).get(name)
+        if n is not None and n.op_type == "Identity":
+            return value(n.input[0], in_body, depth + 1)
+        if n is None or n.op_type not in ("Add", "Sub"):
+            return unknown()
+        a, b = (value(operand, in_body, depth + 1) for operand in n.input)
+        return f"{'+' if n.op_type == 'Add' else '-'} {a} {b}"
 
-    def carried_step(index: int) -> Optional[int]:
-        if index + 1 >= len(body_outputs):
-            return None
-        before = body_inputs[index + 2]
-        after = skip_identity(body_outputs[index + 1], body_nodes)
+    def condition(name: str, in_body: bool) -> str:
+        nodes = body_nodes if in_body else outer_nodes
+        name = skip_identity(name, nodes)
+        if in_body and name == body_inputs[1]:
+            return "same"
+        constant = _constant_scalar(name, inner if in_body else scopes)
+        if constant is not None:
+            return "true" if constant else "false"
+        n = nodes.get(name)
+        operator = {
+            "Less": "<",
+            "LessOrEqual": "<=",
+            "Greater": "<",
+            "GreaterOrEqual": "<=",
+        }.get("" if n is None else n.op_type)
+        if n is None or operator is None:
+            return unknown()
+        low, high = n.input if n.op_type.startswith("Less") else reversed(n.input)
+        return f"{operator} {value(low, in_body)} {value(high, in_body)}"
+
+    def next_carried(j: int) -> str:
+        if j + 1 >= len(body_outputs):
+            return unknown()
+        before = body_inputs[j + 2]
+        after = skip_identity(body_outputs[j + 1], body_nodes)
         if after == before:
-            return 0
+            return f"c{j}"
         n = body_nodes.get(after)
         if n is None or n.op_type not in ("Add", "Sub"):
-            return None
-        a, b = n.input
-        if skip_identity(a, body_nodes) == before:
-            step = _constant_scalar(b, inner)
-            return -step if step is not None and n.op_type == "Sub" else step
-        if n.op_type == "Add" and skip_identity(b, body_nodes) == before:
-            return _constant_scalar(a, inner)
-        return None
-
-    def linear(name: str, in_body: bool, depth: int = 0) -> Linear:
-        if depth > _LOOP_MAX_DEPTH:
-            return None
-        value = _constant_scalar(name, inner if in_body else scopes)
-        if value is not None:
-            return bounded(value, 0)
-        if in_body and name == body_inputs[0]:
-            return (0, 1)
-        if in_body and name in body_inputs[2:]:
-            i = body_inputs.index(name, 2)
-            if i >= len(node.input):
-                return None
-            start, step = _constant_scalar(node.input[i], scopes), carried_step(i - 2)
-            return None if start is None or step is None else bounded(start, step)
-        n = (body_nodes if in_body else outer_nodes).get(name)
-        if n is None or n.op_type not in ("Identity", "Add", "Sub"):
-            return None
-        terms = []
+            return unknown()
+        terms = ["+" if n.op_type == "Add" else "-"]
         for operand in n.input:
-            term = linear(operand, in_body, depth + 1)
-            if term is None:
-                return None
-            terms.append(term)
-        if n.op_type == "Identity":
-            return terms[0]
-        sign = 1 if n.op_type == "Add" else -1
-        return bounded(
-            terms[0][0] + sign * terms[1][0], terms[0][1] + sign * terms[1][1]
-        )
+            if skip_identity(operand, body_nodes) == before:
+                terms.append(f"c{j}")
+            else:
+                constant = _constant_scalar(operand, inner)
+                terms.append(unknown() if constant is None else str(int(constant)))
+        return " ".join(terms)
 
-    def negative_while_true(name: str, in_body: bool) -> Linear:
-        nodes = body_nodes if in_body else outer_nodes
-        n = nodes.get(skip_identity(name, nodes))
-        if n is None or n.op_type not in (
-            "Less",
-            "LessOrEqual",
-            "Greater",
-            "GreaterOrEqual",
-        ):
-            return None
-        a, b = (linear(operand, in_body) for operand in n.input)
-        if a is None or b is None:
-            return None
-        low, high = (a, b) if n.op_type.startswith("Less") else (b, a)
-        or_equal = int(n.op_type.endswith("OrEqual"))
-        return bounded(low[0] - high[0] - or_equal, low[1] - high[1])
-
-    if len(node.input) > 1 and node.input[1]:
-        start = _constant_scalar(node.input[1], scopes)
-        if start is None:
-            compared = negative_while_true(node.input[1], False)
-            if compared is None:
-                return None
-            start = compared[0] < 0
-        if not start:
-            return 0
-
-    limit = None
-    if node.input[0]:
-        limit = _constant_scalar(node.input[0], scopes)
-        if limit is None:
-            return None
-        limit = max(limit, 0)
-
-    go_on = skip_identity(body_outputs[0], body_nodes)
-    if go_on == body_inputs[1]:
-        return limit
-    value = _constant_scalar(go_on, inner)
-    if value is not None:
-        if value:
-            return limit
-        return 1 if limit is None else min(limit, 1)
-    compared = negative_while_true(go_on, True)
-    if compared is None:
+    limit = _constant_scalar(node.input[0], scopes) if node.input[0] else None
+    started = len(node.input) > 1 and node.input[1]
+    lines = [
+        f"arith trips {'-' if limit is None else int(limit)}",
+        condition(node.input[1], False) if started else "true",
+        condition(body_outputs[0], True),
+    ]
+    used = [int(w[1:]) + 1 for w in lines[2].split() if w.startswith("c")]
+    for j in range(max(used, default=0)):
+        first = None
+        if j + 2 < len(node.input):
+            first = _constant_scalar(node.input[j + 2], scopes)
+        lines.append(f"{unknown() if first is None else int(first)};{next_carried(j)}")
+    trips = _C._count_trips("\n".join(lines))
+    if node.input[0] and limit is None and trips != 0:
         return None
-    limit_is_small = limit is not None and limit <= _LOOP_MAX_COUNTED_TRIPS
-    trips = 1
-    if compared[0] < 0:
-        if compared[1] <= 0:  # never stops by itself
-            return limit if compared[1] == 0 or limit_is_small else None
-        trips = -(compared[0] // compared[1]) + 1
-    if trips > _LOOP_MAX_COUNTED_TRIPS and not limit_is_small:
-        return None
-    return trips if limit is None else min(trips, limit)
+    return trips
+
+
+def _names_read(node: onnx.NodeProto) -> Set[str]:
+    """The tensors of the owning graph that must exist while ``node`` runs: its
+    inputs, and what its subgraphs read of the graphs around them. The twin of
+    ``NamesRead`` in model_metrics.cpp."""
+    names = set(node.input)
+    for attr in node.attribute:
+        for sub in ([attr.g] if attr.HasField("g") else []) + list(attr.graphs):
+            own = {v.name for v in sub.input} | {t.name for t in sub.initializer}
+            for inner in sub.node:
+                names |= _names_read(inner) - own
+                own |= set(inner.output)
+            names |= {v.name for v in sub.output} - own
+    names.discard("")
+    return names
 
 
 def _subgraph_runs(node: onnx.NodeProto, scopes: Tuple[onnx.GraphProto, ...]) -> int:
@@ -1826,9 +1813,8 @@ class ModelInfo:
         # at the end so they stay live for the whole pass.
         last_use: Dict[str, int] = {}
         for i, node in enumerate(graph.node):
-            for name in node.input:
-                if name:
-                    last_use[name] = i
+            for name in _names_read(node):
+                last_use[name] = i
         end = len(graph.node)
         for out in graph.output:
             last_use[out.name] = end

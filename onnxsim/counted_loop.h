@@ -12,8 +12,14 @@
 // The number of passes is just as fixed there when start, step and limit are
 // constants. The analysis reads a graph through callbacks and has no ONNX
 // dependency, so that the pass that unrolls loops (on onnx's graph IR) and
-// model_info (on GraphProto) share it. model_info.py has a Python twin,
-// _loop_trips.
+// model_info (on GraphProto) share it. It has two parts:
+//
+//  * reading: which values are constants, sums, carried values... This is
+//    LoopTrips below, and _loop_trips in model_info.py. Both write the loop as
+//    a short text, with "?" for what they cannot read;
+//  * counting: how many passes that makes in int64 arithmetic that wraps
+//    around. This is `trips` of nfcxx's lean/Arith/Loop.lean, proved right for
+//    every value of the unknowns (docs/proved-arith.md).
 
 #pragma once
 
@@ -53,5 +59,15 @@ struct LoopDescription {
 // condition is taken as true, with the body's own condition still able to stop
 // the loop.
 std::optional<int64_t> LoopTrips(const LoopDescription& loop);
+
+// The counting alone: `request` is an "arith trips" request (the format is in
+// nfcxx's lean/Arith/Text.lean).
+std::optional<int64_t> CountTrips(const std::string& request);
+
+// The counting in C++, for builds without the proved library, and to compare
+// with it (proved_graph_test.cpp).
+namespace unproved {
+std::optional<int64_t> CountTrips(const std::string& request);
+}  // namespace unproved
 
 }  // namespace onnxsim

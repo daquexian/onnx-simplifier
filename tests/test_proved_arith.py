@@ -14,6 +14,7 @@ import pytest
 from onnx import parser
 
 from onnxsim import llm_int8, model_info, precision_estimator, proved_arith
+from onnxsim.memory_planning import plan_activation_memory
 
 INT32 = np.iinfo(np.int32)
 
@@ -111,3 +112,61 @@ def test_the_command_line_still_succeeds_when_the_report_overflows(tmp_path):
     assert done.returncode == 0, done.stderr
     assert "does not fit 64 bits" in done.stdout
     assert onnx.load(dst).graph.node[0].op_type == "Relu"
+
+
+def test_a_loop_whose_two_sides_wrap_has_no_trip_count():
+    # Both sides of a < b grow by 2^40 a pass. b passes the end of int64 first,
+    # after 2^23 passes, and the comparison fails there: long before the trip
+    # count of 2^24, which was once the answer.
+    def runs(limit):
+        model = parser.parse_model(
+            f"""
+            <ir_version: 8, opset_import: ["" : 17]>
+            g (float[4] x) => (float[4] y)
+            <int64 limit = {{{limit}}}, int64 zero = {{0}}, int64 step = {{{1 << 40}}}>
+            {{
+              a_n, b_n, y = Loop (limit, , zero, step, x) <body = body
+                (int64 i, bool go, int64 a, int64 b, float[4] h)
+                => (bool go_on, int64 a2, int64 b2, float[4] h2)
+              {{
+                go_on = Less (a, b)
+                a2 = Add (a, step)
+                b2 = Add (b, step)
+                h2 = Relu (h)
+              }}>
+            }}
+            """
+        )
+        loop = model.graph.node[0]
+        body = next(a.g for a in loop.attribute if a.name == "body")
+        return model_info._loop_trips(loop, body, (model.graph,))
+
+    assert runs(1 << 24) is None
+    assert runs(1000) == 1000
+
+
+def test_a_tensor_read_only_inside_a_branch_stays_alive():
+    # `a` is read by Neg and then, without being an input of the If, by its
+    # branches.
+    model = parser.parse_model(
+        """
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[25] x, bool c) => (float[25] y)
+        <float[25] a, float[25] b, float[25] d>
+        {
+          a = Relu (x)
+          b = Neg (a)
+          d = Softmax (b)
+          y = If (c) <
+            then_branch = then_g () => (float[25] p) { p = Add (a, d) },
+            else_branch = else_g () => (float[25] q) { q = Sub (a, d) }>
+        }
+        """
+    )
+    place = plan_activation_memory(model).tensor_offsets
+    assert place["a"][0] not in (place["b"][0], place["d"][0], place["y"][0])
+    assert place["d"][0] != place["y"][0]
+    nodes = {n.output[0]: n for n in model.graph.node}
+    assert model_info._names_read(nodes["y"]) == {"c", "a", "d"}
+    info = model_info.ModelInfo(model)
+    assert info._peak_memory_footprint(model.graph) == info.memory_footprint

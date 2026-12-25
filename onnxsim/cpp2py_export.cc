@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "counted_loop.h"
 #include "custom_optimizer_passes.h"
 #include "dlpack_bridge.h"
 #include "function_rewriter.h"
@@ -377,6 +378,8 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
     }
     return py::bytes(answer.data(), answer.size());
   });
+  // The counting behind LoopTrips (counted_loop.h), for model_info.py.
+  m.def("_count_trips", &onnxsim::CountTrips);
   m.def("_list_passes", []() { return onnxsim::DescribePassesJson(); });
   m.def(
       "_run_pass",

@@ -149,6 +149,20 @@ bool ProvablyNonNegative(const SymExpr& a);
 // neither is, every symbol being >= 1.
 std::optional<int> TryCompare(const SymExpr& a, const SymExpr& b);
 
+// Polynomials as the proved library reads and writes them (nfcxx's
+// lean/Arith/Text.lean), with the symbols of `exprs` numbered in the order of
+// their names: the library's order of monomials is then the order of Terms.
+class SymbolNumbers {
+ public:
+  explicit SymbolNumbers(const std::vector<const SymExpr*>& exprs);
+  void Write(const SymExpr& e, std::string* out) const;
+  SymExpr Read(const std::string& text) const;
+
+ private:
+  std::map<std::string, std::size_t> ids_;
+  std::vector<std::string> names_;
+};
+
 // The operations in C++, for builds without the proved library, and to compare
 // with it (sym_expr_proved_test.cpp).
 namespace unproved {

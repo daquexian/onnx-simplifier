@@ -222,7 +222,7 @@ set(ONNXSIM_BLAKE3_COMPILE_DEFS
     BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2 BLAKE3_NO_AVX512
     BLAKE3_USE_NEON=0)
 
-add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/proved_arith.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/fix_inputs.cpp onnxsim/counted_loop.cpp onnxsim/subgraph_simplify.cpp onnxsim/ported_passes.cpp onnxsim/ported_quark_calib.cpp onnxsim/ported_numeric_analysis.cpp onnxsim/ported_qwen_drive_perception.cpp onnxsim/ported_fusion.cpp onnxsim/ported_graph_misc.cpp onnxsim/ported_qwen_drive_planning.cpp onnxsim/ported_zonotope.cpp onnxsim/ported_range_opt.cpp onnxsim/ported_shape_cost.cpp onnxsim/ported_fp_error.cpp onnxsim/ported_quark_compat.cpp onnxsim/ported_graph_grad.cpp onnxsim/ported_interval.cpp onnxsim/ported_quark_graphs.cpp onnxsim/ported_reconstruct.cpp onnxsim/ported_gguf_reconstruct.cpp onnxsim/ported_full_qdq.cpp onnxsim/ported_quark_rotation.cpp onnxsim/ported_quark_qdq.cpp onnxsim/ported_analysis_checks.cpp onnxsim/ported_calib_correction.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp onnxsim/view_lattice_core.cpp onnxsim/ported_view_lattice.cpp ${ONNXSIM_BLAKE3_SOURCES})
+add_library(onnxsim onnxsim/onnxsim.cpp onnxsim/quantize_core.cpp onnxsim/constant_folding.cpp onnxsim/partial_shape_eval.cpp onnxsim/model_prep.cpp onnxsim/contrib_schemas.cpp onnxsim/bev_custom_op_schemas.cpp onnxsim/qonnx_schemas.cpp onnxsim/custom_optimizer_passes.cpp onnxsim/function_rewriter.cpp onnxsim/profiler.cpp onnxsim/model_info.cpp onnxsim/sym_expr.cpp onnxsim/proved_arith.cpp onnxsim/sym_value_eval.cpp onnxsim/sym_shape_infer.cpp onnxsim/shaping_rules.cpp onnxsim/model_metrics.cpp onnxsim/memory_planning.cpp onnxsim/arena.cpp onnxsim/precision_estimator.cpp onnxsim/qat_graph_builder.cpp onnxsim/graph_grad.cpp onnxsim/graph_grad_model.cpp onnxsim/qat_entry.cpp onnxsim/lora_entry.cpp onnxsim/tensor_pool.cpp onnxsim/tensor_pool_gguf.cpp onnxsim/tensor_pool_hash.cpp onnxsim/gemm_fusion_backend.cpp onnxsim/attention_fusion_backend.cpp onnxsim/finetune_entry.cpp onnxsim/json_lite.cpp onnxsim/pass_registry.cpp onnxsim/pass_registry_builtin.cpp onnxsim/fix_inputs.cpp onnxsim/counted_loop.cpp onnxsim/subgraph_simplify.cpp onnxsim/ported_passes.cpp onnxsim/ported_quark_calib.cpp onnxsim/ported_numeric_analysis.cpp onnxsim/ported_qwen_drive_perception.cpp onnxsim/ported_fusion.cpp onnxsim/ported_graph_misc.cpp onnxsim/ported_qwen_drive_planning.cpp onnxsim/ported_zonotope.cpp onnxsim/ported_range_opt.cpp onnxsim/ported_shape_cost.cpp onnxsim/ported_fp_error.cpp onnxsim/ported_quark_compat.cpp onnxsim/ported_graph_grad.cpp onnxsim/ported_interval.cpp onnxsim/ported_quark_graphs.cpp onnxsim/ported_reconstruct.cpp onnxsim/ported_gguf_reconstruct.cpp onnxsim/ported_full_qdq.cpp onnxsim/ported_quark_rotation.cpp onnxsim/ported_quark_qdq.cpp onnxsim/ported_analysis_checks.cpp onnxsim/ported_calib_correction.cpp onnxsim/ported_partition.cpp onnxsim/ported_quark_equalization.cpp onnxsim/ported_quark_tools.cpp onnxsim/ported_quark_fusions.cpp onnxsim/ported_quark_misc.cpp onnxsim/ported_qdq_graph.cpp onnxsim/view_lattice_core.cpp onnxsim/ported_view_lattice.cpp ${ONNXSIM_BLAKE3_SOURCES})
 
 if (ONNXSIM_BUILTIN_REMOTE_EXECUTOR)
   target_sources(onnxsim PRIVATE onnxsim/remote_executor.cpp)
@@ -690,19 +690,30 @@ if (ONNXSIM_TESTS)
   target_include_directories(sym_expr_test PRIVATE onnxsim)
   add_test(NAME sym_expr_test COMMAND sym_expr_test)
 
-  # The same arithmetic from the proved library, against the C++ of builds that
-  # have none, on random polynomials; and the unit test again with it.
+  # What runs from the proved library, against the C++ of builds that have none,
+  # on random input (*_proved_test, proved_graph_test); and the unit tests of
+  # these files again with the library.
   if (TARGET onnxsim_proved)
-    foreach(_t sym_expr_proved_test sym_expr_test_with_library)
-      if (_t STREQUAL sym_expr_proved_test)
-        add_executable(${_t} onnxsim/sym_expr_proved_test.cpp)
-      else()
-        add_executable(${_t} onnxsim/sym_expr_test.cpp)
-      endif()
-      target_sources(${_t} PRIVATE onnxsim/sym_expr.cpp onnxsim/proved_arith.cpp
-                                   $<TARGET_OBJECTS:onnxsim_proved>)
+    set(_arith onnxsim/sym_expr.cpp onnxsim/proved_arith.cpp)
+    set(_memory onnxsim/memory_planning.cpp onnxsim/arena.cpp onnxsim/model_metrics.cpp)
+    set(sym_expr_proved_test_SOURCES onnxsim/sym_expr_proved_test.cpp)
+    set(sym_expr_test_with_library_SOURCES onnxsim/sym_expr_test.cpp)
+    set(proved_graph_test_SOURCES onnxsim/proved_graph_test.cpp onnxsim/arena.cpp
+        onnxsim/counted_loop.cpp onnxsim/view_lattice_core.cpp)
+    set(counted_loop_test_with_library_SOURCES onnxsim/counted_loop_test.cpp
+        onnxsim/counted_loop.cpp)
+    set(memory_planning_test_with_library_SOURCES onnxsim/memory_planning_test.cpp
+        ${_memory})
+    set(view_lattice_core_test_with_library_SOURCES
+        onnxsim/view_lattice_core_test.cpp onnxsim/view_lattice_core.cpp)
+    foreach(_t sym_expr_proved_test sym_expr_test_with_library proved_graph_test
+               counted_loop_test_with_library memory_planning_test_with_library
+               view_lattice_core_test_with_library)
+      add_executable(${_t} ${${_t}_SOURCES} ${_arith}
+                           $<TARGET_OBJECTS:onnxsim_proved>)
       target_include_directories(${_t} PRIVATE onnxsim)
-      target_compile_definitions(${_t} PRIVATE ONNXSIM_HAVE_PROVED_ARITH)
+      target_compile_definitions(${_t} PRIVATE ONNXSIM_HAVE_PROVED_ARITH
+          VIEW_LATTICE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/view_lattice_cases.txt")
       if (NOT EMSCRIPTEN AND NOT WIN32)
         target_link_libraries(${_t} Threads::Threads)
       endif()
@@ -725,7 +736,8 @@ if (ONNXSIM_TESTS)
   add_test(NAME model_metrics_test COMMAND model_metrics_test)
 
   add_executable(counted_loop_test onnxsim/counted_loop_test.cpp
-                                   onnxsim/counted_loop.cpp)
+                                   onnxsim/counted_loop.cpp
+                                   onnxsim/proved_arith.cpp)
   target_include_directories(counted_loop_test PRIVATE onnxsim)
   add_test(NAME counted_loop_test COMMAND counted_loop_test)
 
@@ -733,6 +745,7 @@ if (ONNXSIM_TESTS)
   # likewise ONNX-free and tests standalone the same way.
   add_executable(memory_planning_test onnxsim/memory_planning_test.cpp
                                       onnxsim/memory_planning.cpp
+                                      onnxsim/arena.cpp
                                       onnxsim/model_metrics.cpp onnxsim/sym_expr.cpp
                onnxsim/proved_arith.cpp)
   target_include_directories(memory_planning_test PRIVATE onnxsim)

@@ -243,6 +243,8 @@ void leanrt_io_eprintln(LO *dst, LO *argv);
 void leanrt_io_read_file(LO *dst, LO *argv);
 void leanrt_io_write_file(LO *dst, LO *argv);
 void leanrt_list_append(LO *dst, LO *argv);
+void leanrt_list_get_bang(LO *dst, LO *argv);
+void leanrt_list_get_opt(LO *dst, LO *argv);
 void leanrt_list_reverse(LO *dst, LO *argv);
 void leanrt_name_eq(LO *dst, LO *argv);
 void leanrt_name_prefix(LO *dst, LO *argv);

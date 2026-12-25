@@ -36,6 +36,11 @@
 //     step -1 reversal); anything else bails.
 //   * Expand on an axis needs d == n (SymExpr equality) or a literal 1 d.
 //
+// FoldChain runs `fold` of nfcxx's lean/Arith/View.lean: proved, for every size
+// of at least 1, to name an operator that gives the same tensor as the chain
+// (docs/proved-arith.md). The strided views below are the same method in C++,
+// for builds without the proved library.
+//
 // No onnx:: type is used here, so this file builds standalone (and under WASM).
 
 #pragma once
@@ -141,6 +146,13 @@ inline FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
                             std::int64_t max_elements) {
   return FoldChain(ops, in_shape, &expected_out, max_elements);
 }
+
+// FoldChain in C++, for builds without the proved library, and to compare with
+// it (proved_graph_test.cpp).
+namespace unproved {
+FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                     const Shape* expected_out, std::int64_t max_elements);
+}  // namespace unproved
 
 }  // namespace view_lattice
 }  // namespace onnxsim

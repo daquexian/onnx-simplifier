@@ -168,66 +168,7 @@ bool IsOne(const SymExpr& e) { return !e.is_symbolic() && e.to_int() == 1; }
 
 // ---- Requests to the proved library (nfcxx's lean/Arith/Text.lean) --------
 
-// The symbols of two operands, numbered in the order of their names: the
-// library's order of monomials is then the order of Terms.
-class Symbols {
- public:
-  Symbols(const SymExpr& a, const SymExpr& b) {
-    for (const SymExpr* e : {&a, &b})
-      for (const auto& [mono, coeff] : e->terms())
-        for (const std::string& s : mono) ids_.emplace(s, 0);
-    for (auto& [name, id] : ids_) {
-      id = names_.size();
-      names_.push_back(&name);
-    }
-  }
-
-  void Write(const SymExpr& e, std::string* out) const {
-    bool first = true;
-    for (const auto& [mono, coeff] : e.terms()) {
-      if (!first) *out += ',';
-      first = false;
-      *out += std::to_string(coeff);
-      for (const std::string& s : mono)
-        *out += ' ' + std::to_string(ids_.at(s));
-    }
-  }
-
-  SymExpr Read(const std::string& text) const {
-    Terms terms;
-    const char* p = text.data();
-    const char* const end = p + text.size();
-    while (p < end) {
-      std::int64_t coeff = 0;
-      auto r = std::from_chars(p, end, coeff);
-      bool ok = r.ec == std::errc();
-      p = r.ptr;
-      Monomial mono;
-      while (ok && p < end && *p == ' ') {
-        std::size_t id = 0;
-        r = std::from_chars(p + 1, end, id);
-        ok = r.ec == std::errc() && id < names_.size();
-        p = r.ptr;
-        if (ok) mono.push_back(*names_[id]);
-      }
-      if (ok && p < end) ok = *p++ == ',';
-      const std::size_t before = terms.size();
-      if (ok) terms.emplace_hint(terms.end(), std::move(mono), coeff);
-      if (!ok || terms.size() == before)
-        throw std::runtime_error(
-            "unexpected answer from the proved "
-            "arithmetic: " +
-            text);
-    }
-    return SymExpr::FromTerms(std::move(terms));
-  }
-
- private:
-  std::map<std::string, std::size_t> ids_;
-  std::vector<const std::string*> names_;
-};
-
-std::optional<std::string> Ask(const char* op, const Symbols& symbols,
+std::optional<std::string> Ask(const char* op, const SymbolNumbers& symbols,
                                const SymExpr& a, const SymExpr* b) {
   std::string request = std::string("arith ") + op + "\n";
   symbols.Write(a, &request);
@@ -250,7 +191,7 @@ auto OrUnknown(const F& f) -> decltype(f()) {
 
 std::optional<SymExpr> AskPoly(const char* op, const SymExpr& a,
                                const SymExpr& b) {
-  const Symbols symbols(a, b);
+  const SymbolNumbers symbols({&a, &b});
   const auto answer = Ask(op, symbols, a, &b);
   if (!answer) return std::nullopt;
   return symbols.Read(*answer);
@@ -260,6 +201,55 @@ std::optional<SymExpr> AskPoly(const char* op, const SymExpr& a,
 
 // Two plain numbers, and the neutral operands every running sum and product
 // starts from, are machine arithmetic; the rest goes to the library.
+
+SymbolNumbers::SymbolNumbers(const std::vector<const SymExpr*>& exprs) {
+  for (const SymExpr* e : exprs)
+    for (const auto& [mono, coeff] : e->terms())
+      for (const std::string& s : mono) ids_.emplace(s, 0);
+  for (auto& [name, id] : ids_) {
+    id = names_.size();
+    names_.push_back(name);
+  }
+}
+
+void SymbolNumbers::Write(const SymExpr& e, std::string* out) const {
+  bool first = true;
+  for (const auto& [mono, coeff] : e.terms()) {
+    if (!first) *out += ',';
+    first = false;
+    *out += std::to_string(coeff);
+    for (const std::string& s : mono) *out += ' ' + std::to_string(ids_.at(s));
+  }
+}
+
+SymExpr SymbolNumbers::Read(const std::string& text) const {
+  Terms terms;
+  const char* p = text.data();
+  const char* const end = p + text.size();
+  while (p < end) {
+    std::int64_t coeff = 0;
+    auto r = std::from_chars(p, end, coeff);
+    bool ok = r.ec == std::errc();
+    p = r.ptr;
+    Monomial mono;
+    while (ok && p < end && *p == ' ') {
+      std::size_t id = 0;
+      r = std::from_chars(p + 1, end, id);
+      ok = r.ec == std::errc() && id < names_.size();
+      p = r.ptr;
+      if (ok) mono.push_back(names_[id]);
+    }
+    if (ok && p < end) ok = *p++ == ',';
+    const std::size_t before = terms.size();
+    if (ok) terms.emplace_hint(terms.end(), std::move(mono), coeff);
+    if (!ok || terms.size() == before)
+      throw std::runtime_error(
+          "unexpected answer from the proved "
+          "arithmetic: " +
+          text);
+  }
+  return SymExpr::FromTerms(std::move(terms));
+}
 
 SymExpr operator+(const SymExpr& a, const SymExpr& b) {
   if (a.is_zero()) return b;
@@ -290,7 +280,7 @@ SymExpr operator*(const SymExpr& a, const SymExpr& b) {
 std::optional<SymExpr> TryExactDivide(const SymExpr& num, const SymExpr& den) {
   return OrUnknown([&]() -> std::optional<SymExpr> {
     if (IsOne(den)) return num;
-    const Symbols symbols(num, den);
+    const SymbolNumbers symbols({&num, &den});
     const auto answer = Ask("divide", symbols, num, &den);
     if (!answer) return unproved::Divide(num, den);
     if (*answer == "none") return std::nullopt;
@@ -302,7 +292,7 @@ std::optional<bool> TryEqual(const SymExpr& a, const SymExpr& b) {
   return OrUnknown([&]() -> std::optional<bool> {
     if (a.terms() == b.terms()) return true;
     if (!a.is_symbolic() && !b.is_symbolic()) return false;
-    const auto answer = Ask("equal", Symbols(a, b), a, &b);
+    const auto answer = Ask("equal", SymbolNumbers({&a, &b}), a, &b);
     if (!answer) return unproved::Equal(a, b);
     if (*answer == "none") return std::nullopt;
     return *answer == "true";
@@ -312,7 +302,7 @@ std::optional<bool> TryEqual(const SymExpr& a, const SymExpr& b) {
 bool ProvablyNonNegative(const SymExpr& a) {
   return OrUnknown([&]() -> bool {
     if (!a.is_symbolic()) return a.to_int() >= 0;
-    const auto answer = Ask("nonneg", Symbols(a, a), a, nullptr);
+    const auto answer = Ask("nonneg", SymbolNumbers({&a}), a, nullptr);
     if (!answer) return unproved::NonNegative(a);
     return *answer == "true";
   });
@@ -323,7 +313,7 @@ std::optional<int> TryCompare(const SymExpr& a, const SymExpr& b) {
     if (a.terms() == b.terms()) return 0;
     if (!a.is_symbolic() && !b.is_symbolic())
       return a.to_int() < b.to_int() ? -1 : 1;
-    const auto answer = Ask("compare", Symbols(a, b), a, &b);
+    const auto answer = Ask("compare", SymbolNumbers({&a, &b}), a, &b);
     if (!answer) return unproved::Compare(a, b);
     if (*answer == "none") return std::nullopt;
     return *answer == "eq" ? 0 : *answer == "le" ? -1 : 1;

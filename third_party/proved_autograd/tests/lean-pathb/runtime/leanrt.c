@@ -945,6 +945,37 @@ void leanrt_array_tolist(LO *dst, LO *argv) {
   *dst = cur;
 }
 
+/* The element of a list at an index, borrowed; 0 when there is none. */
+static LO list_at(LO xs, LO idx) {
+  lrt_word i = arr_index(idx);
+  if (i < 0) return 0;
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *c = (Ctor *)(uintptr_t)xs;
+    if (c->h.tag != 1 || c->h.nfields != 2) break;
+    if (i-- == 0) return c->fields[0];
+    xs = c->fields[1];
+  }
+  return 0;
+}
+
+/* `xs[i]?` and `xs[i]!` of a List: (list, index) and (list, index, default). Borrowed arguments, like the other list
+ * helpers. */
+void leanrt_list_get_opt(LO *dst, LO *argv) {
+  LO e = list_at(argv[0], argv[1]);
+  if (e) leanrt_ctor1(dst, 1, &e);
+  else *dst = LEANRT_BOX(0);
+}
+
+void leanrt_list_get_bang(LO *dst, LO *argv) {
+  LO e = list_at(argv[0], argv[1]);
+  if (!e) {
+    fprintf(stderr, "Error: index out of bounds\n");
+    e = argv[2];
+  }
+  leanrt_inc(&e);
+  *dst = e;
+}
+
 void leanrt_list_append(LO *dst, LO *argv) {
   LO xs = argv[0], ys = argv[1];
   leanrt_inc(&ys);
@@ -1964,6 +1995,20 @@ void leanrt_string_toint(LO *dst, LO *argv) {
   lrt_word n = str_len(argv[0]);
   if (n > 0 && p[0] == '-') {
     if (n == 1) { *dst = LEANRT_BOX(0); return; }
+#ifndef LEANRT_HAVE_GMP
+    /* -2^63 is a value here though 2^63 is not. */
+    lrt_word z = 1;
+    while (z < n && p[z] == '0') z++;
+    if (n - z == 19 && memcmp(p + z, "9223372036854775808", 19) == 0) {
+      LO top = LEANRT_BOX(LEANRT_SMALL_MAX), low[2] = {0, LEANRT_BOX(1)}, least = 0;
+      leanrt_int_neg(&low[0], &top);
+      leanrt_int_sub(&least, low);
+      leanrt_dec(&low[0]);
+      leanrt_ctor1(dst, 1, &least);
+      leanrt_dec(&least);
+      return;
+    }
+#endif
     LO rest = new_str(p + 1, n - 1, "", 0);
     LO opt = 0;
     leanrt_string_tonat(&opt, &rest);

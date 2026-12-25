@@ -271,6 +271,25 @@ Metrics ComputeMetrics(const GraphView& graph) {
   return metrics;
 }
 
+std::set<std::string> NamesRead(const NodeView& node) {
+  std::set<std::string> names(node.inputs.begin(), node.inputs.end());
+  for (const GraphView& sub : node.subgraphs) {
+    std::set<std::string> own(sub.inputs.begin(), sub.inputs.end());
+    own.insert(sub.initializers.begin(), sub.initializers.end());
+    for (const NodeView& inner : sub.nodes) {
+      for (const std::string& name : NamesRead(inner)) {
+        if (!own.count(name)) names.insert(name);
+      }
+      own.insert(inner.outputs.begin(), inner.outputs.end());
+    }
+    for (const std::string& name : sub.outputs) {
+      if (!own.count(name)) names.insert(name);
+    }
+  }
+  names.erase("");
+  return names;
+}
+
 SymExpr PeakMemoryFootprint(const GraphView& graph) {
   auto nbytes = [&](const std::string& name) -> SymExpr {
     if (auto bytes = TensorBytes(name, graph.shapes, graph.dtypes))
@@ -288,9 +307,8 @@ SymExpr PeakMemoryFootprint(const GraphView& graph) {
   // the end so they stay live for the whole pass.
   std::map<std::string, int> last_use;
   for (int i = 0; i < static_cast<int>(graph.nodes.size()); ++i) {
-    for (const std::string& name : graph.nodes[i].inputs) {
-      if (!name.empty()) last_use[name] = i;
-    }
+    for (const std::string& name : NamesRead(graph.nodes[i]))
+      last_use[name] = i;
   }
   const int end = static_cast<int>(graph.nodes.size());
   for (const std::string& out : graph.outputs) last_use[out] = end;

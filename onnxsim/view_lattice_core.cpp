@@ -4,7 +4,11 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <sstream>
+#include <stdexcept>
 #include <utility>
+
+#include "proved_arith.h"
 
 namespace onnxsim {
 namespace view_lattice {
@@ -472,6 +476,118 @@ FoldResult Skipped() { return FoldResult{}; }
 
 }  // namespace
 
+namespace {
+
+// The chain as a request of nfcxx's lean/Arith/Text.lean. A Slice of several
+// axes is one of each axis after the other. nullopt when a size is not
+// positive: an empty tensor is never folded.
+std::optional<std::string> Request(const std::vector<Op>& ops,
+                                   const Shape& in_shape,
+                                   const SymbolNumbers& symbols,
+                                   std::int64_t max_elements) {
+  std::string text = "arith fold " + std::to_string(max_elements) + "\n";
+  bool positive = true;
+  const auto write = [&](const Shape& shape) {
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+      if (i != 0) text += ';';
+      if (!shape[i].is_symbolic() && shape[i].to_int() <= 0) positive = false;
+      symbols.Write(shape[i], &text);
+    }
+  };
+  write(in_shape);
+  for (const Op& op : ops) {
+    switch (op.kind) {
+      case Op::Kind::kIdentity:
+        text += "\ni";
+        break;
+      case Op::Kind::kTranspose:
+        text += "\nt";
+        for (std::int64_t p : op.perm) {
+          if (p < 0) return std::nullopt;
+          text += ' ' + std::to_string(p);
+        }
+        break;
+      case Op::Kind::kReshape:
+        text += "\nr ";
+        write(op.shape);
+        break;
+      case Op::Kind::kExpand:
+        text += "\ne ";
+        write(op.shape);
+        break;
+      case Op::Kind::kSlice:
+        for (const SliceAxis& a : op.axes) {
+          if (a.axis < 0) return std::nullopt;
+          text += "\ns " + std::to_string(a.axis) + ' ' +
+                  std::to_string(a.start) + ' ' + std::to_string(a.end) + ' ' +
+                  std::to_string(a.step);
+        }
+        break;
+    }
+  }
+  if (!positive) return std::nullopt;
+  return text;
+}
+
+FoldResult ReadFold(const std::string& answer, const SymbolNumbers& symbols) {
+  FoldResult res;
+  if (answer == "none") return res;
+  const std::size_t line = answer.find('\n');
+  const std::string name = answer.substr(0, line);
+  if (line == std::string::npos)
+    throw std::runtime_error("unexpected view chain: " + answer);
+  if (name == "identity") {
+    res.outcome = Outcome::kIdentity;
+  } else if (name == "reshape") {
+    res.outcome = Outcome::kReshape;
+  } else if (name == "irreducible") {
+    res.outcome = Outcome::kIrreducible;
+  } else if (name.compare(0, 9, "transpose") == 0) {
+    res.outcome = Outcome::kTranspose;
+    std::istringstream axes(name.substr(9));
+    for (std::int64_t axis; axes >> axis;) res.perm.push_back(axis);
+  } else {
+    throw std::runtime_error("unexpected view chain: " + answer);
+  }
+  const std::string shape = answer.substr(line + 1);
+  if (shape.empty()) return res;
+  std::size_t at = 0;
+  while (true) {
+    const std::size_t stop = shape.find(';', at);
+    res.out_shape.push_back(symbols.Read(shape.substr(at, stop - at)));
+    if (stop == std::string::npos) break;
+    at = stop + 1;
+  }
+  return res;
+}
+
+}  // namespace
+
+FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                     const Shape* expected_out, std::int64_t max_elements) {
+  std::vector<const SymExpr*> sizes;
+  for (const SymExpr& d : in_shape) sizes.push_back(&d);
+  for (const Op& op : ops)
+    for (const SymExpr& d : op.shape) sizes.push_back(&d);
+  const SymbolNumbers symbols(sizes);
+  const auto request = Request(ops, in_shape, symbols, max_elements);
+  if (!request) return Skipped();
+  try {
+    const auto answer = ProvedArith(*request);
+    if (!answer)
+      return unproved::FoldChain(ops, in_shape, expected_out, max_elements);
+    FoldResult res = ReadFold(*answer, symbols);
+    if (expected_out && res.outcome != Outcome::kSkipped &&
+        !ShapeEq(res.out_shape, *expected_out))
+      return Skipped();
+    return res;
+  } catch (const std::overflow_error&) {
+    return Skipped();  // a size or an offset does not fit 64 bits
+  }
+}
+
+namespace unproved {
+
 FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
                      const Shape* expected_out, std::int64_t max_elements) {
   std::optional<StridedView> view = StridedView::Contiguous(in_shape);
@@ -513,6 +629,8 @@ FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
   res.out_shape = std::move(out);
   return res;
 }
+
+}  // namespace unproved
 
 }  // namespace view_lattice
 }  // namespace onnxsim
