@@ -16,13 +16,16 @@ float multiply rescales to another output than exact arithmetic
 :func:`same_computation` checks a numbering of the values of two graphs
 (``lean/Arith/Graph.lean``, ``same_value``).
 
+:func:`layers_within` bounds the difference of two layers whose weights were
+computed differently (``lean/Arith/Affine.lean``, ``near_correct``).
+
 Not covered by the proof: this file, which adds up the positive and the
 negative weights of each channel and hands the two sums over.
 ``docs/proved-arith.md`` has the whole picture.
 """
 
 from fractions import Fraction
-from typing import List, NamedTuple, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -36,6 +39,7 @@ __all__ = [
     "RequantComparison",
     "accumulator_ranges",
     "dynamic_accumulator_ranges",
+    "layers_within",
     "max_safe_depth",
     "padded_accumulator_ranges",
     "product_relative_error",
@@ -187,3 +191,52 @@ def same_computation(
     if answer[0] != "ok":
         raise ValueError(answer[0])
     return answer[1] == "true"
+
+
+def _dyads(values: np.ndarray) -> List[str]:
+    """Each float as ``M E`` for ``M / 2**E``, exactly."""
+    fraction, exponent = np.frexp(np.asarray(values, dtype=np.float64).reshape(-1))
+    m = np.ldexp(fraction, 53).astype(np.int64)
+    lowest = np.where(m == 0, 1, m & -m)  # the greatest power of two in m
+    m //= lowest
+    e = np.where(m == 0, 0, 53 - exponent - (np.frexp(lowest.astype(float))[1] - 1))
+    return [
+        f"{a} {b}" if b >= 0 else f"{a << -b} 0" for a, b in zip(m.tolist(), e.tolist())
+    ]
+
+
+#: The weights of one side of :func:`layers_within`: ``(weights, bias, after)``
+#: with one row of weights and one bias for each output channel. ``after`` is a
+#: list of ``(s, t)``, each one number per channel: the layer is followed by
+#: ``y * s + t`` for each of them, the first first.
+Layer = Tuple[np.ndarray, np.ndarray, Sequence[Tuple[np.ndarray, np.ndarray]]]
+
+
+def layers_within(
+    tolerance: float,
+    box: Optional[Tuple[float, float]],
+    first: Layer,
+    second: Layer,
+) -> bool:
+    """Whether the outputs of two layers ``sum_k w_k * x_k + b`` over the same
+    inputs differ by at most ``tolerance``, for all inputs in the box, or for
+    all inputs. In exact arithmetic over the numbers given, which must be finite.
+    ``False`` with a box means that some inputs in it give a greater difference,
+    if every ``x_k`` can be chosen freely.
+    """
+    weights = [_dyads(np.stack([w, v], -1)) for w, v in zip(first[0], second[0])]
+    biases = _dyads(np.stack([first[1], second[1]], -1))
+    after = [
+        _dyads(np.stack([x for pair in side[2] for x in pair], -1)) if side[2] else []
+        for side in (first, second)
+    ]
+    channels = len(weights)
+    lines = []
+    for c in range(channels):
+        lines.append(" ".join(biases[2 * c : 2 * c + 2]))
+        for numbers in after:
+            each = len(numbers) // channels
+            lines.append(" ".join(numbers[each * c : each * (c + 1)]))
+        lines.append(" ".join(weights[c]))
+    head = _dyads(np.array([tolerance, *(box or ())]))
+    return all(near == [1] for near in _ask("affine " + " ".join(head), lines))

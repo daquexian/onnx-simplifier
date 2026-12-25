@@ -241,3 +241,31 @@ def test_same_computation():
     assert not same_computation(classes, first, ["0 0", "1 1 1"])  # uses itself
     with pytest.raises(ValueError, match="not a graph"):
         same_computation(classes, first, ["0"])
+
+
+def test_layers_within_against_the_corners_of_the_box():
+    from onnxsim.proved_arith import layers_within
+
+    rng = np.random.default_rng(0)
+    seen = set()
+    for _ in range(60):
+        n = int(rng.integers(1, 5))
+        w, b = rng.normal(size=(2, n)), rng.normal(size=2)
+        s, t = rng.normal(size=2), rng.normal(size=2)
+        v = (w * s[:, None]).astype(np.float32).astype(np.float64)
+        c = (b * s + t).astype(np.float32).astype(np.float64)
+        lo, hi = np.sort(rng.normal(size=2)).tolist()
+
+        # The difference is linear in each input, so a corner has the greatest.
+        worst = Fraction(0)
+        for x in itertools.product([lo, hi], repeat=n):
+            for k in range(2):
+                one = sum(Fraction(a) * Fraction(z) for a, z in zip(w[k], x))
+                one = (one + Fraction(b[k])) * Fraction(s[k]) + Fraction(t[k])
+                two = sum(Fraction(a) * Fraction(z) for a, z in zip(v[k], x))
+                worst = max(worst, abs(one - two - Fraction(c[k])))
+        for tolerance in (float(worst) * 0.999, float(worst) * 1.001):
+            answer = layers_within(tolerance, (lo, hi), (w, b, [(s, t)]), (v, c, []))
+            assert answer == (worst <= Fraction(tolerance))
+            seen.add(answer)
+    assert seen == {True, False}

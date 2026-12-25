@@ -62,6 +62,25 @@ An operator is a number too, and choosing it is not proved. It stands for the op
 the attributes, which inputs are present, the output, and for a random operator which draw of the model it is.
 Constants are compared by a SHA-256 of their bytes. An operator that onnx does not know is taken to be deterministic.
 
+## Constants folded into a layer
+
+Fusing a BatchNormalization, `Mul` or `Add` into the Conv before it, or `MatMul` and `Add` into a `Gemm`, computes new
+weights and rounds them. Each output element is `sum_k w_k * x_k + b` over the same inputs in both models, followed by
+`y * s + t` with one `s` and `t` for each channel. `layers_within` computes, in exact arithmetic, the greatest
+difference over all inputs in a box and compares it with a tolerance (`near_correct`). Without a box it asks for equal
+weights, so the answer is for every input. The size of the image does not matter, only the number of weights: about
+4 microseconds each. The theorem holds in every ordered commutative ring that has the integers and a half, such as the
+real numbers.
+
+`certify` tries this before Z3 and reports `proved-linear`. Not proved is the Python that reads a layer from the model
+(`_layer`): which weights belong to a channel, that both layers read the same inputs, and `scale / sqrt(var + eps)`,
+which is computed as a 64-bit float and taken from there. The bound is about real numbers, like the rest of `certify`:
+the rounding of the runtime comes on top.
+
+Layers can be stacked: the input of a layer may itself be one that was folded, if it is the same for every input with
+no tolerance, as after `MatMul` and `Add` became a `Gemm`. A range is known for the inputs of the model only, so in the
+middle of a model a fusion whose weights were rounded is not proved this way.
+
 ## Loops
 
 `LoopTrips` (`onnxsim/counted_loop.h`) tells how many passes a `Loop` makes, for the pass that unrolls loops and for the
@@ -105,8 +124,9 @@ elements.
   `model_info.py`); the lifetimes of tensors and which operators may work in place (`memory_planning.cpp`); the
   attributes of the operators in a chain (`ported_view_lattice.cpp`).
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
-- That every edit onnxsim makes keeps the computation: `certify` looks at the result, for each model. What is not
-  structural goes to its other steps (Z3, zonotopes), which are not machine-checked.
+- That every edit onnxsim makes keeps the computation: `certify` looks at the result, for each model. What is neither
+  structural nor a layer with folded constants goes to its other steps (Z3, zonotopes), which are not machine-checked.
+  Nor is the step of `proved-congruence`: from inputs of an operator that are close to outputs that are.
 - The rest of `quant_int_verify`: which input reaches an accumulator; the model of saturating AVX2 kernels; and that the
   runtime sums and rescales the way described here at all. `tests/test_quant_int_verify.py` compares that with
   onnxruntime.

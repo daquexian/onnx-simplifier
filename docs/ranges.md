@@ -218,7 +218,7 @@ when certification ran; nothing is written when it was skipped. The values are:
 
 | Verdict | Meaning |
 |---|---|
-| `proved` | Every output was proved equal within `check_atol`/`check_rtol`. The detail names what proved each one: `proved-structural`, `proved-congruence`, `proved-smt`, `proved-reduced` or `proved-affine` (see below). |
+| `proved` | Every output was proved equal within `check_atol`/`check_rtol`. The detail names what proved each one: `proved-structural`, `proved-congruence`, `proved-linear`, `proved-smt`, `proved-reduced` or `proved-affine` (see below). |
 | `refuted` | Z3 found an input in the range where the two models differ. Always printed. |
 | `unproven-no-ranges` | Z3 found a difference, but only for huge inputs and no range was annotated; see below. |
 | `skipped` | Some window was too large for the encoder, used an unsupported op, or timed out, and the zonotope fallback (below) did not prove it either. |

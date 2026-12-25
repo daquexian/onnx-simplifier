@@ -279,7 +279,7 @@ values (after a BN fold, `c` is the BN output, not the Conv output). It works in
 2. congruence peeling (same op + equal inputs => equal), which keeps an untouched `Relu` out of the solver;
 3. a Z3 window over exact rationals for what a pass actually rewrote, cut at structurally shared tensors.
 
-Verdicts per output: `proved-structural`, `proved-congruence`, `proved-smt`, `refuted` (with a counterexample),
+Verdicts per output: `proved-structural`, `proved-congruence`, `proved-linear`, `proved-smt`, `refuted` (with a counterexample),
 or `skipped` (unsupported op, symbolic shape, over budget) -- never silently "ok".
 
 Measured on real `onnxsim.simplify` output: MatMul/Add -> Gemm proved in under 0.1 s; Conv+BN+Relu proved in

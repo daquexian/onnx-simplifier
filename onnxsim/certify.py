@@ -17,6 +17,11 @@ works in four layers, cheapest first:
    the same attributes, it is enough to prove their inputs pairwise equal. This
    keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
    ``Conv``) out of the solver.
+   **Folded constants.** Before that, two tensors that are both one ``Conv``, ``MatMul`` or
+   ``Gemm`` of the same input, with per-channel constants applied after it or folded into its
+   weights, are compared by machine-checked code (``docs/proved-arith.md``): the greatest
+   difference over the input's range, or over every input, is at most ``atol``. The verdict is
+   ``proved-linear``. It holds at full size, and decides nothing when the bound is missed.
 3. **SMT window.** What is left -- the region a pass actually rewrote -- is
    encoded over exact rationals (Z3 reals) between shared cut points, and Z3 is
    asked for an input where the two sides differ by more than ``atol + rtol*|b|``.
@@ -125,6 +130,7 @@ from onnxsim import proved_arith
 NEEDS_RANGES_HINT = "no input_ranges given"
 PROVED_STRUCTURAL = "proved-structural"
 PROVED_CONGRUENCE = "proved-congruence"
+PROVED_LINEAR = "proved-linear"
 PROVED_SMT = "proved-smt"
 PROVED_REDUCED = "proved-reduced"
 PROVED_AFFINE = "proved-affine"
@@ -852,6 +858,166 @@ class _Encoder:
 
 
 # --------------------------------------------------------------------------
+# One layer with constants folded into it
+# --------------------------------------------------------------------------
+
+_LAYER_MAX_WEIGHTS = 4_000_000
+_LAYER_CHUNK = 200_000  # weights in one call
+
+
+@dataclasses.dataclass
+class _Layer:
+    """``sum_k w[c, k] * x_k + bias[c]`` for each element of output channel ``c``, and then
+    ``y * s[c] + t[c]`` for each of ``after``. Layers of one ``key`` read the same ``x_k`` when
+    their ``data`` is the same."""
+
+    key: tuple
+    data: int  # the id of the tensor the x_k are elements of
+    padded: bool  # an x_k can also be the 0 of a padding
+    weights: np.ndarray
+    bias: np.ndarray
+    after: List[Tuple[np.ndarray, np.ndarray]]
+
+    def rows(self, part: slice) -> proved_arith.Layer:
+        return (
+            self.weights[part],
+            self.bias[part],
+            [(s[part], t[part]) for s, t in self.after],
+        )
+
+
+def _layer(space: _Space, i: int) -> Optional[_Layer]:
+    """Tensor ``i`` as a Conv, MatMul or Gemm of constant weights followed by operators with
+    constants of one value for each channel; None for anything else."""
+
+    def const(k: int) -> Optional[np.ndarray]:
+        value = space.defs[k].value if k >= 0 else None
+        if value is None or value.dtype.kind != "f" or not np.all(np.isfinite(value)):
+            return None
+        return value.astype(np.float64)
+
+    one, zero = np.float64(1), np.float64(0)
+    after: List[tuple] = []  # of (s, t, whether they are per axis 1), the last first
+    while True:
+        d = space.defs[i]
+        if d.kind != "op" or d.domain not in ("", "ai.onnx"):
+            return None
+        attrs = _node_attrs(d)
+        if d.name in ("Conv", "MatMul", "Gemm"):
+            break
+        # Before opset 7 broadcasting went by attributes, and training was the default.
+        version = d.attrs[0][0][0][2]
+        if not isinstance(version, int) or version < 7:
+            return None
+        values = [const(k) for k in d.inputs]
+        if d.name == "Neg":
+            after.append((-one, zero, False))
+            i = d.inputs[0]
+        elif d.name in ("Add", "Sub", "Mul") and len(values) == 2:
+            at = 0 if values[0] is None else 1
+            c = values[1 - at]
+            if c is None or values[at] is not None:
+                return None
+            if d.name == "Mul":
+                after.append((c, zero, False))
+            elif d.name == "Add":
+                after.append((one, c, False))
+            else:
+                after.append((one, -c, False) if at == 0 else (-one, c, False))
+            i = d.inputs[at]
+        elif d.name == "BatchNormalization" and len(values) == 5:
+            scale, shift, mean, var = values[1:]
+            outputs = d.node.output if d.node is not None else []
+            if scale is None or shift is None or mean is None or var is None:
+                return None
+            if attrs.get("training_mode", 0) or any(outputs[1:]):
+                return None
+            # As in the encoding above: computed in float64, then taken exactly.
+            total = var + float(attrs.get("epsilon", 1e-5))
+            if np.any(total <= 0):
+                return None
+            after.append((scale / np.sqrt(total), shift, True))
+            after.append((one, -mean, True))
+            i = d.inputs[0]
+        else:
+            return None
+
+    ins = d.inputs
+    data, w = ins[0], const(ins[1]) if len(ins) > 1 else None
+    if w is None or w.size == 0 or w.size > _LAYER_MAX_WEIGHTS:
+        return None
+    if data < 0 or space.defs[data].value is not None:
+        return None
+    extra = const(ins[2]) if len(ins) > 2 and ins[2] >= 0 else None
+    if len(ins) > 2 and ins[2] >= 0 and extra is None:
+        return None
+    if d.name == "Conv":
+        nd = w.ndim - 2
+        if nd < 1:
+            return None
+        rank, axis, channels = w.ndim, 1, w.shape[0]
+        key: tuple = (
+            "Conv",
+            w.shape,
+            tuple(attrs.get("strides", [1] * nd)),
+            tuple(attrs.get("dilations", [1] * nd)),
+            tuple(attrs.get("pads", [0] * (2 * nd))),
+            attrs.get("group", 1),
+            attrs.get("auto_pad", b"NOTSET"),
+        )
+        weights = w.reshape(channels, -1)
+        if extra is not None and extra.shape != (channels,):
+            return None
+        bias = extra if extra is not None else np.zeros(channels)
+    else:
+        if w.ndim != 2:
+            return None
+        if d.name == "Gemm":
+            if attrs.get("transA", 0):
+                return None
+            rank = 2
+            if attrs.get("transB", 0):
+                w = w.T
+            if extra is not None:
+                if attrs.get("beta", 1.0) != 1.0:
+                    return None
+                after.append((one, extra, False))
+            after.append((np.float64(attrs.get("alpha", 1.0)), zero, False))
+        else:
+            shape = space.shape.get(data)
+            if shape is None or len(shape) < 2:
+                return None
+            rank = len(shape)
+        axis, channels = rank - 1, w.shape[1]
+        key = ("MatMul", w.shape, rank)
+        weights, bias = w.T, np.zeros(channels)
+
+    def per_channel(c: np.ndarray, along_1: bool) -> Optional[np.ndarray]:
+        if c.ndim == 0 or c.size == 1 and c.ndim <= rank:
+            return np.full(channels, c.reshape(-1)[0])
+        if along_1:
+            return c if axis == 1 and c.shape == (channels,) else None
+        if c.ndim > rank:
+            return None
+        shape = [1] * (rank - c.ndim) + list(c.shape)
+        if any(n != 1 for k, n in enumerate(shape) if k != axis):
+            return None
+        return c.reshape(-1) if shape[axis] == channels else None
+
+    pairs = []
+    for s, t, along_1 in reversed(after):
+        s, t = per_channel(np.asarray(s), along_1), per_channel(np.asarray(t), along_1)
+        if s is None or t is None:
+            return None
+        pairs.append((s, t))
+    padded = d.name == "Conv" and (
+        any(attrs.get("pads", ()))
+        or attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", b"VALID")
+    )
+    return _Layer(key, data, padded, weights, bias, pairs)
+
+
+# --------------------------------------------------------------------------
 # Proof driver
 # --------------------------------------------------------------------------
 
@@ -1173,6 +1339,7 @@ class _Prover:
         # original models at full size (see ``_make_replay``); ``None`` disables it.
         self.replay = replay
         self.memo: Dict[Tuple[int, int], Window] = {}
+        self.equal: Dict[Tuple[int, int], bool] = {}
         self.windows: List[Window] = []
 
     def label(self, i):
@@ -1191,6 +1358,8 @@ class _Prover:
 
         if a == b:
             return mk(PROVED_STRUCTURAL)
+        if self._same_layer(a, b):
+            return mk(PROVED_LINEAR, "one layer with folded constants")
         da, db = self.space.defs[a], self.space.defs[b]
         if (
             da.kind == db.kind == "op"
@@ -1223,6 +1392,57 @@ class _Prover:
                     w.children = subs
                     return w
         return self._smt(a, b, mk)
+
+    def _exactly_equal(self, a: int, b: int) -> bool:
+        """Whether both are the same for every input, with no tolerance at all. Equal inputs of
+        one operator then give equal outputs, whatever it does. ``False`` proves nothing."""
+        if a == b:
+            return True
+        if (a, b) not in self.equal:
+            da, db = self.space.defs[a], self.space.defs[b]
+            self.equal[(a, b)] = self._same_layer(a, b, exactly=True) or (
+                da.kind == db.kind == "op"
+                and (da.domain, da.name, da.attrs, da.out_index)
+                == (db.domain, db.name, db.attrs, db.out_index)
+                and da.name not in _NONDETERMINISTIC
+                and len(da.inputs) == len(db.inputs)
+                and all(
+                    x >= 0 and y >= 0 and self._exactly_equal(x, y)
+                    for x, y in zip(da.inputs, db.inputs)
+                    if x != y
+                )
+            )
+        return self.equal[(a, b)]
+
+    def _same_layer(self, a: int, b: int, exactly: bool = False) -> bool:
+        """Whether machine-checked code confirms that both are the same Conv, MatMul or Gemm
+        up to ``atol`` (or ``exactly``), with constants folded into its weights. ``False``
+        proves nothing."""
+        la, lb = _layer(self.space, a), _layer(self.space, b)
+        if la is None or lb is None or la.key != lb.key:
+            return False
+        if not self._exactly_equal(la.data, lb.data):
+            return False
+        data = self.space.defs[la.data]
+        tolerance, box = 0.0 if exactly else self.atol, None
+        ranges = self.input_ranges or {}
+        if data.kind == "input" and data.name in ranges and not exactly:
+            lo, hi = ranges[data.name]
+            box = (float(np.min(lo)), float(np.max(hi)))
+            if la.padded:
+                box = (min(box[0], 0.0), max(box[1], 0.0))
+            if not np.all(np.isfinite(box)):
+                box = None
+        rows = max(1, _LAYER_CHUNK // la.weights.shape[1])
+        for at in range(0, len(la.weights), rows):
+            if self.deadline is not None and time.monotonic() > self.deadline:
+                return False
+            part = slice(at, at + rows)
+            if not proved_arith.layers_within(
+                tolerance, box, la.rows(part), lb.rows(part)
+            ):
+                return False
+        return True
 
     def _smt(self, a, b, mk) -> Window:
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -1857,6 +2077,8 @@ def _certified_tolerance(
         t_proof = inf
         if status == PROVED_STRUCTURAL:
             t_proof = 0.0
+        elif status == PROVED_LINEAR:
+            t_proof = atol
         elif status in (PROVED_SMT, PROVED_REDUCED):
             try:
                 lo, hi = hull.hull(o)
