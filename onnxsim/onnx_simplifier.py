@@ -9061,7 +9061,8 @@ def _simplify(
     :param input_data: Feed custom input data for checking if needed
     :param dynamic_input_shape: Deprecated. Not needed anymore.
     :param custom_lib: onnxruntime custom ops's shared library
-    :param include_subgraph: Simplify subgraph (e.g. true graph and false graph of "If" operator) instead of only the main graph
+    :param include_subgraph: Also simplify the bodies of ``If``/``Loop``/``Scan`` nodes, not only
+            the main graph. ``rewriter`` is still only applied to the main graph.
     :param unused_output: name of unused outputs that will be eliminated from the model
     :param initializers_as_constants: Whether initializers are treated as constant tensors
             (the default, ``True``). When set to ``False``, initializers are treated as
@@ -9165,8 +9166,9 @@ def _simplify(
             *slower* to run, not faster. It also leaves a rank >= 3 MatMul+Add
             alone when two or more of its leading dims are dynamic, since the Gemm
             form then needs extra Shape/Slice/Concat nodes to restore the output
-            shape. ``"unrestricted"`` fuses regardless of operand dtype and of
-            dynamic dims (onnx-optimizer's original, backend-agnostic behavior) --
+            shape, and when neither of the two Reshapes that the Gemm form needs
+            would cancel against a neighbouring one, since the graph then only gets
+            longer. ``"unrestricted"`` fuses regardless of all this (onnx-optimizer's original, backend-agnostic behavior) --
             use it when the simplified model will run somewhere ORT CPU's FP16 Gemm
             slowness does not apply (a different runtime, a different execution
             provider such as CUDA, or an ONNX Runtime build with a real FP16 Gemm
@@ -9444,6 +9446,7 @@ def _simplify(
                             overwrite_input_shapes,
                             unused_output,
                             extra_optimizers,
+                            include_subgraph,
                         )
                         check_ok = model_checking.compare(
                             output_path,
@@ -9476,6 +9479,7 @@ def _simplify(
                             overwrite_input_shapes,
                             unused_output,
                             extra_optimizers,
+                            include_subgraph,
                         )
                         # check_n == 0 is guaranteed on this path (the fast-path
                         # gate above requires it), so compare() only needs
@@ -9515,6 +9519,7 @@ def _simplify(
                         overwrite_input_shapes,
                         unused_output,
                         extra_optimizers,
+                        include_subgraph,
                     )
                     if len(model_opt_bytes) == 0:
                         raise ValueError("Simplified model larger than 2GB")
@@ -9662,6 +9667,7 @@ def _simplify(
             overwrite_input_shapes,
             unused_output,
             extra_optimizers,
+            include_subgraph,
         )
         # The serialized original (~1x model) is not needed once the C++
         # simplifier has consumed it -- the large-model fallback below
@@ -9740,6 +9746,7 @@ def _simplify(
                 overwrite_input_shapes,
                 unused_output,
                 extra_optimizers,
+                include_subgraph,
             )
             check_ok = model_checking.compare(
                 os.path.join(tmpdirname, "opt.onnx"),
@@ -10097,7 +10104,7 @@ def main():
     )
     parser.add_argument(
         "--include-subgraph",
-        help='Experimental feature. Simplify subgraph (e.g. true graph and false graph of "If" operator) instead of only the main graph',
+        help="Also simplify the bodies of If/Loop/Scan nodes, not only the main graph",
         action="store_true",
     )
     parser.add_argument(
@@ -10600,13 +10607,6 @@ def main():
             )
         )
         args.overwrite_input_shape = args.input_shape
-    if args.include_subgraph:
-        print(
-            Text(
-                "WARNING: subgraph optimization is not supported in v0.4 for now.",
-                style="bold red",
-            )
-        )
     assert not (args.skip_optimizer is not None and args.skip_optimization is not None)
     if args.skip_optimizer:
         print(
