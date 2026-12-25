@@ -360,3 +360,23 @@ def test_reconstruct_gpt_oss_requires_head_dim_metadata(tmp_path):
 
     with pytest.raises(UnsupportedArchitectureError, match="key_length"):
         onnxsim.reconstruct_gguf_graph(path)
+
+
+def test_reconstruct_gpt_oss_rejects_implausible_head_dim(tmp_path):
+    """Refused before a RoPE table of that size is allocated."""
+    kv_chunks = [
+        _kv_string("general.architecture", "gpt-oss"),
+        _kv_uint32("gpt-oss.block_count", 1),
+        _kv_uint32("gpt-oss.embedding_length", 4),
+        _kv_uint32("gpt-oss.expert_feed_forward_length", 4),
+        _kv_uint32("gpt-oss.attention.head_count", 1),
+        _kv_uint32("gpt-oss.attention.key_length", 2**32 - 2),
+        _kv_uint32("gpt-oss.attention.sliding_window", 2),
+        _kv_uint32("gpt-oss.expert_count", 2),
+        _kv_uint32("gpt-oss.expert_used_count", 1),
+    ]
+    path = str(tmp_path / "huge_head_dim.gguf")
+    _write_gguf(path, kv_chunks, {"token_embd.weight": np.zeros((3, 4), np.float32)})
+
+    with pytest.raises(UnsupportedArchitectureError, match="implausible rotary"):
+        onnxsim.reconstruct_gguf_graph(path)

@@ -33,6 +33,7 @@
 
 #include "gguf_dtype.h"
 #include "pass_registry.h"
+#include "ported_reconstruct.h"  // kMaxRopeDim
 #include "raw_data_le.h"
 #include "tensor_pool.h"
 #include "tensor_pool_gguf_bridge.h"
@@ -608,9 +609,16 @@ double ReadEps(const KV& kv, const std::string& arch) {
   return FloatOr(kv, arch + ".attention.layer_norm_rms_epsilon", inner);
 }
 
+void CheckRopeDim(int64_t dim) {
+  if (dim > kMaxRopeDim) {
+    Unsupported("implausible rotary dimension " + std::to_string(dim));
+  }
+}
+
 // The float64 RoPE frequency computation both architectures share:
 // 1.0 / (freq_base ** (2*j / head_dim)) for j in [0, ceil(head_dim/2)).
 std::vector<double> InvFreq(double freq_base, int64_t head_dim) {
+  CheckRopeDim(head_dim);
   std::vector<double> out;
   for (int64_t i = 0; i < head_dim; i += 2) {
     const double e = static_cast<double>(i) / static_cast<double>(head_dim);
@@ -871,6 +879,7 @@ std::pair<std::string, std::string> GptOssYarnCosSin(
     Builder& b, const std::string& position_ids, int64_t head_dim,
     double freq_base, double yarn_factor, double yarn_orig_ctx,
     double yarn_beta_fast, double yarn_beta_slow, const std::string& prefix) {
+  CheckRopeDim(head_dim);
   const int64_t half = PyFloorDiv(head_dim, 2);
   const double hd = static_cast<double>(head_dim);
   std::vector<double> inv_freq;

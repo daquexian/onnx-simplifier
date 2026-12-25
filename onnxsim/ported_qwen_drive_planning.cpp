@@ -374,6 +374,10 @@ std::string Transpose(Builder& b, const std::string& x,
 
 // 1.0 / (base ** (arange(0, dim, 2, float64) / dim)), as float32.
 std::vector<float> InvFreq(double base, int64_t dim) {
+  if (dim > kMaxRopeDim) {
+    throw UnsupportedArchitectureError("implausible rotary dimension " +
+                                       std::to_string(dim));
+  }
   std::vector<float> out;
   for (int64_t i = 0; i < dim; i += 2) {
     double e = static_cast<double>(i) / static_cast<double>(dim);

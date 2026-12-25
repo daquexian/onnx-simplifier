@@ -16,6 +16,7 @@
 //   cd npm/onnxsim && npm install && npm test
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -92,6 +93,7 @@ import {
   setModelExecutorRunner,
   simplify,
   versions,
+  runPass,
 } from "../index.mjs";
 import { makeOrtRunner } from "../ort_executor.mjs";
 
@@ -113,6 +115,45 @@ const FIXTURE = join(HERE, "..", "..", "..", "scripts", "convertmodel", "test", 
 //   onnx.save(onnxsim.quantize_weight_only_int4(m), 'model_gptq_int4.onnx')"
 const FIXTURE_GPTQ = join(HERE, "..", "..", "..", "scripts", "convertmodel", "test", "model_gptq.onnx");
 const FIXTURE_GPTQ_INT4 = join(HERE, "..", "..", "..", "scripts", "convertmodel", "test", "model_gptq_int4.onnx");
+
+// A checkpoint written by FITQ's own converter, and the SHA-256 of each weight
+// its reference reader decodes (see generate.py there).
+const FITQ_DIR = join(HERE, "..", "..", "..", "tests", "data", "fitq_converter");
+
+// Just enough protobuf to pass a checkpoint's files as a model's initializers
+// and to read initializers back. Every field used here is a varint or bytes.
+function varint(n) {
+  const out = [];
+  for (; n > 127; n = Math.floor(n / 128)) out.push((n % 128) | 128);
+  return Buffer.from([...out, n]);
+}
+const bytesField = (number, data) =>
+  Buffer.concat([varint(number * 8 + 2), varint(data.length), data]);
+function* fields(message) {
+  let at = 0;
+  const readVarint = () => {
+    let value = 0;
+    for (let scale = 1; ; scale *= 128) {
+      const byte = message[at++];
+      value += (byte & 127) * scale;
+      if (byte < 128) return value;
+    }
+  };
+  while (at < message.length) {
+    const tag = readVarint();
+    const value = readVarint();
+    if (tag % 8 === 0) {
+      yield [tag >> 3, value];
+    } else {
+      assert.equal(tag % 8, 2, "unexpected wire type");
+      yield [tag >> 3, message.subarray(at, (at += value))];
+    }
+  }
+}
+const GRAPH = 7; // ModelProto.graph
+const INITIALIZER = 5; // GraphProto.initializer
+const [DATA_TYPE, NAME, RAW_DATA] = [2, 8, 9]; // TensorProto
+const UINT8 = 2;
 
 let passed = 0;
 async function check(name, fn) {
@@ -582,6 +623,38 @@ try {
     const out = await applyOutlierSuppressionPlus(input, [batch(), batch()], { alpha: 0.5 });
     assert.ok(out instanceof Uint8Array);
     assert.ok(out.length > input.length);
+  });
+
+  await check("runPass() decodes a FITQ checkpoint from its files' bytes", async () => {
+    const files = ["fitq_manifest.json", "model.safetensors"].map((name) => {
+      const data = readFileSync(join(FITQ_DIR, name));
+      return bytesField(
+        INITIALIZER,
+        Buffer.concat([
+          varint(DATA_TYPE * 8),
+          varint(UINT8),
+          bytesField(NAME, Buffer.from(name)),
+          bytesField(RAW_DATA, data),
+        ]),
+      );
+    });
+    const container = bytesField(GRAPH, Buffer.concat(files));
+    const { model } = await runPass("fitq_load_weights", new Uint8Array(container));
+
+    const got = {};
+    for (const [number, graph] of fields(Buffer.from(model))) {
+      if (number !== GRAPH) continue;
+      for (const [graphNumber, initializer] of fields(graph)) {
+        if (graphNumber !== INITIALIZER) continue;
+        const tensor = Object.fromEntries(fields(initializer));
+        got[tensor[NAME].toString()] = createHash("sha256").update(tensor[RAW_DATA]).digest("hex");
+      }
+    }
+    assert.deepEqual(got, JSON.parse(readFileSync(join(FITQ_DIR, "expected.json"), "utf8")));
+
+    // A checkpoint that lacks a file is refused.
+    const partial = bytesField(GRAPH, files[0]);
+    await assert.rejects(() => runPass("fitq_load_weights", new Uint8Array(partial)), /failed/);
   });
 
   console.log(`PASS: ${passed} checks`);

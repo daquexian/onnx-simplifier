@@ -183,7 +183,11 @@ class CApiModelExecutor : public ModelExecutor {
   std::vector<DLManagedTensorPtr> Run(
       const onnx::ModelProto& model,
       const std::vector<const DLManagedTensor*>& inputs) const override {
-    const std::string model_str = model.SerializeAsString();
+    std::string model_str;
+    if (!model.SerializeToString(&model_str)) {
+      throw std::runtime_error(
+          "failed to serialize the model for the custom executor");
+    }
     DLManagedTensor** out_outputs = nullptr;
     size_t num_outputs = 0;
     const int rc =
