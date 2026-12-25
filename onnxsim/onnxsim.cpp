@@ -224,10 +224,8 @@ onnx::shape_inference::ModelLocalFunctionsMap BuildModelLocalFunctionsMap(
 
 // Runs InferShapesOnGraph + OptimizeGraphFixed to their own inner fixed
 // point directly on `g`, with no ModelProto conversion at either end -- the
-// Graph-resident core shared by OptAndShape's ModelFn (which wraps this in
-// one Import before and one Export after, see below) and the fully
-// Graph-native outer Pipeline (which shares one Import/Export across the
-// *whole* outer fixed point instead, see Simplify's !rewriter branch).
+// Graph-resident OptAndShape step of Simplify's outer fixed point, which shares
+// one Import/Export across all of its rounds.
 // `model_local_functions` is forwarded unchanged to InferShapesOnGraph (see
 // that function's own doc comment) -- Graph carries no notion of
 // model-local functions itself, so a caller whose model has any must build
@@ -239,8 +237,15 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
                         size_t fixed_point_iters,
                         const onnx::shape_inference::ModelLocalFunctionsMap&
                             model_local_functions = {}) {
-  // See OptAndShape's own doc comment for why these caches are scoped to
-  // one call of this function rather than cleared every round underneath.
+  // Scope onnx-optimizer's tensor-hash caches (TensorContentDigest, the
+  // typed-field path, and CSETensorHash's raw_data-branch cache -- see
+  // onnxoptimizer/passes/{tensor_content_hash,cse_util}.h) to this whole call,
+  // instead of the OptimizeGraphFixed call below clearing them every round (its
+  // own default): no round mutates a retained tensor's content in place (only
+  // replaces it wholesale, which mints its own fresh tensor_id() and simply
+  // misses these caches), so a hash stays valid from one round to the next.
+  // Measured, 98%+ of those hash calls were otherwise recomputing a value
+  // already seen earlier in the same run (see onnxsim issue #633).
   onnx::optimization::ClearTensorContentDigestCache();
   onnx::optimization::ClearRawHashCache();
   using GraphFnChanged = std::function<bool(onnx::Graph&)>;
@@ -301,7 +306,7 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
 // deep-copied into ``sim_model``, as always) for the plain, input-preserving
 // path; when non-null, it aliases ``model`` and this instead does the same
 // move-based ModelProto -> Graph -> ModelProto round trip already used for
-// OptAndShape's own resident Graph above (and Optimizer::optimize()'s own
+// SimplifyOnGraph's resident Graph below (and Optimizer::optimize()'s own
 // consuming overload in onnxoptimizer/optimize.h) -- see
 // SimplifyConsumeInput's own doc comment for when that's safe to ask for.
 static onnx::ModelProto SimplifyMainGraph(
@@ -449,21 +454,6 @@ static onnx::ModelProto SimplifyMainGraph(
 
   // Every transform mutates the model in place.
   using ModelFn = std::function<void(onnx::ModelProto&)>;
-  ModelFn FoldConstant;
-  if (constant_folding) {
-    FoldConstant = [&executor](onnx::ModelProto& model) {
-      // Partial shape evaluation (issue #139) turns Shape/Gather-on-shape into
-      // constants that the ordinary constant folder can then propagate.
-      _EvalPartialShape(model);
-      model = _FoldConstant(executor, std::move(model));
-      if (onnxsim::Profiler::Instance().enabled()) {
-        onnxsim::Profiler::Instance().RecordNodeCount(
-            "FoldConstant", static_cast<size_t>(model.graph().node_size()));
-      }
-    };
-  } else {
-    FoldConstant = Identity;
-  }
   // ``perform_optimization=False`` (skip_optimizers == nullopt) means the
   // caller wants the graph structure left alone, so the state elimination --
   // which relies on dead-end elimination to clean up behind it -- runs with the
@@ -571,88 +561,94 @@ static onnx::ModelProto SimplifyMainGraph(
       fn(model);
     };
   };
-  // Fully Graph-resident OptAndShape, built on onnx::InferShapesOnGraph
-  // (onnx/common/graph_shape_inference.h) and onnx-optimizer's
-  // OptimizeGraphFixed (onnxoptimizer/optimize.h): both run directly against
-  // one onnx::Graph held for the whole inner fixed point, so this does
-  // exactly one Import and one Export for the *entire* fixed point, however
-  // many rounds it takes to converge -- instead of one Import+Export per
-  // round. This is onnxsim issue #633's "remaining option 2" (eliminating
-  // the round trip itself, not just its per-round cost); see #637 and #638
-  // for the validation, profiling and follow-up fix that took this from
-  // opt-in to the default.
-  //
-  // Remaining known scope gap: InferShapesOnGraph's own v1 scope leaves
-  // control-flow ops (If/Loop/Scan) and function-body ops uninferred (safe:
-  // exactly as if they had no registered schema, never wrong -- see that
-  // function's doc comment), which can converge to less complete shape info
-  // than a from-scratch protobuf InferShapes call for models using those
-  // ops.
-  ModelFn OptAndShape = Profiled(
-      "OptAndShape",
-      [optimize, shape_inference, fixed_point_iters](onnx::ModelProto& model) {
-        std::shared_ptr<onnx::Graph> g(onnx::ImportModelProto(model));
-        if (g.get() == nullptr) {
-          // Same fallback as Optimizer::optimize(): if we can't parse the
-          // model, leave it untouched.
-          return;
-        }
-        // Scope onnx-optimizer's tensor-hash caches (TensorContentDigest,
-        // the typed-field path, and CSETensorHash's raw_data-branch cache
-        // -- see onnxoptimizer/passes/{tensor_content_hash,cse_util}.h) to
-        // this whole OptAndShape call, instead of the OptimizeGraphFixed
-        // call below clearing them every round (its own default): `g` is
-        // one resident Graph held across every round of the fixed point
-        // underneath, and no round mutates a retained tensor's content in
-        // place (only replaces it wholesale, which mints its own fresh
-        // tensor_id() and simply misses these caches) -- so a hash computed
-        // for a tensor that survives unchanged from one round to the next
-        // stays valid, and correct, letting eliminate_duplicate_initializer
-        // and eliminate_common_subexpression skip rehashing it on every one
-        // of the ~dozens of rounds a deep repeated-block model can take.
-        // Dominated in practice by the raw_data cache: real exported models
-        // are raw_data-heavy, and measured 98%+ of those hash calls were
-        // otherwise recomputing a value already seen earlier in the same
-        // run (see onnxsim issue #633).
-        const auto model_local_functions = BuildModelLocalFunctionsMap(model);
-        if (shape_inference) {
-          DropContradictedShapesOnGraph(*g, model_local_functions);
-        }
-        OptAndShapeOnGraph(*g, optimize, shape_inference, fixed_point_iters,
-                           model_local_functions);
-        onnx::ModelProto out = onnx::PrepareOutput(model);
-        onnx::ExportModelProto(&out, g, /*consume_tensor_data=*/true);
-        // OptimizeGraphFixed never sees model-local functions (they live
-        // on ModelProto, not Graph), so carry them over unchanged --
-        // mirroring Optimizer::optimize()'s own AddFunctionsToModel.
-        for (const auto& function_proto : model.functions()) {
-          *out.add_functions() = function_proto;
-        }
-        model = std::move(out);
-      });
   bool converged = false;
-  // Set from `model.ir_version()` right before `Pipeline` runs at the bottom
-  // of this function -- fold's throwaway sub-models need it (see
-  // RunOpsOnGraph's own comment). Declared here, alongside `converged`, and
-  // not inside the `else` branch below that builds `Pipeline`'s closures:
-  // those closures (and the reference to this variable they capture) are
-  // still called from `Pipeline(sim_model)` well after that branch's own
-  // scope -- and this variable's lifetime, were it declared there instead --
-  // has ended.
-  int64_t fold_ir_version = 0;
+  // Shape inference, onnxoptimizer and constant folding, driven to a fixed
+  // point. Fully Graph-resident: OptAndShapeOnGraph and the Graph-native
+  // constant folder (_EvalPartialShapeOnGraph + _FoldConstantOnGraph) both run
+  // directly against one onnx::Graph held for the *entire* fixed point, so this
+  // does exactly one Import and one Export, however many rounds it takes (see
+  // issue #633).
+  const auto SimplifyOnGraph = [&](onnx::ModelProto& model,
+                                   std::optional<int> target_opset_version,
+                                   bool* converged) {
+    std::shared_ptr<onnx::Graph> g(onnx::ImportModelProto(model));
+    if (g.get() == nullptr) {
+      // Same fallback as Optimizer::optimize(): if we can't parse the
+      // model, leave it untouched.
+      return;
+    }
+    // Neither OptAndShapeOnGraph nor _EvalPartialShapeOnGraph's own
+    // InferShapesOnGraph call otherwise has any way to reach
+    // model.functions(). The map points into `model`, which is only replaced
+    // at the very end.
+    const onnx::shape_inference::ModelLocalFunctionsMap model_local_functions =
+        BuildModelLocalFunctionsMap(model);
+    const int64_t fold_ir_version = model.ir_version();
+    // Convert the default ONNX domain's opset first, directly on the
+    // resident graph via ConvertVersionOnGraph -- so the simplification
+    // below can clean up any redundant nodes the version converter
+    // introduces -- without paying a second Import/Export pair for it (unlike
+    // ConvertOpsetVersion, which always does its own).
+    if (target_opset_version) {
+      onnxsim::ProfiledScope opset_scope("ConvertOpsetVersion");
+      onnx::version_conversion::ConvertVersionOnGraph(g, *target_opset_version);
+    }
+    if (shape_inference) {
+      onnxsim::ProfiledScope stale_scope("DropContradictedShapes");
+      DropContradictedShapesOnGraph(*g, model_local_functions);
+    }
+    if (constant_folding) {
+      // Shape inference stops at a Reshape to another tensor's Shape, which is
+      // how every GroupNorm is exported, so the first OptAndShape would
+      // resolve one of them per round: over 100 rounds on an unrolled
+      // recurrent model. This follows shapes through all of them at once.
+      onnxsim::ProfiledScope scope("EvalPartialShape");
+      _EvalPartialShapeOnGraph(*g, model_local_functions);
+    }
+    const std::function<bool(onnx::Graph&)> OptAndShape =
+        [&](onnx::Graph& graph) {
+          onnxsim::ProfiledScope scope("OptAndShape");
+          return OptAndShapeOnGraph(graph, optimize, shape_inference,
+                                    fixed_point_iters, model_local_functions);
+        };
+    const std::function<bool(onnx::Graph&)> FoldConstant =
+        [&](onnx::Graph& graph) {
+          if (!constant_folding) {
+            return false;
+          }
+          onnxsim::ProfiledScope scope("FoldConstant");
+          const bool a = _EvalPartialShapeOnGraph(graph, model_local_functions);
+          const bool b = _FoldConstantOnGraph(executor, graph, fold_ir_version);
+          if (onnxsim::Profiler::Instance().enabled()) {
+            onnxsim::Profiler::Instance().RecordNodeCount(
+                "FoldConstant", CountGraphNodes(graph));
+          }
+          return a || b;
+        };
+    FixedPointFn(OptAndShape, FoldConstant, fixed_point_iters, converged)(*g);
+    onnx::ModelProto out = onnx::PrepareOutput(model);
+    onnx::ExportModelProto(&out, g, /*consume_tensor_data=*/true);
+    // OptimizeGraphFixed never sees model-local functions (they live on
+    // ModelProto, not Graph), so carry them over unchanged -- mirroring
+    // Optimizer::optimize()'s own AddFunctionsToModel.
+    for (const auto& function_proto : model.functions()) {
+      *out.add_functions() = function_proto;
+    }
+    model = std::move(out);
+  };
   ModelFn Pipeline;
   if (rewriter) {
     // Run the user-supplied rewriter (e.g. an onnxscript.rewriter rule set) as
-    // the outermost stage of the fixed point: each round drives shape
-    // inference, onnxoptimizer and constant folding to a fixed point, then
-    // rewrites, then repeats until the whole thing stops changing. This lets a
-    // rewrite expose new optimizer/folding opportunities and vice versa. The
-    // rewriter runs on the ``ModelProto`` directly, so no internal-graph
-    // conversion is involved.
-    ModelFn OptAndShapeAndFold = Profiled(
-        "OptAndShapeAndFold",
-        FixedPointFn(OptAndShape, Profiled("FoldConstant", FoldConstant),
-                     fixed_point_iters));
+    // the outermost stage of the fixed point: each round simplifies the model
+    // as without a rewriter, then rewrites, then repeats until the whole thing
+    // stops changing. This lets a rewrite expose new optimizer/folding
+    // opportunities and vice versa. onnxscript's rewriter only understands
+    // ModelProto, so the Graph cannot outlive a round.
+    ModelFn SimplifyModel =
+        Profiled("OptAndShapeAndFold", [&](onnx::ModelProto& model) {
+          SimplifyOnGraph(model, /*target_opset_version=*/std::nullopt,
+                          /*converged=*/nullptr);
+        });
     ModelFn RewriteInPlace =
         Profiled("Rewrite", [rewriter](onnx::ModelProto& model) {
           // ``_Run`` rewrites in place and returns whether it changed anything;
@@ -667,106 +663,17 @@ static onnx::ModelProto SimplifyMainGraph(
           }
         });
     Pipeline =
-        Profiled("Pipeline", FixedPointFn(OptAndShapeAndFold, RewriteInPlace,
+        Profiled("Pipeline", FixedPointFn(SimplifyModel, RewriteInPlace,
                                           fixed_point_iters, &converged));
   } else {
-    // Fully Graph-resident outer pipeline: OptAndShapeOnGraph and the
-    // Graph-native constant folder (_EvalPartialShapeOnGraph +
-    // _FoldConstantOnGraph) both run directly against one onnx::Graph held
-    // for the *entire* outer fixed point, so this whole Simplify() call
-    // does exactly one Import and one Export -- instead of one Import+
-    // Export per outer round, which #637/#638 already eliminated at the
-    // *inner* (OptAndShape) level but which this pipeline still paid once
-    // per outer round until now. Only available without a rewriter:
-    // onnxscript's rewriter only understands ModelProto (see the `if
-    // (rewriter)` branch above), so a supplied rewriter still needs the
-    // ModelProto-based OptAndShape/FoldConstant path.
-    using GraphFn = std::function<void(onnx::Graph&)>;
-    using GraphFnChanged = std::function<bool(onnx::Graph&)>;
-    // Built once from the outer, pre-simplification `model` (SimplifyImpl's
-    // own parameter, not `sim_model` or any later ModelFn's own `model`
-    // parameter) and captured by value into both closures below: neither
-    // OptAndShapeOnGraph nor _EvalPartialShapeOnGraph's own InferShapesOnGraph
-    // call otherwise has any way to reach model.functions(), and this map
-    // needs to outlive every round of the fixed point these two closures
-    // drive. Still correct when include_inline_functions has already
-    // inlined `sim_model`'s own function calls away by the time this runs
-    // (see that option's own doc comment) -- the map is simply unreferenced
-    // by any node in that case, not wrong.
-    const onnx::shape_inference::ModelLocalFunctionsMap model_local_functions =
-        BuildModelLocalFunctionsMap(model);
-    GraphFnChanged OptAndShapeOnGraphChanged =
-        [optimize, shape_inference, fixed_point_iters,
-         model_local_functions](onnx::Graph& graph) {
-          onnxsim::ProfiledScope scope("OptAndShape");
-          return OptAndShapeOnGraph(graph, optimize, shape_inference,
-                                    fixed_point_iters, model_local_functions);
-        };
-    // `fold_ir_version` is declared above, alongside `converged`: see its own
-    // comment for why it cannot live in this block despite only being read
-    // here and set (from `model.ir_version()`) in the `Pipeline` lambda
-    // below.
-    GraphFnChanged FoldConstantOnGraphChanged =
-        constant_folding ? GraphFnChanged([&executor, &fold_ir_version,
-                                           model_local_functions](
-                                              onnx::Graph& graph) {
-          onnxsim::ProfiledScope scope("FoldConstant");
-          const bool a = _EvalPartialShapeOnGraph(graph, model_local_functions);
-          const bool b = _FoldConstantOnGraph(executor, graph, fold_ir_version);
-          if (onnxsim::Profiler::Instance().enabled()) {
-            onnxsim::Profiler::Instance().RecordNodeCount(
-                "FoldConstant", CountGraphNodes(graph));
-          }
-          return a || b;
-        })
-                         : GraphFnChanged([](onnx::Graph&) { return false; });
-    GraphFn PipelineOnGraph =
-        FixedPointFn(OptAndShapeOnGraphChanged, FoldConstantOnGraphChanged,
-                     fixed_point_iters, &converged);
-    Pipeline =
-        Profiled("Pipeline", [PipelineOnGraph, &fold_ir_version,
-                              target_opset_version, shape_inference,
-                              model_local_functions](onnx::ModelProto& model) {
-          std::shared_ptr<onnx::Graph> g(onnx::ImportModelProto(model));
-          if (g.get() == nullptr) {
-            // Same fallback as Optimizer::optimize(): if we can't parse the
-            // model, leave it untouched.
-            return;
-          }
-          // Convert the default ONNX domain's opset first, directly on the
-          // resident graph via ConvertVersionOnGraph -- so the simplification
-          // below can clean up any redundant nodes the version converter
-          // introduces, same rationale as the old ModelProto-level
-          // ConvertOpsetVersion call this replaces -- but without paying a
-          // second Import/Export pair for it (unlike ConvertOpsetVersion, which
-          // always does its own; still used by the `rewriter` branch above,
-          // which has no resident Graph to share this one with).
-          if (target_opset_version) {
-            onnxsim::ProfiledScope opset_scope("ConvertOpsetVersion");
-            onnx::version_conversion::ConvertVersionOnGraph(
-                g, *target_opset_version);
-          }
-          fold_ir_version = model.ir_version();
-          if (shape_inference) {
-            onnxsim::ProfiledScope stale_scope("DropContradictedShapes");
-            DropContradictedShapesOnGraph(*g, model_local_functions);
-          }
-          PipelineOnGraph(*g);
-          onnx::ModelProto out = onnx::PrepareOutput(model);
-          onnx::ExportModelProto(&out, g, /*consume_tensor_data=*/true);
-          // OptimizeGraphFixed never sees model-local functions (they live on
-          // ModelProto, not Graph), so carry them over unchanged -- mirroring
-          // Optimizer::optimize()'s own AddFunctionsToModel.
-          for (const auto& function_proto : model.functions()) {
-            *out.add_functions() = function_proto;
-          }
-          model = std::move(out);
-        });
+    Pipeline = Profiled("Pipeline", [&](onnx::ModelProto& model) {
+      SimplifyOnGraph(model, target_opset_version, &converged);
+    });
   }
   // The fixed points mutate in place, so make one working copy of the (const)
   // input model and simplify it in place. When the caller has told us
   // ``model``'s tensor data can be consumed (``mutable_model`` non-null), do
-  // the same move-based Import/Export round trip as OptAndShape's own
+  // the same move-based Import/Export round trip as SimplifyOnGraph's
   // resident Graph above, instead of a deep copy -- this is what actually
   // avoids the extra ~1x-model-size peak documented in
   // docs/bench/RESULTS_synthetic_decoder_oom.md, since it was traced to exactly
@@ -849,11 +756,10 @@ static onnx::ModelProto SimplifyMainGraph(
   // visible in the flame graph / profile_pass_phases output instead of showing
   // up as unaccounted time before the first pass.
   //
-  // Only needed here for the `rewriter` branch, which is ModelProto-based
-  // throughout (onnxscript's rewriter only understands ModelProto) and so has
-  // no resident Graph to fold this into. The no-rewriter branch does the
-  // equivalent conversion itself, directly on its own resident Graph, inside
-  // Pipeline above -- see its ConvertVersionOnGraph call.
+  // Only needed here for the `rewriter` branch, which simplifies the model anew
+  // in every round, while this must run once. The other one does the equivalent
+  // conversion itself, directly on its resident Graph -- see SimplifyOnGraph's
+  // ConvertVersionOnGraph call.
   if (target_opset_version && rewriter) {
     onnxsim::ProfiledScope opset_scope("ConvertOpsetVersion");
     // std::move: sim_model is about to be overwritten by the result anyway,

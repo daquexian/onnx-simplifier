@@ -1473,7 +1473,9 @@ def test_simplify_path_peak_memory_stays_near_model_size():
     # multi-hundred-MB+ tests (e.g. test_model_larger_than_2gb): building and
     # simplifying a ~2.3 GiB model takes real time and memory. Run locally with
     # CI unset (skip_in_ci only skips when CI is a truthy env var).
-    bench_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bench")
+    bench_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "docs", "bench"
+    )
     sys.path.insert(0, bench_dir)
     try:
         import decoder_oom_repro

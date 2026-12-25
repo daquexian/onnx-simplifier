@@ -376,6 +376,35 @@ std::optional<Shape> Conv(const Shape& x, const Shape& w,
   return WindowedOutput(x, w[0] /* M */, kernel, attrs, fresh);
 }
 
+std::optional<Shape> ConvTranspose(
+    const Shape& x, const Shape& w, std::int64_t group,
+    const WindowAttrs& attrs, const std::vector<std::int64_t>& output_padding) {
+  if (x.size() < 3 || w.size() != x.size()) return std::nullopt;
+  const std::size_t spatial = x.size() - 2;
+  const auto fits = [](const std::vector<std::int64_t>& v, std::size_t n) {
+    return v.empty() || v.size() == n;
+  };
+  if (!fits(attrs.strides, spatial) || !fits(attrs.dilations, spatial) ||
+      !fits(attrs.pads, 2 * spatial) || !fits(output_padding, spatial))
+    return std::nullopt;
+  const auto at = [](const std::vector<std::int64_t>& v, std::size_t i,
+                     std::int64_t fallback) {
+    return SymExpr(v.empty() ? fallback : v[i]);
+  };
+  Shape out{x[0], w[1] * SymExpr(group)};
+  for (std::size_t i = 0; i < spatial; ++i) {
+    if (!Concrete(w[i + 2])) return std::nullopt;
+    SymExpr size = at(attrs.strides, i, 1) * (x[i + 2] - SymExpr(1)) +
+                   at(output_padding, i, 0) +
+                   at(attrs.dilations, i, 1) * (w[i + 2] - SymExpr(1)) +
+                   SymExpr(1) - at(attrs.pads, i, 0) -
+                   at(attrs.pads, i + spatial, 0);
+    if (const auto n = Concrete(size); n && *n < 0) return std::nullopt;
+    out.push_back(std::move(size));
+  }
+  return out;
+}
+
 std::optional<Shape> Pool(const Shape& x,
                           const std::vector<std::int64_t>& kernel,
                           const WindowAttrs& attrs, FreshDims& fresh) {

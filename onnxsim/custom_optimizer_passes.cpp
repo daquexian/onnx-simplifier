@@ -51,6 +51,7 @@
 #include "passes/fuse_add_into_conv_bias.h"
 #include "passes/fuse_attention.h"
 #include "passes/fuse_bn_into_conv.h"
+#include "passes/fuse_consecutive_concats.h"
 #include "passes/fuse_consecutive_mul.h"
 #include "passes/fuse_consecutive_reduce.h"
 #include "passes/fuse_consecutive_reshapes.h"
@@ -75,6 +76,7 @@
 #include "passes/fuse_rope.h"
 #include "passes/fuse_skip_layer_norm.h"
 #include "passes/fuse_split_gather_concat.h"
+#include "passes/fuse_transposes_across_reshape.h"
 #include "passes/gemm_transa_to_transpose.h"
 #include "passes/gguf_legacy_quant.h"
 #include "passes/gguf_legacy_quant_5bit.h"
@@ -304,6 +306,7 @@ void RegisterCustomOptimizerPasses() {
     RegisterOrReplace<p::RewriteTensorScatterToScatterElements>(registry);
     RegisterOrReplace<p::RewriteTRTBatchedNMS>(registry);
     RegisterOrReplace<p::RewriteTRTBatchedRotatedNMS>(registry);
+    RegisterOrReplace<p::FuseTransposesAcrossReshape>(registry);
     RegisterOrReplace<p::SplitLargeGather>(registry);
     RegisterOrReplace<p::StaticQuantizeConv>(registry);
     RegisterOrReplace<p::StaticQuantizeInt16Conv>(registry);
@@ -328,6 +331,7 @@ void RegisterCustomOptimizerPasses() {
     RegisterOrReplace<p::EliminateConsecutiveIdempotentOps>(registry);
     RegisterOrReplace<p::EliminateCommonSubexpression>(registry);
     RegisterOrReplace<p::EliminateNopDropout>(registry);
+    RegisterOrReplace<p::FuseConsecutiveConcats>(registry);
     RegisterOrReplace<p::ExtractConstantToInitializer>(registry);
     RegisterOrReplace<p::EliminateShapeOp>(registry);
     RegisterOrReplace<p::EliminateSliceAfterShape>(registry);
