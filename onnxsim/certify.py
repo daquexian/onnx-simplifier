@@ -284,6 +284,31 @@ def _attr_key(node: onnx.NodeProto) -> Tuple:
     )
 
 
+def _captured(graph: onnx.GraphProto, seen: frozenset = frozenset()) -> set:
+    """Names that a subgraph reads from the graphs around it."""
+    known = set(seen)
+    known.update(x.name for x in graph.input)
+    known.update(t.name for t in graph.initializer)
+    known.update(t.values.name for t in graph.sparse_initializer)
+    out: set = set()
+    for node in graph.node:
+        out.update(x for x in node.input if x and x not in known)
+        for g in _subgraphs(node):
+            out |= _captured(g, frozenset(known))
+        known.update(node.output)
+    out.update(o.name for o in graph.output if o.name not in known)
+    return out
+
+
+def _subgraphs(node: onnx.NodeProto) -> List[onnx.GraphProto]:
+    out = []
+    for a in node.attribute:
+        if a.type == onnx.AttributeProto.GRAPH:
+            out.append(a.g)
+        out.extend(a.graphs)
+    return out
+
+
 def _shapes(model: onnx.ModelProto) -> Dict[str, Tuple[Optional[Tuple[int, ...]], int]]:
     try:
         inferred = onnx.shape_inference.infer_shapes(model)
@@ -358,6 +383,11 @@ def _index(
         tid[vi.name] = i
         note(vi.name, i)
     for node in g.node:
+        attrs = _attr_key(node)
+        # The attributes only hold the names of what an If/Loop/Scan body reads
+        # from this graph.
+        captured = set().union(*(_captured(b) for b in _subgraphs(node)))
+        attrs += tuple((name, tid.get(name, -1)) for name in sorted(captured))
         for o_idx, out in enumerate(node.output):
             if not out:
                 continue
@@ -375,11 +405,18 @@ def _index(
                 tid[out] = space.const(moved)
                 note(out, tid[out])
                 continue
-            key = ("op", node.domain, node.op_type, _attr_key(node), ins, o_idx)
+            key = (
+                "op",
+                node.domain,
+                node.op_type,
+                attrs,
+                ins,
+                o_idx,
+            )
             i = space.intern(
                 key,
                 lambda node=node, ins=ins, o=o_idx: _Def(
-                    "op", node.op_type, node.domain, _attr_key(node), ins, o, node=node
+                    "op", node.op_type, node.domain, attrs, ins, o, node=node
                 ),
             )
             tid[out] = i

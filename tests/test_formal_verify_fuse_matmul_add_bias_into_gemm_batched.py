@@ -84,7 +84,9 @@ def test_fuse_matmul_add_bias_into_gemm_batched_pass_matches():
     )
     model.graph.initializer.extend([_f32(W, "W"), _f32(B, "B")])
     sim_model, ops = simplify_isolated_extra(
-        model, "fuse_matmul_add_bias_into_gemm_batched"
+        model,
+        "fuse_matmul_add_bias_into_gemm_batched",
+        gemm_fusion_backend="unrestricted",
     )
     assert ops["Gemm"] == 1
     assert ops["Reshape"] == 2  # X flattened in, output un-flattened back out
@@ -123,6 +125,10 @@ def test_fuse_matmul_add_bias_into_gemm_batched_matches_swapped_operand_order():
         """
     )
     model.graph.initializer.extend([_f32(W, "W"), _f32(B, "B")])
-    _, ops = simplify_isolated_extra(model, "fuse_matmul_add_bias_into_gemm_batched")
+    _, ops = simplify_isolated_extra(
+        model,
+        "fuse_matmul_add_bias_into_gemm_batched",
+        gemm_fusion_backend="unrestricted",
+    )
     assert ops["Gemm"] == 1
     assert ops["Add"] == 0

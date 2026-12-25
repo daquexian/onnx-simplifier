@@ -48,6 +48,7 @@
 #include "profiler.h"
 #include "qonnx_schemas.h"
 #include "quantize_entry.h"
+#include "subgraph_simplify.h"
 
 onnx::ModelProto InferShapesOnce(const onnx::ModelProto& model) {
   PrepareSchemasForDebug(model);
@@ -303,7 +304,7 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
 // OptAndShape's own resident Graph above (and Optimizer::optimize()'s own
 // consuming overload in onnxoptimizer/optimize.h) -- see
 // SimplifyConsumeInput's own doc comment for when that's safe to ask for.
-static onnx::ModelProto SimplifyImpl(
+static onnx::ModelProto SimplifyMainGraph(
     const ModelExecutor& executor, const onnx::ModelProto& model,
     onnx::ModelProto* mutable_model,
     std::optional<std::vector<std::string>> skip_optimizers,
@@ -314,7 +315,8 @@ static onnx::ModelProto SimplifyImpl(
     const std::optional<std::unordered_map<std::string, std::vector<int64_t>>>&
         overwrite_input_shapes,
     const std::optional<std::vector<std::string>>& unused_output,
-    const std::optional<std::vector<std::string>>& extra_optimizers) {
+    const std::optional<std::vector<std::string>>& extra_optimizers,
+    bool nested = false) {
   // Register onnxsim's own optimizer passes into onnxoptimizer's registry
   // before the pass list is built below: fuse_attention, fuse_consecutive_mul,
   // fuse_mul_into_conv, fuse_preceding_mul_into_conv, fuse_rms_norm and
@@ -341,7 +343,9 @@ static onnx::ModelProto SimplifyImpl(
   // checker below does not reject the model (GitHub issues #107, #220).
   RegisterCustomDefaultDomainOpSchemas(model);
 
-  CheckInput(model);
+  // A body need not declare the shapes of its inputs, but the checker wants
+  // them in a model. The caller checks the model that the body ends up in.
+  if (!nested) CheckInput(model);
 
   config.tensor_size_threshold = tensor_size_threshold;
   config.initializers_as_constants = initializers_as_constants;
@@ -502,7 +506,8 @@ static onnx::ModelProto SimplifyImpl(
   // drive. When profiling is off ``Profiled`` returns the function unchanged
   // and
   // ``ProfiledScope`` is a no-op, so there is zero overhead.
-  if (const char* profile_env = std::getenv("ONNXSIM_PROFILE")) {
+  if (const char* profile_env =
+          nested ? nullptr : std::getenv("ONNXSIM_PROFILE")) {
     std::string profile_path = profile_env;
     if (profile_path == "1" || profile_path == "true" || profile_path == "on" ||
         profile_path == "yes") {
@@ -1019,6 +1024,7 @@ static onnx::ModelProto SimplifyImpl(
   const std::vector<std::string> assigned_node_names =
       AssignMissingNodeNames(sim_model);
   DropIncompleteValueInfo(sim_model);
+  if (nested) return sim_model;
   RecordSimplifyOptionsMetadata(
       sim_model, skip_optimizers, constant_folding, shape_inference,
       tensor_size_threshold, target_opset_version, initializers_as_constants,
@@ -1045,6 +1051,43 @@ static onnx::ModelProto SimplifyImpl(
   return sim_model;
 }
 
+static onnx::ModelProto SimplifyImpl(
+    const ModelExecutor& executor, const onnx::ModelProto& model,
+    onnx::ModelProto* mutable_model,
+    const std::optional<std::vector<std::string>>& skip_optimizers,
+    bool constant_folding, bool shape_inference, size_t tensor_size_threshold,
+    std::optional<int> target_opset_version, const GraphRewriter* rewriter,
+    bool initializers_as_constants, bool include_inline_functions,
+    bool mutable_initializer,
+    const std::optional<std::unordered_map<std::string, std::vector<int64_t>>>&
+        overwrite_input_shapes,
+    const std::optional<std::vector<std::string>>& unused_output,
+    const std::optional<std::vector<std::string>>& extra_optimizers,
+    bool include_subgraph) {
+  onnx::ModelProto result = SimplifyMainGraph(
+      executor, model, mutable_model, skip_optimizers, constant_folding,
+      shape_inference, tensor_size_threshold, target_opset_version, rewriter,
+      initializers_as_constants, include_inline_functions, mutable_initializer,
+      overwrite_input_shapes, unused_output, extra_optimizers);
+  if (!include_subgraph) return result;
+  // What only applies to the whole model has been done by now: the opset, input
+  // shapes, unused outputs, and the metadata, which PrepareOutput carries over.
+  auto simplify = [&](onnx::ModelProto& part) {
+    part = SimplifyMainGraph(
+        executor, part, /*mutable_model=*/nullptr, skip_optimizers,
+        constant_folding, shape_inference, tensor_size_threshold,
+        /*target_opset_version=*/std::nullopt, /*rewriter=*/nullptr,
+        initializers_as_constants, /*include_inline_functions=*/false,
+        /*mutable_initializer=*/true, /*overwrite_input_shapes=*/std::nullopt,
+        /*unused_output=*/std::nullopt, extra_optimizers, /*nested=*/true);
+  };
+  if (onnxsim::SimplifySubgraphs(result, simplify)) {
+    simplify(result);
+    Check(result);
+  }
+  return result;
+}
+
 onnx::ModelProto Simplify(
     const ModelExecutor& executor, const onnx::ModelProto& model,
     std::optional<std::vector<std::string>> skip_optimizers,
@@ -1055,13 +1098,14 @@ onnx::ModelProto Simplify(
     const std::optional<std::unordered_map<std::string, std::vector<int64_t>>>&
         overwrite_input_shapes,
     const std::optional<std::vector<std::string>>& unused_output,
-    const std::optional<std::vector<std::string>>& extra_optimizers) {
+    const std::optional<std::vector<std::string>>& extra_optimizers,
+    bool include_subgraph) {
   return SimplifyImpl(executor, model, /*mutable_model=*/nullptr,
                       skip_optimizers, constant_folding, shape_inference,
                       tensor_size_threshold, target_opset_version, rewriter,
                       initializers_as_constants, include_inline_functions,
                       mutable_initializer, overwrite_input_shapes,
-                      unused_output, extra_optimizers);
+                      unused_output, extra_optimizers, include_subgraph);
 }
 
 onnx::ModelProto SimplifyConsumeInput(
@@ -1074,13 +1118,14 @@ onnx::ModelProto SimplifyConsumeInput(
     const std::optional<std::unordered_map<std::string, std::vector<int64_t>>>&
         overwrite_input_shapes,
     const std::optional<std::vector<std::string>>& unused_output,
-    const std::optional<std::vector<std::string>>& extra_optimizers) {
+    const std::optional<std::vector<std::string>>& extra_optimizers,
+    bool include_subgraph) {
   return SimplifyImpl(executor, model, /*mutable_model=*/&model,
                       skip_optimizers, constant_folding, shape_inference,
                       tensor_size_threshold, target_opset_version, rewriter,
                       initializers_as_constants, include_inline_functions,
                       mutable_initializer, overwrite_input_shapes,
-                      unused_output, extra_optimizers);
+                      unused_output, extra_optimizers, include_subgraph);
 }
 
 void SimplifyPath(
@@ -1094,7 +1139,8 @@ void SimplifyPath(
     const std::optional<std::unordered_map<std::string, std::vector<int64_t>>>&
         overwrite_input_shapes,
     const std::optional<std::vector<std::string>>& unused_output,
-    const std::optional<std::vector<std::string>>& extra_optimizers) {
+    const std::optional<std::vector<std::string>>& extra_optimizers,
+    bool include_subgraph) {
   const bool debug_timing = std::getenv("ONNXSIM_DEBUG_PATH_TIMING") != nullptr;
   auto now = []() { return std::chrono::steady_clock::now(); };
   auto elapsed_ms = [](auto t0, auto t1) {
@@ -1126,7 +1172,7 @@ void SimplifyPath(
         tensor_size_threshold, target_opset_version, rewriter,
         initializers_as_constants, include_inline_functions,
         mutable_initializer, overwrite_input_shapes, unused_output,
-        extra_optimizers);
+        extra_optimizers, include_subgraph);
     if (debug_timing) {
       std::cerr << "SimplifyPath: Simplify " << elapsed_ms(t0, now()) << "ms\n";
     }

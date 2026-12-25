@@ -199,6 +199,9 @@ std::shared_ptr<const ModelExecutor> GetXnnpackModelExecutor();
 // ignored, since -- unlike a typo in ``skip_optimizers``, which just means
 // nothing new is skipped -- a typo here means the caller's requested pass
 // silently never runs.
+// ``include_subgraph`` also simplifies the bodies of If/Loop/Scan nodes, each
+// with the same settings as the main graph (see subgraph_simplify.h). The
+// ``rewriter`` is only applied to the main graph.
 onnx::ModelProto Simplify(
     const ModelExecutor& executor, const onnx::ModelProto& model,
     std::optional<std::vector<std::string>> skip_optimizers,
@@ -211,7 +214,8 @@ onnx::ModelProto Simplify(
         overwrite_input_shapes = std::nullopt,
     const std::optional<std::vector<std::string>>& unused_output = std::nullopt,
     const std::optional<std::vector<std::string>>& extra_optimizers =
-        std::nullopt);
+        std::nullopt,
+    bool include_subgraph = false);
 
 // Same as ``Simplify`` above, except ``model`` is taken by mutable reference
 // and its initializers' raw tensor bytes are moved out (via the same
@@ -241,7 +245,8 @@ onnx::ModelProto SimplifyConsumeInput(
         overwrite_input_shapes = std::nullopt,
     const std::optional<std::vector<std::string>>& unused_output = std::nullopt,
     const std::optional<std::vector<std::string>>& extra_optimizers =
-        std::nullopt);
+        std::nullopt,
+    bool include_subgraph = false);
 
 // Debugging helpers: run a *single* one of the transforms that ``Simplify``
 // otherwise drives to a fixed point, once, on a copy of ``model``, and return
@@ -2370,4 +2375,5 @@ void SimplifyPath(
         overwrite_input_shapes = std::nullopt,
     const std::optional<std::vector<std::string>>& unused_output = std::nullopt,
     const std::optional<std::vector<std::string>>& extra_optimizers =
-        std::nullopt);
+        std::nullopt,
+    bool include_subgraph = false);

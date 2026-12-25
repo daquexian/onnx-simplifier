@@ -124,7 +124,8 @@ constant folding until the model stops changing. Around that it offers:
   model's own float weights against a reference model, for a model something
   else (a pruning, a requantization) already changed.
 - **Subgraph simplification.** Simplify `If`/`Loop`/`Scan` subgraph bodies too
-  with `--include-subgraph`.
+  with `--include-subgraph` (Python: `include_subgraph=True`). Weights that
+  bodies share stay shared.
 - **[MLIR export](#exporting-to-mlir-torch-mlir--onnx-mlir).** Hand the simplified
   model to [torch-mlir](https://github.com/llvm/torch-mlir) (Torch dialect) or
   [onnx-mlir](https://github.com/onnx/onnx-mlir) (ONNX dialect) with `--emit-mlir`

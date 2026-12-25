@@ -18,7 +18,9 @@ namespace onnxsim {
 
 enum class GemmFusionBackend {
   // Default: assume ONNX Runtime's CPU execution provider, and restrict
-  // MatMul+Add -> Gemm fusion to FLOAT32 operands accordingly.
+  // MatMul+Add -> Gemm fusion to FLOAT32 operands accordingly. A batched
+  // MatMul is moreover only fused where that does not add nodes, as it runs no
+  // faster (see fuse_matmul_add_bias_into_gemm_batched.h).
   kOrtCpu,
   // No restriction: fuse regardless of operand dtype, matching upstream
   // onnx-optimizer's original (backend-agnostic) behavior. Pick this when

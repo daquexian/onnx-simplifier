@@ -86,19 +86,14 @@ def test_exprimental_simplify_subgraph():
         }
         """
     )
-    # NOTE: even onnxsim cannot simplify it, a canonical pass in onnx-optimizer
-    # is needed for it. So this test only tests that include_subgraph doesn't
-    # result in an invalid model in this case.
     sim_model, check_ok = onnxsim.simplify(model, check_n=3, include_subgraph=True)
     assert check_ok
-    # The exporter's literal constants (the `1.0` comparison threshold, and the
-    # `3`s / `4` added to `x`) are each a genuine Constant node; onnxsim leaves
-    # them as-is rather than baking them into initializers, so they now show up
-    # as their own nodes (one at the top level, two in then_branch, one in
-    # else_branch) alongside the previously-counted ops.
+    # A Constant node stays one, rather than becoming an initializer, but the two
+    # equal ones in then_branch are merged.
     assert len(sim_model.graph.node) == 4
-    assert len(sim_model.graph.node[3].attribute[0].g.node) == 4
-    assert len(sim_model.graph.node[3].attribute[1].g.node) == 2
+    then_branch, else_branch = (a.g for a in sim_model.graph.node[3].attribute)
+    assert [n.op_type for n in then_branch.node] == ["Constant", "Add", "Add"]
+    assert [n.op_type for n in else_branch.node] == ["Constant", "Add"]
 
 
 def test_dynamic_batch_size():
@@ -177,7 +172,6 @@ def test_dynamic_axes_preserve_dynamic_dimension():
         )
 
 
-# NOTE: `include_subgraph` makes this test fail
 @skip_in_ci()
 def test_torchvision_fasterrcnn_fpn():
     model = tv.models.detection.fasterrcnn_resnet50_fpn(pretrained=False)

@@ -4331,8 +4331,8 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
           std::optional<std::unordered_map<std::string, std::vector<int64_t>>>
               overwrite_input_shapes,
           std::optional<std::vector<std::string>> unused_output,
-          std::optional<std::vector<std::string>> extra_optimizers)
-           -> py::bytes {
+          std::optional<std::vector<std::string>> extra_optimizers,
+          bool include_subgraph) -> py::bytes {
          // force env initialization to register opset
          InitEnv();
          ONNX_NAMESPACE::ModelProto model;
@@ -4349,7 +4349,8 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
              shape_inference, tensor_size_threshold, target_opset_version,
              rewriter.get(), initializers_as_constants,
              include_inline_functions, mutable_initializer,
-             overwrite_input_shapes, unused_output, extra_optimizers);
+             overwrite_input_shapes, unused_output, extra_optimizers,
+             include_subgraph);
          std::string out;
          result.SerializeToString(&out);
          return py::bytes(out.data(), out.size());
@@ -4360,7 +4361,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
        "rewriter"_a.none(), "initializers_as_constants"_a = true,
        "include_inline_functions"_a = false, "mutable_initializer"_a = true,
        "overwrite_input_shapes"_a.none(), "unused_output"_a.none(),
-       "extra_optimizers"_a.none())
+       "extra_optimizers"_a.none(), "include_subgraph"_a = false)
       .def(
           "simplify_path",
           [](std::shared_ptr<PyModelExecutor> executor,
@@ -4376,15 +4377,17 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                  std::unordered_map<std::string, std::vector<int64_t>>>
                  overwrite_input_shapes,
              std::optional<std::vector<std::string>> unused_output,
-             std::optional<std::vector<std::string>> extra_optimizers) -> bool {
+             std::optional<std::vector<std::string>> extra_optimizers,
+             bool include_subgraph) -> bool {
             // force env initialization to register opset
             InitEnv();
-            SimplifyPath(
-                *executor, in_path, out_path, skip_optimizers, constant_folding,
-                shape_inference, tensor_size_threshold, target_opset_version,
-                rewriter.get(), initializers_as_constants,
-                include_inline_functions, mutable_initializer,
-                overwrite_input_shapes, unused_output, extra_optimizers);
+            SimplifyPath(*executor, in_path, out_path, skip_optimizers,
+                         constant_folding, shape_inference,
+                         tensor_size_threshold, target_opset_version,
+                         rewriter.get(), initializers_as_constants,
+                         include_inline_functions, mutable_initializer,
+                         overwrite_input_shapes, unused_output,
+                         extra_optimizers, include_subgraph);
             return true;
           },
           "executor"_a, "in_path"_a, "out_path"_a, "skip_optimizers"_a.none(),
@@ -4393,7 +4396,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
           "rewriter"_a.none(), "initializers_as_constants"_a = true,
           "include_inline_functions"_a = false, "mutable_initializer"_a = true,
           "overwrite_input_shapes"_a.none(), "unused_output"_a.none(),
-          "extra_optimizers"_a.none())
+          "extra_optimizers"_a.none(), "include_subgraph"_a = false)
       .def("_list_optimizers",
            []() {
              py::list ret;

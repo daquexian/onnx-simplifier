@@ -32,8 +32,8 @@ import onnxsim
 from onnxsim import backend, model_checking
 
 
-def _simplify(model):
-    sim_model, check_ok = onnxsim.simplify(model, check_n=3)
+def _simplify(model, **kwargs):
+    sim_model, check_ok = onnxsim.simplify(model, check_n=3, **kwargs)
     assert check_ok, "simplified model failed onnxsim's equivalence check"
     return sim_model, collections.Counter(n.op_type for n in sim_model.graph.node)
 
@@ -227,7 +227,8 @@ def test_batched_matmul_add_into_gemm():
     # A transformer linear layer applies a 2-D weight to a rank-3 activation and
     # adds a bias (exported bias-first, as HuggingFace does). onnxsim converts
     # the batched MatMul+Add into a Gemm (fuse_matmul_add_bias_into_gemm_batched,
-    # opted in by onnxsim) so runtimes can dispatch tuned GEMM kernels.
+    # opted in by onnxsim) so runtimes can dispatch tuned GEMM kernels. By default
+    # it only does so where a Reshape cancels, which none does here.
     W = np.random.randn(8, 16)
     b = np.random.randn(16)
     model = _model(
@@ -240,7 +241,7 @@ def test_batched_matmul_add_into_gemm():
         """,
         initializer=[_f32(W, "W"), _f32(b, "b")],
     )
-    _, ops = _simplify(model)
+    _, ops = _simplify(model, gemm_fusion_backend="unrestricted")
     assert ops["Gemm"] == 1
     assert ops["MatMul"] == 0
 
