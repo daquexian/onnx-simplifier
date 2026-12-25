@@ -308,6 +308,86 @@ int main() {
     assert(ShapeIs("vm", {"1000"}));
   }
 
+  // === ConvTranspose: exact, also over a symbolic length ===================
+  {
+    ShapeGraph g;
+    g.value_info["x"] = {seq, SymExpr(4), seq, SymExpr(5)};
+    g.value_info["w"] = {SymExpr(4), SymExpr(3), SymExpr(3), SymExpr(2)};
+    SymAttr same;
+    same.name = "auto_pad";
+    same.s = "SAME_UPPER";
+    g.node = {
+        N("ConvTranspose", {"x", "w"}, {"y"},
+          {AInts("strides", {2, 3}), AInts("pads", {1, 0, 1, 1}),
+           AInts("output_padding", {1, 0}), AInt("group", 2)}),
+        N("ConvTranspose", {"x", "w"}, {"sized"},
+          {AInts("output_shape", {9, 9})}),
+        // auto_pad is not modelled, so nothing may be claimed about it.
+        N("ConvTranspose", {"x", "w"}, {"tsame"}, {same}),
+        N("Conv", {"x", "w"}, {"csame"}, {same}),
+    };
+    const auto r = onnxsim::InferSymbolicShapes(g);
+    g_result = &r;
+    assert(ShapeIs("y", {"seq", "6", "2*seq", "13"}));
+    for (const char* name : {"sized", "tsame", "csame"})
+      assert(r.find(name) == r.end());
+  }
+
+  // === An operand that is given but unknown is not an absent one ===========
+  {
+    ShapeGraph g;
+    g.value_info["x"] = {SymExpr(8), SymExpr(1)};
+    g.initializer["zero"] = SymTensor::Vector({SymExpr(0)});
+    g.initializer["four"] = SymTensor::Vector({SymExpr(4)});
+    SymAttr allowzero = AInt("allowzero", 1);
+    g.node = {
+        N("Slice", {"x", "zero", "four"}, {"sliced"}),
+        N("Slice", {"x", "zero", "four", "", ""}, {"defaults"}),
+        N("Slice", {"x", "zero", "four", "?"}, {"axes"}),
+        N("Slice", {"x", "zero", "four", "", "?"}, {"steps"}),
+        N("Squeeze", {"x", "?"}, {"squeezed"}),
+        N("ReduceSum", {"x", "?"}, {"reduced"}),
+        N("Reshape", {"x", "zero"}, {"literal_zero"}, {allowzero}),
+    };
+    const auto r = onnxsim::InferSymbolicShapes(g);
+    g_result = &r;
+    assert(ShapeIs("sliced", {"4", "1"}));
+    assert(ShapeIs("defaults", {"4", "1"}));
+    for (const char* name :
+         {"axes", "steps", "squeezed", "reduced", "literal_zero"})
+      assert(r.find(name) == r.end());
+  }
+
+  // === Shapes and values in one walk =======================================
+  // Each Reshape target is the Shape of a tensor behind another Reshape.
+  {
+    onnxsim::SymGraph g;
+    g.shape["x"] = {SymExpr(1), SymExpr(5), SymExpr(6)};
+    g.shape["known"] = {SymExpr(7)};
+    g.initializer["flat"] = SymTensor::Vector({SymExpr(0), SymExpr(-1)});
+    g.initializer["one"] = SymTensor::Vector({SymExpr(1)});
+    g.initializer["two"] = SymTensor::Vector({SymExpr(2)});
+    g.node = {
+        N("Shape", {"x"}, {"s"}),
+        N("Reshape", {"x", "flat"}, {"f"}),
+        N("Reshape", {"f", "s"}, {"back"}),
+        N("Shape", {"back"}, {"s2"}),
+        N("Gather", {"s2", "one"}, {"c"}),
+        N("Div", {"c", "two"}, {"half"}),  // 5 / 2 truncates
+        N("Slice", {"back", "one", "half", "two"}, {"part"}),
+        N("Shape", {"part"}, {"s3"}),
+        N("Relu", {"unknown"}, {"known"}),
+    };
+    const auto r = onnxsim::EvaluateShapesAndValues(g);
+    g_result = &r.shape;
+    assert(ShapeIs("f", {"1", "30"}));
+    assert(ShapeIs("back", {"1", "5", "6"}));
+    assert(ShapeIs("part", {"1", "5", "1"}));
+    assert(ShapeIs("known", {"7"}));
+    assert(r.value.at("half").data[0].to_int() == 2);
+    assert(r.value.at("s3").data[2].to_int() == 1);
+  }
+
   std::cout << "sym_shape_infer_test: all assertions passed\n";
   return 0;
 }

@@ -23,9 +23,20 @@
 // allowzero=0: it means "copy this dimension from the node's input", i.e.
 // from Y's shape today, which would silently become X's shape after fusion
 // -- and X and Y can disagree at that position (that's the whole reason
-// shape1 exists). So this pass only fires when shape2 either has no such
-// copy-from-input `0` entries (nothing for the fusion to disturb) or the
-// node opts out of that semantic entirely via allowzero=1.
+// shape1 exists). So this pass only fires when the node opts out of that
+// semantic entirely via allowzero=1, or when every entry of shape2 is one that
+// the fusion cannot disturb:
+//   - a constant other than 0;
+//   - at a position where X and Y have the same static size;
+//   - a runtime value that shape1 also has, at a position past X's rank. If it
+//     were 0, `Y = Reshape(X, shape1)` would already fail.
+// The last two are what [N, C, H * W] -> [1, N, C, H, W] -> [N, C, H, W] with a
+// dynamic H and W needs.
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
 #include "onnxoptimizer/pass.h"
 #include "onnxoptimizer/passes/pass_util.h"
 
@@ -53,27 +64,93 @@ struct FuseConsecutiveReshapes final : public PredicateBasedPass {
                     NodeDestroyType& destroy_current) override {
     destroy_current = NodeDestroyType::DestroyZero;
 
-    const bool allowzero =
-        n->hasAttribute(Symbol("allowzero")) && n->i(Symbol("allowzero")) == 1;
-    if (!allowzero) {
-      const Tensor* new_shape_tensor = FetchConstantTensor(n->inputs()[1]);
-      if (!new_shape_tensor || new_shape_tensor->elem_type() !=
-                                   ONNX_NAMESPACE::TensorProto_DataType_INT64) {
-        // Can't rule out a copy-from-input `0` entry -- leave the chain
-        // alone.
-        return false;
-      }
-      const auto new_shape = ParseTensorData<int64_t>(new_shape_tensor);
-      if (std::any_of(new_shape.begin(), new_shape.end(),
-                      [](int64_t d) { return d == 0; })) {
-        return false;
-      }
+    if (!AllowZero(n) && !SameWithoutFirst(n, PrevNode(n, 0))) {
+      return false;
     }
 
     Node* prev = PrevNode(n, 0);
     n->replaceInput(0, prev->input(0));
     if (prev->output()->uses().empty()) {
       prev->destroy();
+    }
+    return true;
+  }
+
+ private:
+  // One entry of a target shape: a constant, or the only element of `value`.
+  struct Entry {
+    std::optional<int64_t> constant;
+    Value* value;
+  };
+
+  static bool AllowZero(Node* n) {
+    return n->hasAttribute(Symbol("allowzero")) &&
+           n->i(Symbol("allowzero")) == 1;
+  }
+
+  static bool AppendEntries(Value* v, std::vector<Entry>& entries) {
+    if (const Tensor* t = FetchConstantTensor(v)) {
+      if (t->elem_type() != ONNX_NAMESPACE::TensorProto_DataType_INT64 ||
+          t->sizes().size() != 1) {
+        return false;
+      }
+      for (int64_t d : ParseTensorData<int64_t>(t)) {
+        entries.push_back({d, nullptr});
+      }
+      return true;
+    }
+    if (v->has_sizes() && v->sizes().size() == 1 && v->sizes()[0].is_int &&
+        v->sizes()[0].dim == 1) {
+      entries.push_back({std::nullopt, v});
+      return true;
+    }
+    // Only a Concat of vectors along their one axis is spelled out.
+    if (!CheckKind(v, kConcat)) {
+      return false;
+    }
+    for (Value* input : v->node()->inputs()) {
+      if (CheckKind(input, kConcat) || !AppendEntries(input, entries)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool SameWithoutFirst(Node* second, Node* first) {
+    std::vector<Entry> target;
+    if (!AppendEntries(second->input(1), target)) {
+      return false;
+    }
+    Value* x = first->input(0);
+    Value* y = first->output();
+    std::vector<Entry> first_target;
+    const bool first_known = !AllowZero(first) && x->has_sizes() &&
+                             AppendEntries(first->input(1), first_target);
+    const auto static_dim = [](Value* v, size_t i) -> std::optional<int64_t> {
+      if (!v->has_sizes() || i >= v->sizes().size() || !v->sizes()[i].is_int ||
+          v->sizes()[i].dim <= 0) {
+        return std::nullopt;
+      }
+      return v->sizes()[i].dim;
+    };
+    for (size_t i = 0; i < target.size(); ++i) {
+      if (target[i].constant && *target[i].constant != 0) {
+        continue;
+      }
+      if (static_dim(x, i) && static_dim(x, i) == static_dim(y, i)) {
+        continue;
+      }
+      if (target[i].constant || !first_known) {
+        return false;
+      }
+      const size_t rank = x->sizes().size();
+      if (first_target.size() <= rank ||
+          std::none_of(first_target.begin() + rank, first_target.end(),
+                       [&](const Entry& e) {
+                         return !e.constant && e.value == target[i].value;
+                       })) {
+        return false;
+      }
     }
     return true;
   }

@@ -181,8 +181,8 @@ std::optional<Shape> Gemm(const Shape& a, const Shape& b, bool trans_a,
 //
 // `pads` is read in the ONNX layout: [begin_0, ..., begin_{n-1}, end_0, ...,
 // end_{n-1}].
-// KNOWN GAP: the `auto_pad` string attribute is not modelled. SAME_UPPER and
-// SAME_LOWER are treated as zero padding, so their output sizes are wrong.
+// The `auto_pad` string attribute is not modelled: a caller must not apply
+// these rules to a node that sets it to anything but NOTSET.
 struct WindowAttrs {
   std::vector<std::int64_t> strides;
   std::vector<std::int64_t> dilations;
@@ -204,6 +204,15 @@ struct WindowAttrs {
 // window over a symbolic length is not a polynomial.
 std::optional<Shape> Conv(const Shape& x, const Shape& w,
                           const WindowAttrs& attrs, FreshDims& fresh);
+
+// ONNX ConvTranspose on [N, C, spatial...] input and [C, M/group, kernel...]
+// weight, without an output_shape attribute: [N, M, out_spatial...], where
+//   out = s * (in - 1) + output_padding + d * (k - 1) + 1 - p_begin - p_end
+// That is a polynomial, so a symbolic `in` stays exact. nullopt if the ranks
+// disagree or the kernel is not concrete.
+std::optional<Shape> ConvTranspose(
+    const Shape& x, const Shape& w, std::int64_t group,
+    const WindowAttrs& attrs, const std::vector<std::int64_t>& output_padding);
 
 // ONNX MaxPool, AveragePool and LpPool: channels are preserved, and the spatial
 // output follows the same formula as Conv. `kernel` is the kernel_shape

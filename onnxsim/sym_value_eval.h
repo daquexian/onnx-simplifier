@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,12 +69,13 @@ struct SymTensor {
 };
 
 // A node attribute, pre-extracted from the ONNX NodeProto into the few forms
-// the handlers read (INT, INTS, TENSOR). Only one field is populated per
-// attribute.
+// the handlers read (INT, INTS, STRING, TENSOR). Only one field is populated
+// per attribute.
 struct SymAttr {
   std::string name;
   std::optional<int64_t> i;   // AttributeProto::INT
   std::vector<int64_t> ints;  // AttributeProto::INTS
+  std::string s;              // AttributeProto::STRING
   std::optional<SymTensor>
       t;  // AttributeProto::TENSOR (Constant / ConstantOfShape)
 };
@@ -116,5 +118,23 @@ struct SymGraph {
 // Reshape rewrite consumes -- a single symbolic entry becomes the Reshape `-1`
 // slot.
 std::map<std::string, SymTensor> EvaluateSymbolicValues(const SymGraph& graph);
+
+// The same walk, one node at a time, for a caller that learns shapes along the
+// way. `graph.shape` is read when a node is visited, so the caller may add to
+// it in between; `graph` must outlive the evaluator.
+class SymValueEvaluator {
+ public:
+  explicit SymValueEvaluator(const SymGraph& graph);
+  ~SymValueEvaluator();
+
+  void Visit(const SymNode& node);
+  // The value of tensor `name`, or nullptr if it is not resolved (yet).
+  const SymTensor* Value(const std::string& name) const;
+  std::map<std::string, SymTensor> Take();
+
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace onnxsim

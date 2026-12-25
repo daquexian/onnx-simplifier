@@ -152,3 +152,19 @@ def test_a_small_result_of_a_large_constant_is_folded():
     assert small.ByteSize() < 10_000
     assert _ops(small) == {"Expand": 1, "Add": 1, "Mul": 2}
     _same_outputs(model, small, {"x": np.array([[3], [4]], np.float32)})
+
+
+def test_index_tables_are_not_stored_with_a_custom_rewriter():
+    model = _slice_assign("shape{i} = Identity(target)")
+    calls = []
+
+    def rewriter(m):
+        calls.append(m.ByteSize())
+        return m
+
+    simplified, _ = onnxsim.simplify(
+        model, custom_rewriter=rewriter, tensor_size_threshold="1MB"
+    )
+    plain, _ = onnxsim.simplify(model, tensor_size_threshold="1MB")
+    assert calls and max(calls) < 20_000
+    assert _ops(simplified) == _ops(plain)

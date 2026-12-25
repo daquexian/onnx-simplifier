@@ -346,6 +346,9 @@ onnxsim::SymNode ToSymNode(const onnx::NodeProto& node) {
       case onnx::AttributeProto::INTS:
         a.ints.assign(attr.ints().begin(), attr.ints().end());
         break;
+      case onnx::AttributeProto::STRING:
+        a.s = attr.s();
+        break;
       case onnx::AttributeProto::TENSOR:
         if (auto t = IntTensorToSymTensor(attr.t())) a.t = std::move(*t);
         break;
@@ -408,7 +411,7 @@ void AddConstantNodeValues(
 // Run M2 (symbolic activation-shape inference) then M1 (symbolic value
 // evaluation) over `model`, returning every shape-data tensor the evaluator
 // could resolve as a SymTensor (its entries possibly still symbolic).
-std::map<std::string, onnxsim::SymTensor> EvaluateModelSymbolicValues(
+onnxsim::ShapesAndValues EvaluateModelSymbolicValues(
     const onnx::ModelProto& model) {
   int64_t fresh = 0;
   std::vector<onnxsim::SymNode> nodes;
@@ -435,16 +438,11 @@ std::map<std::string, onnxsim::SymTensor> EvaluateModelSymbolicValues(
   for (const auto& vi : model.graph().value_info()) seed(vi);
   for (const auto& vi : model.graph().output()) seed(vi);
 
-  onnxsim::ShapeGraph sg;
-  sg.node = nodes;
-  sg.value_info = shapes_seed;
-  sg.initializer = initializers;
-
   onnxsim::SymGraph vg;
   vg.node = std::move(nodes);
   vg.initializer = std::move(initializers);
-  vg.shape = onnxsim::InferSymbolicShapes(sg);
-  return onnxsim::EvaluateSymbolicValues(vg);
+  vg.shape = std::move(shapes_seed);
+  return onnxsim::EvaluateShapesAndValues(std::move(vg));
 }
 
 // --- Graph-native counterparts of the two passes above ----------------------
@@ -535,6 +533,9 @@ onnxsim::SymNode ToSymNode(onnx::Node* node) {
       case onnx::AttributeKind::is:
         a.ints = node->is(attr_name);
         break;
+      case onnx::AttributeKind::s:
+        a.s = node->s(attr_name);
+        break;
       case onnx::AttributeKind::t:
         if (auto t = IntTensorToSymTensor(node->t(attr_name)))
           a.t = std::move(*t);
@@ -548,7 +549,7 @@ onnxsim::SymNode ToSymNode(onnx::Node* node) {
 }
 
 // Graph-native counterpart of EvaluateModelSymbolicValues.
-std::map<std::string, onnxsim::SymTensor> EvaluateGraphSymbolicValues(
+onnxsim::ShapesAndValues EvaluateGraphSymbolicValues(
     onnx::Graph& g, const std::vector<onnx::Node*>& node_ptrs) {
   int64_t fresh = 0;
   std::vector<onnxsim::SymNode> nodes;
@@ -583,16 +584,11 @@ std::map<std::string, onnxsim::SymTensor> EvaluateGraphSymbolicValues(
   }
   for (onnx::Value* v : g.outputs()) seed(v);
 
-  onnxsim::ShapeGraph sg;
-  sg.node = nodes;
-  sg.value_info = shapes_seed;
-  sg.initializer = initializers;
-
   onnxsim::SymGraph vg;
   vg.node = std::move(nodes);
   vg.initializer = std::move(initializers);
-  vg.shape = onnxsim::InferSymbolicShapes(sg);
-  return onnxsim::EvaluateSymbolicValues(vg);
+  vg.shape = std::move(shapes_seed);
+  return onnxsim::EvaluateShapesAndValues(std::move(vg));
 }
 
 // ModelProto-flavoured CollectRankUnsafeDataValues (declared further down,
@@ -922,7 +918,7 @@ void _EvalPartialShape(onnx::ModelProto& model) {
   // did not already cover into the same two rewrite maps, so the shared rewrite
   // loop below handles both uniformly. Correctness stays gated by check_n.
   {
-    const auto sym_values = EvaluateModelSymbolicValues(model);
+    const auto sym_values = EvaluateModelSymbolicValues(model).value;
     // Fully concrete symbolic values fold to a `Constant`, exactly like the
     // ONNX fully-known folder above (same dtype/shape/element-count checks).
     for (const auto& node : model.graph().node()) {
@@ -1291,7 +1287,8 @@ bool _EvalPartialShapeOnGraph(
   // Native symbolic evaluation (issue #532), merged into the same two
   // rewrite maps exactly as _EvalPartialShape does.
   {
-    const auto sym_values = EvaluateGraphSymbolicValues(g, node_ptrs);
+    const auto symbolic = EvaluateGraphSymbolicValues(g, node_ptrs);
+    const auto& sym_values = symbolic.value;
     for (onnx::Node* node : node_ptrs) {
       if (node->outputs().size() != 1) continue;
       onnx::Value* out = node->outputs()[0];
@@ -1315,15 +1312,28 @@ bool _EvalPartialShapeOnGraph(
           elem_type != onnx::TensorProto::INT32) {
         continue;
       }
-      if (!out->has_sizes()) continue;
       std::vector<int64_t> dims;
-      bool dims_known = true;
-      for (const auto& d : out->sizes()) {
-        if (!d.is_int) {
-          dims_known = false;
-          break;
+      bool dims_known = out->has_sizes();
+      if (dims_known) {
+        for (const auto& d : out->sizes()) {
+          dims_known = dims_known && d.is_int;
+          dims.push_back(d.dim);
         }
-        dims.push_back(d.dim);
+      }
+      if (!dims_known) {
+        // ONNX inference may have stopped before this node, at the unknown
+        // shape that this very evaluation resolves.
+        const auto shape = symbolic.shape.find(output);
+        if (shape == symbolic.shape.end()) continue;
+        dims.clear();
+        dims_known = shape->second.empty() == sym_iter->second.scalar;
+        for (const auto& e : shape->second) {
+          if (e.is_symbolic()) {
+            dims_known = false;
+            break;
+          }
+          dims.push_back(e.to_int());
+        }
       }
       if (!dims_known) continue;
       int64_t element_count = 1;

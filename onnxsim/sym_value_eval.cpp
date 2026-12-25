@@ -67,28 +67,26 @@ class Evaluator {
     for (const auto& [name, value] : graph.initializer) values_[name] = value;
   }
 
-  std::map<std::string, SymTensor> Run() {
-    for (const SymNode& node : graph_.node) {
-      // Split is the one op this pass folds that produces more than one
-      // output, so it is dispatched separately from the single-output Eval.
-      if (node.op_type == "Split") {
-        if (auto outs = EvalSplit(node)) {
-          for (std::size_t i = 0; i < node.output.size(); ++i) {
-            if (!node.output[i].empty())
-              values_[node.output[i]] = std::move((*outs)[i]);
-          }
+  void Visit(const SymNode& node) {
+    // Split is the one op this pass folds that produces more than one
+    // output, so it is dispatched separately from the single-output Eval.
+    if (node.op_type == "Split") {
+      if (auto outs = EvalSplit(node)) {
+        for (std::size_t i = 0; i < node.output.size(); ++i) {
+          if (!node.output[i].empty())
+            values_[node.output[i]] = std::move((*outs)[i]);
         }
-        continue;
       }
-      auto value = Eval(node);
-      if (value && node.output.size() == 1 && !node.output[0].empty()) {
-        values_[node.output[0]] = std::move(*value);
-      }
+      return;
     }
-    return values_;
+    auto value = Eval(node);
+    if (value && node.output.size() == 1 && !node.output[0].empty()) {
+      values_[node.output[0]] = std::move(*value);
+    }
   }
 
- private:
+  std::map<std::string, SymTensor> Take() { return std::move(values_); }
+
   // A resolved value for an operand: an initializer, a Constant, or an already
   // evaluated node output. Absent name / empty ("" optional-input sentinel) /
   // unresolved tensor all read as "not available".
@@ -98,6 +96,7 @@ class Evaluator {
     return it == values_.end() ? nullptr : &it->second;
   }
 
+ private:
   // The int list carried by attribute `attr_name`, else by input `input_index`
   // (opset >= 13 moved several of these axis/starts/ends operands to inputs).
   // Requires every element to be concrete.
@@ -340,6 +339,8 @@ class Evaluator {
       return std::nullopt;
     if (axes && !(axes->size() == 1 && ((*axes)[0] == 0 || (*axes)[0] == -1)))
       return std::nullopt;  // rank-1 data, axis 0 only
+    if (!steps && node.input.size() > 4 && !node.input[4].empty())
+      return std::nullopt;  // given, but not known
     const int64_t step = (steps && steps->size() == 1) ? (*steps)[0] : 1;
     if (step == 0) return std::nullopt;
     const int64_t len = data->size();
@@ -517,8 +518,11 @@ class Evaluator {
           if (op == "Add") return x + y;
           if (op == "Sub") return x - y;
           if (op == "Mul") return x * y;
-          // Div: exact integer division only; a symbolic remainder is
-          // undecidable and leaves the value unresolved (never rounds/guesses).
+          // Div truncates, like C++. With a symbol involved only an exact
+          // division is decidable; a remainder leaves the value unresolved
+          // (never rounds/guesses).
+          const auto a = ConcreteInt(x), b = ConcreteInt(y);
+          if (a && b && *b != 0 && *b != -1) return SymExpr(*a / *b);
           return TryExactDivide(x, y);
         });
   }
@@ -591,8 +595,25 @@ class Evaluator {
 
 }  // namespace
 
+class SymValueEvaluator::Impl : public Evaluator {
+  using Evaluator::Evaluator;
+};
+
+SymValueEvaluator::SymValueEvaluator(const SymGraph& graph)
+    : impl_(std::make_unique<Impl>(graph)) {}
+SymValueEvaluator::~SymValueEvaluator() = default;
+void SymValueEvaluator::Visit(const SymNode& node) { impl_->Visit(node); }
+const SymTensor* SymValueEvaluator::Value(const std::string& name) const {
+  return impl_->Value(name);
+}
+std::map<std::string, SymTensor> SymValueEvaluator::Take() {
+  return impl_->Take();
+}
+
 std::map<std::string, SymTensor> EvaluateSymbolicValues(const SymGraph& graph) {
-  return Evaluator(graph).Run();
+  Evaluator evaluator(graph);
+  for (const SymNode& node : graph.node) evaluator.Visit(node);
+  return evaluator.Take();
 }
 
 }  // namespace onnxsim

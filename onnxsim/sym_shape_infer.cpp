@@ -1,5 +1,8 @@
 #include "sym_shape_infer.h"
 
+#include <algorithm>
+#include <functional>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -90,23 +93,32 @@ bool IsBroadcastNary(const std::string& op) {
 // (broadcasting, Reshape's 0/-1, Conv/pool output sizes, ...) live there.
 class ShapeInferer {
  public:
-  explicit ShapeInferer(const ShapeGraph& graph) : graph_(graph) {
-    for (const auto& [name, shape] : graph.value_info) shapes_[name] = shape;
-  }
+  // The value of an integer tensor, or nullptr if it is unknown.
+  using ValueOf = std::function<const SymTensor*(const std::string&)>;
 
-  std::map<std::string, SymShape> Run() {
-    for (const SymNode& node : graph_.node) {
-      std::optional<SymShape> shape;
-      try {
-        shape = Infer(node);
-      } catch (const std::overflow_error&) {
-        // A size that does not fit 64 bits: left unknown.
-      }
-      if (shape && !node.output.empty() && !node.output[0].empty()) {
-        shapes_[node.output[0]] = std::move(*shape);
+  // `shapes` holds the known shapes, and receives the inferred ones.
+  ShapeInferer(std::map<std::string, SymShape>& shapes, ValueOf value_of)
+      : shapes_(shapes), value_of_(std::move(value_of)) {}
+
+  void Visit(const SymNode& node) {
+    if (node.output.empty() || node.output[0].empty()) return;
+    std::optional<SymShape> shape;
+    try {
+      shape = Infer(node);
+    } catch (const std::overflow_error&) {
+      // A size that does not fit 64 bits: left unknown.
+    }
+    if (!shape) return;
+    auto [known, inserted] = shapes_.try_emplace(node.output[0], *shape);
+    if (inserted) return;
+    // A size that was known already is worth more than a symbol for it.
+    if (known->second.size() == shape->size()) {
+      for (std::size_t i = 0; i < shape->size(); ++i) {
+        if ((*shape)[i].is_symbolic() && !known->second[i].is_symbolic())
+          (*shape)[i] = known->second[i];
       }
     }
-    return shapes_;
+    known->second = std::move(*shape);
   }
 
  private:
@@ -131,18 +143,21 @@ class ShapeInferer {
     return fallback;
   }
 
-  // The int list from attribute `attr_name`, else from initializer input
+  static bool HasInput(const SymNode& node, std::size_t index) {
+    return index < node.input.size() && !node.input[index].empty();
+  }
+
+  // The int list from attribute `attr_name`, else from the value of input
   // `input_index` (opset >= 13 moved axes/starts/... to data inputs). Requires
   // every element concrete.
   std::optional<std::vector<int64_t>> IntListOperand(
       const SymNode& node, const std::string& attr_name,
       std::size_t input_index) const {
     if (const SymAttr* a = node.attr(attr_name)) return a->ints;
-    if (input_index < node.input.size()) {
-      auto it = graph_.initializer.find(node.input[input_index]);
-      if (it != graph_.initializer.end()) {
+    if (HasInput(node, input_index)) {
+      if (const SymTensor* value = value_of_(node.input[input_index])) {
         std::vector<int64_t> out;
-        for (const SymExpr& e : it->second.data) {
+        for (const SymExpr& e : value->data) {
           auto c = ConcreteInt(e);
           if (!c) return std::nullopt;
           out.push_back(*c);
@@ -151,6 +166,12 @@ class ShapeInferer {
       }
     }
     return std::nullopt;
+  }
+
+  // auto_pad other than its default. The rules only know explicit pads.
+  static bool HasAutoPad(const SymNode& node) {
+    const SymAttr* a = node.attr("auto_pad");
+    return a && a->s != "NOTSET" && !a->s.empty();
   }
 
   // Conv/pool attributes as plain values. An absent attribute becomes an empty
@@ -171,6 +192,9 @@ class ShapeInferer {
     if (op == "MatMul") return InferMatMul(node);
     if (op == "Gemm") return InferGemm(node);
     if (op == "Conv") return InferConvPool(node, /*is_pool=*/false);
+    if (op == "ConvTranspose") return InferConvTranspose(node);
+    if (op == "Resize") return InferResize(node);
+    if (op == "Shape") return InferShape(node);
     if (op == "MaxPool" || op == "AveragePool" || op == "LpPool")
       return InferConvPool(node, /*is_pool=*/true);
     if (op == "GlobalAveragePool" || op == "GlobalMaxPool" ||
@@ -238,7 +262,7 @@ class ShapeInferer {
 
   // Conv (kernel from the weight) and pooling (kernel from kernel_shape).
   std::optional<SymShape> InferConvPool(const SymNode& node, bool is_pool) {
-    if (node.input.empty()) return std::nullopt;
+    if (node.input.empty() || HasAutoPad(node)) return std::nullopt;
     auto x = Operand(node.input[0]);
     if (!x) return std::nullopt;
     const shaping::WindowAttrs attrs = WindowAttrsOf(node);
@@ -251,6 +275,40 @@ class ShapeInferer {
     const SymAttr* k = node.attr("kernel_shape");
     if (!k) return std::nullopt;
     return shaping::Pool(*x, k->ints, attrs, fresh_);
+  }
+
+  std::optional<SymShape> InferConvTranspose(const SymNode& node) {
+    if (node.input.size() < 2 || HasAutoPad(node) || node.attr("output_shape"))
+      return std::nullopt;
+    auto x = Operand(node.input[0]);
+    auto w = Operand(node.input[1]);
+    if (!x || !w) return std::nullopt;
+    std::vector<int64_t> output_padding;
+    if (const SymAttr* p = node.attr("output_padding"))
+      output_padding = p->ints;
+    return shaping::ConvTranspose(*x, *w, IntAttr(node, "group", 1).value(),
+                                  WindowAttrsOf(node), output_padding);
+  }
+
+  // Only a Resize to explicit sizes for all axes. Its scales are floats, which
+  // have no SymTensor.
+  std::optional<SymShape> InferResize(const SymNode& node) {
+    const SymAttr* policy = node.attr("keep_aspect_ratio_policy");
+    if (!HasInput(node, 3) || node.attr("axes") ||
+        (policy && policy->s != "stretch"))
+      return std::nullopt;
+    const SymTensor* sizes = value_of_(node.input[3]);
+    if (!sizes || !sizes->is_vector()) return std::nullopt;
+    return sizes->data;
+  }
+
+  // A vector with an element per dimension, less what start/end leave out.
+  std::optional<SymShape> InferShape(const SymNode& node) {
+    if (node.input.empty() || node.attr("start") || node.attr("end"))
+      return std::nullopt;
+    const SymShape* x = Shape(node.input[0]);
+    if (!x) return std::nullopt;
+    return SymShape{SymExpr(static_cast<int64_t>(x->size()))};
   }
 
   std::optional<SymShape> InferGlobalPool(const SymNode& node) {
@@ -290,6 +348,10 @@ class ShapeInferer {
     if (node.input.size() < 2) return std::nullopt;
     auto target = IntListOperand(node, "shape", 1);
     if (!target) return std::nullopt;
+    // The rule reads a 0 as a copy of the input's dimension.
+    if (IntAttr(node, "allowzero", 0).value() != 0 &&
+        std::find(target->begin(), target->end(), 0) != target->end())
+      return std::nullopt;
     // The input shape may be unknown; the rule then makes fresh symbols.
     return shaping::Reshape(Operand(node.input[0]), *target, fresh_);
   }
@@ -298,7 +360,9 @@ class ShapeInferer {
     if (node.input.empty()) return std::nullopt;
     auto x = Operand(node.input[0]);
     if (!x) return std::nullopt;
-    return shaping::Squeeze(*x, IntListOperand(node, "axes", 1));
+    auto axes = IntListOperand(node, "axes", 1);
+    if (!axes && HasInput(node, 1)) return std::nullopt;
+    return shaping::Squeeze(*x, axes);
   }
 
   std::optional<SymShape> InferUnsqueeze(const SymNode& node) {
@@ -334,6 +398,9 @@ class ShapeInferer {
     auto axes = IntListOperand(node, "axes", 3);
     auto steps = IntListOperand(node, "steps", 4);
     if (!starts || !ends) return std::nullopt;
+    // Present but unknown is not the same as absent, which has a default.
+    if ((!axes && HasInput(node, 3)) || (!steps && HasInput(node, 4)))
+      return std::nullopt;
     return shaping::Slice(*x, *starts, *ends, axes, steps, fresh_);
   }
 
@@ -343,20 +410,38 @@ class ShapeInferer {
     if (!x) return std::nullopt;
     const bool keepdims = IntAttr(node, "keepdims", 1).value() != 0;
     auto axes = IntListOperand(node, "axes", 1);
+    if (!axes && HasInput(node, 1)) return std::nullopt;
     const bool noop_empty =
         IntAttr(node, "noop_with_empty_axes", 0).value() != 0;
     return shaping::Reduce(*x, keepdims, axes, noop_empty);
   }
 
-  const ShapeGraph& graph_;
-  std::map<std::string, SymShape> shapes_;
+  std::map<std::string, SymShape>& shapes_;
+  ValueOf value_of_;
   shaping::FreshDims fresh_;
 };
 
 }  // namespace
 
 std::map<std::string, SymShape> InferSymbolicShapes(const ShapeGraph& graph) {
-  return ShapeInferer(graph).Run();
+  std::map<std::string, SymShape> shapes = graph.value_info;
+  ShapeInferer inferer(shapes, [&](const std::string& name) {
+    auto it = graph.initializer.find(name);
+    return it == graph.initializer.end() ? nullptr : &it->second;
+  });
+  for (const SymNode& node : graph.node) inferer.Visit(node);
+  return shapes;
+}
+
+ShapesAndValues EvaluateShapesAndValues(SymGraph graph) {
+  SymValueEvaluator values(graph);
+  ShapeInferer shapes(
+      graph.shape, [&](const std::string& name) { return values.Value(name); });
+  for (const SymNode& node : graph.node) {
+    shapes.Visit(node);
+    values.Visit(node);
+  }
+  return {std::move(graph.shape), values.Take()};
 }
 
 }  // namespace onnxsim

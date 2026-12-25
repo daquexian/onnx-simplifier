@@ -58,4 +58,18 @@ struct ShapeGraph {
 // `Shape()` on it in M1 then stays unevaluated rather than guessing.
 std::map<std::string, SymShape> InferSymbolicShapes(const ShapeGraph& graph);
 
+// InferSymbolicShapes and EvaluateSymbolicValues in a single walk, each using
+// what the other found so far. `graph.shape` holds the known shapes, as
+// ShapeGraph::value_info does.
+//
+// Two separate walks stop at the first Reshape(x, Shape(y)) or Slice up to
+// Div(Shape(y)[1], 2): the target is a value that needs a shape, and the shape
+// after it needs that value. A recurrent model unrolled over 49 steps has
+// hundreds of those in a row, and would take as many calls to resolve.
+struct ShapesAndValues {
+  std::map<std::string, SymShape> shape;
+  std::map<std::string, SymTensor> value;
+};
+ShapesAndValues EvaluateShapesAndValues(SymGraph graph);
+
 }  // namespace onnxsim

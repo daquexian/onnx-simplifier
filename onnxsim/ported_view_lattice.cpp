@@ -106,6 +106,9 @@ SymNode ToSymNode(const onnx::NodeProto& node) {
       case onnx::AttributeProto::INTS:
         a.ints.assign(attr.ints().begin(), attr.ints().end());
         break;
+      case onnx::AttributeProto::STRING:
+        a.s = attr.s();
+        break;
       case onnx::AttributeProto::TENSOR:
         if (auto t = IntTensorToSymTensor(attr.t())) a.t = std::move(*t);
         break;
