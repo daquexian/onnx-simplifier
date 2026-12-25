@@ -11,6 +11,7 @@ import pytest
 from onnx import parser
 
 import onnxsim
+from onnxsim import certify
 
 
 def _reversed_nodes(body):
@@ -70,6 +71,15 @@ def test_values_read_by_a_subgraph_come_first():
     )
     for c in (True, False):
         _check(model, {"x": np.array([1, -2], np.float32), "c": np.array(c)})
+
+
+def test_certify_sorts_the_nodes():
+    pytest.importorskip("z3")
+    model = _reversed_nodes(
+        "g (float[2] x) => (float[2] y) { a = Relu(x) b = Identity(a) y = Neg(b) }"
+    )
+    simplified, _ = onnxsim.simplify(model)
+    assert certify.certify(model, simplified).ok
 
 
 def test_a_cycle_is_still_an_error():
