@@ -145,6 +145,9 @@ void leanrt_register_ops(lrt_word fn_id, const char *ops);
  * the process: the call returns NULL and leanrt_last_panic gives the message.
  * leanrt_lib_arg is the extern the entry wrapper (fun 0) reads its argument through. */
 char *leanrt_call_string(const char *in, size_t n, size_t *out_len);
+/* The same on the caller's stack, without starting a thread: for many small requests whose recursion is known to be
+ * shallow. There is no 512 MiB stack behind it. */
+char *leanrt_call_string_here(const char *in, size_t n, size_t *out_len);
 void leanrt_free_string(char *s);
 const char *leanrt_last_panic(void);
 void leanrt_lib_arg(LO *dst, LO *argv);
@@ -240,6 +243,8 @@ void leanrt_io_eprintln(LO *dst, LO *argv);
 void leanrt_io_read_file(LO *dst, LO *argv);
 void leanrt_io_write_file(LO *dst, LO *argv);
 void leanrt_list_append(LO *dst, LO *argv);
+void leanrt_list_get_bang(LO *dst, LO *argv);
+void leanrt_list_get_opt(LO *dst, LO *argv);
 void leanrt_list_reverse(LO *dst, LO *argv);
 void leanrt_name_eq(LO *dst, LO *argv);
 void leanrt_name_prefix(LO *dst, LO *argv);

@@ -1,7 +1,8 @@
 /* Lean LCNF Path B runtime: owns Lean value semantics (see leanrt.h).
  * A value is one word: a scalar (odd) holds a 63-bit Nat, Bool or Unit; an even pointer is a heap object
- * with a {rc, kind} header. Anything wider than 63 bits goes through GMP when available (LEANRT_HAVE_GMP,
- * like BIGNUM=gmp in docs/notes/astro.md), else wraps (BIGNUM=wrap). */
+ * with a {rc, kind} header. Anything wider than 63 bits, and any negative Int, is on the heap: a number of
+ * GMP when it is available (LEANRT_HAVE_GMP, like BIGNUM=gmp in docs/notes/astro.md), else of the small stand-in below.
+ * Either way the arithmetic is exact. */
 #define _POSIX_C_SOURCE 200809L
 /* Portability. Built with -DLEANRT_PORTABLE the runtime uses standard C only, plus threads unless
  * -DLEANRT_NO_THREADS is given too: no tier, no dlopen, no fork. That is the build for macOS, Windows and WebAssembly
@@ -10,6 +11,7 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,386 @@
 
 #ifdef LEANRT_HAVE_GMP
 #include <gmp.h>
+#else
+/* Without GMP: the part of its mpz interface that is used here, on limbs of 32 bits, least first, with no zero limb at
+ * the top. Four limbs live in the number itself. The schoolbook methods are quadratic; numbers of a few hundred digits
+ * are what they are for. A number that is initialized stays where it is in memory. */
+#define MPZ_INLINE_LIMBS 4
+typedef struct {
+  int32_t sign; /* -1, 0 or 1 */
+  uint32_t n, cap;
+  uint32_t *heap; /* NULL while the limbs fit `own` */
+  uint32_t own[MPZ_INLINE_LIMBS];
+} __mpz_struct;
+typedef __mpz_struct mpz_t[1];
+
+static uint32_t *mpz_limbs(__mpz_struct *z) { return z->heap ? z->heap : z->own; }
+static const uint32_t *mpz_digits(const __mpz_struct *z) { return z->heap ? z->heap : z->own; }
+
+static uint32_t *mpz_alloc(size_t n) {
+  uint32_t *p = n > (size_t)UINT32_MAX / 2 ? NULL : malloc((n ? n : 1) * sizeof *p);
+  if (!p) leanrt_panic("out of memory");
+  return p;
+}
+
+static void mpz_init(mpz_t z) {
+  z->sign = 0;
+  z->n = 0;
+  z->cap = MPZ_INLINE_LIMBS;
+  z->heap = NULL;
+}
+static void mpz_clear(mpz_t z) { free(z->heap); }
+
+/* Gives z the magnitude d[0..n), which z does not hold already. */
+static void mpz_store(__mpz_struct *z, const uint32_t *d, size_t n, int sign) {
+  while (n > 0 && d[n - 1] == 0) n--;
+  if (n > z->cap) {
+    uint32_t *p = mpz_alloc(n);
+    free(z->heap);
+    z->heap = p;
+    z->cap = (uint32_t)n;
+  }
+  if (n) memmove(mpz_limbs(z), d, n * sizeof *d);
+  z->n = (uint32_t)n;
+  z->sign = n ? sign : 0;
+}
+
+static void mpz_set(mpz_t r, const mpz_t a) {
+  if (r != a) mpz_store(r, mpz_digits(a), a->n, a->sign);
+}
+static void mpz_set_u64(mpz_t z, uint64_t v, int sign) {
+  uint32_t d[2] = { (uint32_t)v, (uint32_t)(v >> 32) };
+  mpz_store(z, d, 2, sign);
+}
+static void mpz_set_ui(mpz_t z, uint64_t v) { mpz_set_u64(z, v, 1); }
+static void mpz_set_si(mpz_t z, int64_t v) { mpz_set_u64(z, v < 0 ? 0 - (uint64_t)v : (uint64_t)v, v < 0 ? -1 : 1); }
+static void mpz_init_set(mpz_t z, const mpz_t a) {
+  mpz_init(z);
+  mpz_set(z, a);
+}
+
+static int mpz_sgn(const mpz_t a) { return a->sign; }
+static int mpz_fits_ulong_p(const mpz_t a) { return a->sign >= 0 && a->n <= 2; }
+/* The low 64 bits of the magnitude. */
+static uint64_t mpz_get_ui(const mpz_t a) {
+  const uint32_t *d = mpz_digits(a);
+  return (a->n > 0 ? d[0] : 0) | (a->n > 1 ? (uint64_t)d[1] << 32 : 0);
+}
+static int mpz_fits_slong_p(const mpz_t a) {
+  return a->n <= 2 && mpz_get_ui(a) <= (uint64_t)INT64_MAX + (a->sign < 0);
+}
+static int64_t mpz_get_si(const mpz_t a) {
+  uint64_t v = mpz_get_ui(a);
+  return a->sign >= 0 ? (int64_t)v : v ? -(int64_t)(v - 1) - 1 : 0;
+}
+
+static int mag_cmp(const uint32_t *a, size_t an, const uint32_t *b, size_t bn) {
+  if (an != bn) return an < bn ? -1 : 1;
+  while (an-- > 0)
+    if (a[an] != b[an]) return a[an] < b[an] ? -1 : 1;
+  return 0;
+}
+static int mpz_cmp(const mpz_t a, const mpz_t b) {
+  if (a->sign != b->sign) return a->sign < b->sign ? -1 : 1;
+  int c = mag_cmp(mpz_digits(a), a->n, mpz_digits(b), b->n);
+  return a->sign < 0 ? -c : c;
+}
+static void mpz_abs(mpz_t r, const mpz_t a) {
+  mpz_set(r, a);
+  if (r->sign < 0) r->sign = 1;
+}
+
+/* Room for n limbs: on the stack while they are few. */
+#define MPZ_TEMP_LIMBS 16
+#define MPZ_TEMP(name, count) \
+  uint32_t name##_own[MPZ_TEMP_LIMBS] = {0}; \
+  uint32_t *name = (count) <= MPZ_TEMP_LIMBS ? name##_own : mpz_alloc(count)
+#define MPZ_DONE(name) do { if (name != name##_own) free(name); } while (0)
+
+static void mpz_add_signed(__mpz_struct *r, const __mpz_struct *a, const __mpz_struct *b, int bsign) {
+  const uint32_t *x = mpz_digits(a), *y = mpz_digits(b);
+  size_t xn = a->n, yn = b->n;
+  int sign = a->sign;
+  if (bsign == 0) { mpz_set(r, a); return; }
+  int c = mag_cmp(x, xn, y, yn);
+  if (c < 0) {
+    const uint32_t *t = x; x = y; y = t;
+    size_t tn = xn; xn = yn; yn = tn;
+    sign = bsign;
+  }
+  MPZ_TEMP(t, xn + 1);
+  if (a->sign == 0 || a->sign == bsign) {
+    uint64_t carry = 0;
+    for (size_t i = 0; i < xn; i++) {
+      carry += (uint64_t)x[i] + (i < yn ? y[i] : 0);
+      t[i] = (uint32_t)carry;
+      carry >>= 32;
+    }
+    t[xn] = (uint32_t)carry;
+  } else {
+    uint64_t borrow = 0;
+    for (size_t i = 0; i < xn; i++) {
+      uint64_t d = (uint64_t)x[i] - (i < yn ? y[i] : 0) - borrow;
+      t[i] = (uint32_t)d;
+      borrow = d >> 63;
+    }
+    t[xn] = 0;
+  }
+  mpz_store(r, t, xn + 1, sign);
+  MPZ_DONE(t);
+}
+static void mpz_add(mpz_t r, const mpz_t a, const mpz_t b) { mpz_add_signed(r, a, b, b->sign); }
+static void mpz_sub(mpz_t r, const mpz_t a, const mpz_t b) { mpz_add_signed(r, a, b, -b->sign); }
+static void mpz_add_si(mpz_t r, const mpz_t a, int64_t v) {
+  mpz_t t;
+  mpz_init(t);
+  mpz_set_si(t, v);
+  mpz_add(r, a, t);
+  mpz_clear(t);
+}
+static void mpz_add_ui(mpz_t r, const mpz_t a, uint32_t v) { mpz_add_si(r, a, (int64_t)v); }
+static void mpz_sub_ui(mpz_t r, const mpz_t a, uint32_t v) { mpz_add_si(r, a, -(int64_t)v); }
+
+static void mpz_mul(mpz_t r, const mpz_t a, const mpz_t b) {
+  const uint32_t *x = mpz_digits(a), *y = mpz_digits(b);
+  size_t xn = a->n, yn = b->n;
+  int sign = a->sign * b->sign;
+  MPZ_TEMP(t, xn + yn);
+  memset(t, 0, (xn + yn) * sizeof *t);
+  for (size_t i = 0; i < xn; i++) {
+    uint64_t carry = 0;
+    for (size_t j = 0; j < yn; j++) {
+      carry += (uint64_t)x[i] * y[j] + t[i + j];
+      t[i + j] = (uint32_t)carry;
+      carry >>= 32;
+    }
+    t[i + yn] = (uint32_t)carry;
+  }
+  mpz_store(r, t, xn + yn, sign);
+  MPZ_DONE(t);
+}
+
+/* Division that rounds toward zero (Knuth's algorithm D). The divisor is not zero. */
+static void mpz_tdiv_qr(mpz_t q, mpz_t r, const mpz_t a, const mpz_t b) {
+  size_t an = a->n, bn = b->n;
+  int qsign = a->sign * b->sign, rsign = a->sign;
+  if (bn == 0) leanrt_panic("division by zero");
+  if (mag_cmp(mpz_digits(a), an, mpz_digits(b), bn) < 0) {
+    mpz_set(r, a);
+    mpz_set_ui(q, 0);
+    return;
+  }
+  MPZ_TEMP(u, an + 1);
+  MPZ_TEMP(v, bn);
+  MPZ_TEMP(w, an - bn + 1);
+  int shift = __builtin_clz(mpz_digits(b)[bn - 1]);
+  uint64_t carry = 0;
+  for (size_t i = 0; i < bn; i++) {
+    carry |= (uint64_t)mpz_digits(b)[i] << shift;
+    v[i] = (uint32_t)carry;
+    carry >>= 32;
+  }
+  carry = 0;
+  for (size_t i = 0; i < an; i++) {
+    carry |= (uint64_t)mpz_digits(a)[i] << shift;
+    u[i] = (uint32_t)carry;
+    carry >>= 32;
+  }
+  u[an] = (uint32_t)carry;
+  for (size_t j = an - bn + 1; j-- > 0;) {
+    uint64_t top = (uint64_t)u[j + bn] << 32 | u[j + bn - 1];
+    uint64_t guess = top / v[bn - 1], rest = top % v[bn - 1];
+    while (guess >> 32 || (bn > 1 && guess * v[bn - 2] > (rest << 32 | u[j + bn - 2]))) {
+      guess--;
+      rest += v[bn - 1];
+      if (rest >> 32) break;
+    }
+    uint64_t borrow = 0;
+    carry = 0;
+    for (size_t i = 0; i < bn; i++) {
+      carry += guess * v[i];
+      uint64_t d = (uint64_t)u[i + j] - (uint32_t)carry - borrow;
+      u[i + j] = (uint32_t)d;
+      borrow = d >> 63;
+      carry >>= 32;
+    }
+    uint64_t d = (uint64_t)u[j + bn] - carry - borrow;
+    u[j + bn] = (uint32_t)d;
+    if (d >> 63) { /* one too many */
+      guess--;
+      carry = 0;
+      for (size_t i = 0; i < bn; i++) {
+        carry += (uint64_t)u[i + j] + v[i];
+        u[i + j] = (uint32_t)carry;
+        carry >>= 32;
+      }
+      u[j + bn] += (uint32_t)carry;
+    }
+    w[j] = (uint32_t)guess;
+  }
+  for (size_t i = 0; i < bn; i++) /* undo the shift; u[bn] is 0 */
+    u[i] = (uint32_t)(((uint64_t)u[i + 1] << 32 | u[i]) >> shift);
+  mpz_store(q, w, an - bn + 1, qsign);
+  mpz_store(r, u, bn, rsign);
+  MPZ_DONE(u);
+  MPZ_DONE(v);
+  MPZ_DONE(w);
+}
+static void mpz_tdiv_q(mpz_t q, const mpz_t a, const mpz_t b) {
+  mpz_t r;
+  mpz_init(r);
+  mpz_tdiv_qr(q, r, a, b);
+  mpz_clear(r);
+}
+static void mpz_tdiv_r(mpz_t r, const mpz_t a, const mpz_t b) {
+  mpz_t q;
+  mpz_init(q);
+  mpz_tdiv_qr(q, r, a, b);
+  mpz_clear(q);
+}
+
+static void mpz_mul_2exp(mpz_t r, const mpz_t a, uint64_t s) {
+  size_t an = a->n, up = (size_t)(s / 32);
+  int bits = (int)(s % 32), sign = a->sign;
+  if (sign == 0) { mpz_set_ui(r, 0); return; }
+  if (s / 32 > UINT32_MAX / 4) leanrt_panic("out of memory");
+  MPZ_TEMP(t, an + up + 1);
+  memset(t, 0, up * sizeof *t);
+  uint64_t carry = 0;
+  for (size_t i = 0; i < an; i++) {
+    carry |= (uint64_t)mpz_digits(a)[i] << bits;
+    t[up + i] = (uint32_t)carry;
+    carry >>= 32;
+  }
+  t[up + an] = (uint32_t)carry;
+  mpz_store(r, t, an + up + 1, sign);
+  MPZ_DONE(t);
+}
+/* Used on numbers that are not negative. */
+static void mpz_fdiv_q_2exp(mpz_t r, const mpz_t a, uint64_t s) {
+  size_t an = a->n;
+  if (s / 32 >= an) { mpz_set_ui(r, 0); return; }
+  size_t down = (size_t)(s / 32), n = an - down;
+  int bits = (int)(s % 32), sign = a->sign;
+  MPZ_TEMP(t, n);
+  for (size_t i = 0; i < n; i++) {
+    uint64_t two = mpz_digits(a)[down + i] | (down + i + 1 < an ? (uint64_t)mpz_digits(a)[down + i + 1] << 32 : 0);
+    t[i] = (uint32_t)(two >> bits);
+  }
+  mpz_store(r, t, n, sign);
+  MPZ_DONE(t);
+}
+
+/* Bit by bit, on numbers that are not negative. */
+static void mpz_bitwise(__mpz_struct *r, const __mpz_struct *a, const __mpz_struct *b, char op) {
+  size_t n = a->n > b->n ? a->n : b->n;
+  MPZ_TEMP(t, n);
+  for (size_t i = 0; i < n; i++) {
+    uint32_t x = i < a->n ? mpz_digits(a)[i] : 0, y = i < b->n ? mpz_digits(b)[i] : 0;
+    t[i] = op == '&' ? x & y : op == '|' ? x | y : x ^ y;
+  }
+  mpz_store(r, t, n, 1);
+  MPZ_DONE(t);
+}
+static void mpz_and(mpz_t r, const mpz_t a, const mpz_t b) { mpz_bitwise(r, a, b, '&'); }
+static void mpz_ior(mpz_t r, const mpz_t a, const mpz_t b) { mpz_bitwise(r, a, b, '|'); }
+static void mpz_xor(mpz_t r, const mpz_t a, const mpz_t b) { mpz_bitwise(r, a, b, '^'); }
+
+static void mpz_gcd(mpz_t g, const mpz_t a, const mpz_t b) {
+  mpz_t x, y, t;
+  mpz_init(x);
+  mpz_init(y);
+  mpz_init(t);
+  mpz_abs(x, a);
+  mpz_abs(y, b);
+  while (mpz_sgn(y)) {
+    mpz_tdiv_r(t, x, y);
+    mpz_set(x, y);
+    mpz_set(y, t);
+  }
+  mpz_set(g, x);
+  mpz_clear(x);
+  mpz_clear(y);
+  mpz_clear(t);
+}
+
+static void mpz_pow_ui(mpz_t r, const mpz_t a, uint64_t e) {
+  mpz_t base, p;
+  mpz_init_set(base, a);
+  mpz_init(p);
+  mpz_set_ui(p, 1);
+  while (e) {
+    if (e & 1) mpz_mul(p, p, base);
+    e >>= 1;
+    if (e) mpz_mul(base, base, base);
+  }
+  mpz_set(r, p);
+  mpz_clear(base);
+  mpz_clear(p);
+}
+
+/* Decimal digits; `text` holds nothing but them, `base` is 10. */
+static void mpz_init_set_str(mpz_t z, const char *text, int base) {
+  size_t len = strlen(text), n = 0;
+  MPZ_TEMP(t, len / 9 + 2);
+  (void)base;
+  for (size_t i = 0; i < len;) {
+    uint32_t scale = 1, chunk = 0;
+    for (int k = 0; k < 9 && i < len; k++, i++) {
+      scale *= 10;
+      chunk = chunk * 10 + (uint32_t)(text[i] - '0');
+    }
+    uint64_t carry = chunk;
+    for (size_t j = 0; j < n; j++) {
+      carry += (uint64_t)t[j] * scale;
+      t[j] = (uint32_t)carry;
+      carry >>= 32;
+    }
+    if (carry) t[n++] = (uint32_t)carry;
+  }
+  mpz_init(z);
+  mpz_store(z, t, n, 1);
+  MPZ_DONE(t);
+}
+/* The digits in memory of their own; `out` is NULL and `base` 10. */
+static char *mpz_get_str(char *out, int base, const __mpz_struct *z) {
+  size_t n = z->n, end = n * 10 + 12, p = end;
+  MPZ_TEMP(t, n);
+  (void)base;
+  out = calloc(end, 1);
+  if (!out) leanrt_panic("out of memory");
+  if (n) memcpy(t, mpz_digits(z), n * sizeof *t);
+  out[--p] = '\0';
+  do { /* nine digits at a time, then without the zeros in front */
+    uint64_t rest = 0;
+    for (size_t i = n; i-- > 0;) {
+      rest = rest << 32 | t[i];
+      t[i] = (uint32_t)(rest / 1000000000);
+      rest %= 1000000000;
+    }
+    while (n > 0 && t[n - 1] == 0) n--;
+    for (int k = 0; k < 9; k++, rest /= 10) out[--p] = (char)('0' + rest % 10);
+  } while (n > 0);
+  while (out[p] == '0' && out[p + 1]) p++;
+  if (z->sign < 0) out[--p] = '-';
+  memmove(out, out + p, end - p);
+  MPZ_DONE(t);
+  return out;
+}
+static size_t mpz_sizeinbase(const mpz_t a, int base) {
+  (void)base; /* 2 */
+  return a->n ? (size_t)a->n * 32 - (size_t)__builtin_clz(mpz_digits(a)[a->n - 1]) : 1;
+}
+
+/* mpz_inits and mpz_clears of GMP take a list that ends in NULL. */
+static void mpz_list(void (*f)(mpz_t), __mpz_struct *first, ...) {
+  va_list rest;
+  va_start(rest, first);
+  for (__mpz_struct *z = first; z; z = va_arg(rest, __mpz_struct *)) f(z);
+  va_end(rest);
+}
+#define mpz_inits(...) mpz_list(mpz_init, __VA_ARGS__)
+#define mpz_clears(...) mpz_list(mpz_clear, __VA_ARGS__)
 #endif
 
 /* Heap layouts: every object starts with {rc, kind}, so a pointer value can be counted without a type. */
@@ -93,17 +475,10 @@ typedef struct Arr {
 } Arr;
 
 /* Bignums carry their rc in the header before the mpz. */
-#ifdef LEANRT_HAVE_GMP
 typedef struct BigNum {
   Hdr h;
   mpz_t v;
 } BigNum;
-#else
-typedef struct BigNum {
-  Hdr h;
-  int64_t i64; /* an Int below zero (no GMP): see the Int section below */
-} BigNum;
-#endif
 
 typedef struct Flt {
   Hdr h;
@@ -390,13 +765,9 @@ tail_free:;
       goto tail_free;
     }
   } else if (h->kind == LEANRT_BIGNUM) {
-#ifdef LEANRT_HAVE_GMP
     BigNum *b = (BigNum *)h;
     mpz_clear(b->v);
     free(b);
-#else
-    free(h);
-#endif
   } else if (h->kind == LEANRT_ARRAY) {
     Arr *a = (Arr *)h;
     for (lrt_word i = 0; i < a->size; i++) {
@@ -516,15 +887,11 @@ void leanrt_usize_repr(LO *dst, LO *argv) {
     *dst = new_str(buf, n, "", 0);
     return;
   }
-#ifdef LEANRT_HAVE_GMP
   const void *z = leanrt_bignum_mpz(&a);
   if (!z) leanrt_panic("USize.repr of a non-Nat value");
   char *digits = mpz_get_str(NULL, 10, (const __mpz_struct *)z);
   *dst = new_str(digits, (lrt_word)strlen(digits), "", 0);
   free(digits);
-#else
-  leanrt_panic("USize.repr of a bignum: needs a GMP build (LEANRT_HAVE_GMP)");
-#endif
 }
 
 static int small_nat(const LO *o, int64_t *v);
@@ -945,6 +1312,37 @@ void leanrt_array_tolist(LO *dst, LO *argv) {
   *dst = cur;
 }
 
+/* The element of a list at an index, borrowed; 0 when there is none. */
+static LO list_at(LO xs, LO idx) {
+  lrt_word i = arr_index(idx);
+  if (i < 0) return 0;
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *c = (Ctor *)(uintptr_t)xs;
+    if (c->h.tag != 1 || c->h.nfields != 2) break;
+    if (i-- == 0) return c->fields[0];
+    xs = c->fields[1];
+  }
+  return 0;
+}
+
+/* `xs[i]?` and `xs[i]!` of a List: (list, index) and (list, index, default). Borrowed arguments, like the other list
+ * helpers. */
+void leanrt_list_get_opt(LO *dst, LO *argv) {
+  LO e = list_at(argv[0], argv[1]);
+  if (e) leanrt_ctor1(dst, 1, &e);
+  else *dst = LEANRT_BOX(0);
+}
+
+void leanrt_list_get_bang(LO *dst, LO *argv) {
+  LO e = list_at(argv[0], argv[1]);
+  if (!e) {
+    fprintf(stderr, "Error: index out of bounds\n");
+    e = argv[2];
+  }
+  leanrt_inc(&e);
+  *dst = e;
+}
+
 void leanrt_list_append(LO *dst, LO *argv) {
   LO xs = argv[0], ys = argv[1];
   leanrt_inc(&ys);
@@ -1008,18 +1406,12 @@ void leanrt_print_value(LO v) {
     case LEANRT_FLOAT:
       printf("%g", ((const Flt *)(uintptr_t)v)->v);
       break;
-    case LEANRT_BIGNUM:
-#ifdef LEANRT_HAVE_GMP
-    {
-      const void *z = leanrt_bignum_mpz(&v);
-      if (z) mpz_out_str(stdout, 10, (const __mpz_struct *)z);
-      else printf("<bad bignum>");
-    }
-#else
-      /* Without GMP the only bignums are negative Ints (the Int section below), held in i64. */
-      printf("%lld", (long long)((const BigNum *)(uintptr_t)v)->i64);
-#endif
+    case LEANRT_BIGNUM: {
+      char *digits = mpz_get_str(NULL, 10, ((const BigNum *)(uintptr_t)v)->v);
+      fputs(digits, stdout);
+      free(digits);
       break;
+    }
     case LEANRT_ARRAY: {
       Arr *a = (Arr *)(uintptr_t)v;
       printf("#[");
@@ -1888,7 +2280,6 @@ static void set_small(LO *dst, int64_t v) { *dst = LEANRT_BOX(v); }
 
 static int __attribute__((unused)) is_bignum(const LO *o) { return is_kind(*o, LEANRT_BIGNUM); }
 
-#ifdef LEANRT_HAVE_GMP
 /* Bignum payload: a BigNum (rc + mpz) freed by leanrt_dec at zero. */
 static void to_mpz(mpz_t r, const LO *o) {
   if (is_bignum(o)) {
@@ -1916,10 +2307,8 @@ const void *leanrt_bignum_mpz(const LO *o) {
   return ((const BigNum *)(uintptr_t)*o)->v;
 }
 
-#endif
 
-/* String.toNat? and String.toInt? do not need GMP for a number that fits a small value; without GMP a larger
-   one reads as none. */
+/* String.toNat? and String.toInt?: a number that fits a small value is read without a bignum. */
 void leanrt_string_tonat(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toNat? of a non-String value");
   const char *p = str_chars(argv[0]);
@@ -1940,7 +2329,6 @@ void leanrt_string_tonat(LO *dst, LO *argv) {
     leanrt_ctor1(dst, 1, &nv);
     return;
   }
-#ifdef LEANRT_HAVE_GMP
   char *buf = malloc((size_t)n + 1);
   if (!buf) leanrt_panic("out of memory");
   memcpy(buf, p, (size_t)n);
@@ -1953,9 +2341,6 @@ void leanrt_string_tonat(LO *dst, LO *argv) {
   mpz_clear(mz);
   leanrt_ctor1(dst, 1, &nv);
   leanrt_dec(&nv);
-#else
-  *dst = LEANRT_BOX(0);
-#endif
 }
 
 void leanrt_string_toint(LO *dst, LO *argv) {
@@ -1980,7 +2365,6 @@ void leanrt_string_toint(LO *dst, LO *argv) {
   leanrt_string_tonat(dst, argv);
 }
 
-#ifdef LEANRT_HAVE_GMP
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
   mpz_t x, y, r;
   mpz_inits(x, y, r, NULL);
@@ -1998,15 +2382,9 @@ static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
   set_mpz(dst, r);
   mpz_clears(x, y, r, NULL);
 }
-#else
-const void *leanrt_bignum_mpz(const LO *o) {
-  (void)o;
-  return NULL;
-}
-#endif
 
 /* add/sub/mul with the GMP/div-zero contract of Lean's Nat: both scalar -> 128-bit checked fast path; else
- * GMP (or wrap without it); Nat subtraction saturates at 0; division/modulo by zero panics. */
+ * a bignum; Nat subtraction saturates at 0; division/modulo by zero panics. */
 __attribute__((noinline)) static void nat_binop(LO *dst, const LO *a, const LO *b, char op) {
   int64_t x, y;
   if (small_nat(a, &x) && small_nat(b, &y)) {
@@ -2036,7 +2414,6 @@ __attribute__((noinline)) static void nat_binop(LO *dst, const LO *a, const LO *
     if (small_nat(b, &yv) && yv == 0) leanrt_panic("division by zero");
   } else if (op == '-') {
     /* bignum Nat subtraction: saturate at 0 (compare first). */
-#ifdef LEANRT_HAVE_GMP
     {
       mpz_t x, y;
       mpz_inits(x, y, NULL);
@@ -2054,26 +2431,8 @@ __attribute__((noinline)) static void nat_binop(LO *dst, const LO *a, const LO *
       mpz_clears(x, y, NULL);
       return;
     }
-#else
-    set_small(dst, 0);
-    return;
-#endif
   }
-#ifdef LEANRT_HAVE_GMP
   nat_binop_gmp(dst, a, b, op);
-#else
-  /* BIGNUM=wrap: reduce the 128-bit result mod 2^63. */
-  int64_t xa = 0, xb = 0;
-  small_nat(a, &xa);
-  small_nat(b, &xb);
-  __int128 r = 0;
-  switch (op) {
-    case '+': r = (__int128)xa + xb; break;
-    case '*': r = (__int128)xa * xb; break;
-    default: leanrt_panic("bignum result without GMP");
-  }
-  set_small(dst, (int64_t)(r & LEANRT_SMALL_MAX));
-#endif
 }
 
 /* Exported entry points: both scalar operands take the inline path (operands are read before dst is written,
@@ -2124,14 +2483,13 @@ void leanrt_nat_mod(LO *dst, LO *a, LO *b) {
   nat_binop(dst, a, b, '%');
 }
 
-/* Set dst to the 0/1 scalar of (a OP b). Bignums compare by value (GMP); anything non-numeric panics. */
+/* Set dst to the 0/1 scalar of (a OP b). Bignums compare by value; anything non-numeric panics. */
 __attribute__((noinline)) static void nat_cmp(LO *dst, const LO *a, const LO *b, char op) {
   int64_t x, y;
   int r;
   if (small_nat(a, &x) && small_nat(b, &y)) {
     r = op == '=' ? (x == y) : (x < y);
   } else {
-#ifdef LEANRT_HAVE_GMP
     mpz_t gx, gy;
     mpz_inits(gx, gy, NULL);
     if (LEANRT_IS_SCALAR(*a) || is_bignum(a)) to_mpz(gx, a);
@@ -2141,10 +2499,6 @@ __attribute__((noinline)) static void nat_cmp(LO *dst, const LO *a, const LO *b,
     int c = mpz_cmp(gx, gy);
     r = op == '=' ? (c == 0) : (c < 0);
     mpz_clears(gx, gy, NULL);
-#else
-    leanrt_panic("bignum comparison without GMP");
-    r = 0;
-#endif
   }
   set_small(dst, r ? 1 : 0);
 }
@@ -2169,25 +2523,48 @@ void leanrt_nat_lt(LO *dst, LO *a, LO *b) {
 
 /* Int (representation in leanrt.h). A non-negative Int is a Nat word: a scalar up to 2^63-1, else a BIGNUM.
  * A negative Int is always a BIGNUM, so no scalar is ever negative and the Nat paths and leanrt_print_value
- * keep their unsigned reading. Under GMP the BIGNUM holds the mpz with its sign (set_mpz already puts every
- * negative value on the heap). Without GMP it holds the value in i64; a result beyond int64 panics, loudly.
+ * keep their unsigned reading. The BIGNUM holds the mpz with its sign (set_mpz already puts every negative
+ * value on the heap). Operands that fit 64 bits, negative ones too, are worked on in 128 bits.
  * The helpers take the extern convention (dst, argv): the arguments are borrowed, dst is fresh. */
 static void int_check(const LO *o) {
   if (!LEANRT_IS_SCALAR(*o) && !is_bignum(o)) leanrt_panic("Int operation on a non-Int value");
 }
 
-#ifdef LEANRT_HAVE_GMP
+/* The value, when it fits 64 bits. */
+static int small_int(const LO *o, int64_t *v) {
+  int_check(o);
+  if (LEANRT_IS_SCALAR(*o)) {
+    *v = (int64_t)LEANRT_UNBOX(*o);
+    return 1;
+  }
+  const __mpz_struct *z = ((const BigNum *)(uintptr_t)*o)->v;
+  if (!mpz_fits_slong_p(z)) return 0;
+  *v = mpz_get_si(z);
+  return 1;
+}
+
+static void set_int(LO *dst, int64_t v) {
+  if (v >= 0) {
+    set_small(dst, v);
+    return;
+  }
+  mpz_t z;
+  mpz_init(z);
+  mpz_set_si(z, v);
+  set_mpz(dst, z);
+  mpz_clear(z);
+}
+
 static void int_binop(LO *dst, const LO *a, const LO *b, char op) {
-  int_check(a);
-  int_check(b);
   int64_t x, y;
-  if (small_nat(a, &x) && small_nat(b, &y)) {
+  if (small_int(a, &x) && small_int(b, &y)) {
     __int128 r = op == '+' ? (__int128)x + y : op == '-' ? (__int128)x - y : (__int128)x * y;
-    if (r >= 0 && r <= LEANRT_SMALL_MAX) {
-      set_small(dst, (int64_t)r);
+    if (r >= INT64_MIN && r <= INT64_MAX) {
+      set_int(dst, (int64_t)r);
       return;
     }
   }
+  int_check(b);
   mpz_t px, py, r;
   mpz_inits(px, py, r, NULL);
   to_mpz(px, a);
@@ -2202,10 +2579,9 @@ static void int_binop(LO *dst, const LO *a, const LO *b, char op) {
 }
 
 static int int_cmp(const LO *a, const LO *b) {
-  int_check(a);
-  int_check(b);
   int64_t x, y;
-  if (small_nat(a, &x) && small_nat(b, &y)) return x < y ? -1 : x > y;
+  if (small_int(a, &x) && small_int(b, &y)) return x < y ? -1 : x > y;
+  int_check(b);
   mpz_t px, py;
   mpz_inits(px, py, NULL);
   to_mpz(px, a);
@@ -2216,7 +2592,12 @@ static int int_cmp(const LO *a, const LO *b) {
 }
 /* Euclidean division (Lean's Int `/` and `%`): the remainder is never negative. x / 0 = 0 and x % 0 = x. */
 static void int_divmod(LO *dst, const LO *a, const LO *b, int want_mod) {
-  int_check(a);
+  int64_t x, y;
+  if (small_int(a, &x) && small_int(b, &y) && y > 0) {
+    int64_t m = x % y, d = x / y;
+    set_int(dst, want_mod ? (m < 0 ? m + y : m) : m < 0 ? d - 1 : d);
+    return;
+  }
   int_check(b);
   mpz_t px, py, q, r;
   mpz_inits(px, py, q, r, NULL);
@@ -2243,12 +2624,7 @@ static void int_divmod(LO *dst, const LO *a, const LO *b, int want_mod) {
 
 static int int_negative(const LO *a) {
   int_check(a);
-  mpz_t p;
-  mpz_init(p);
-  to_mpz(p, a);
-  int neg = mpz_sgn(p) < 0;
-  mpz_clear(p);
-  return neg;
+  return is_bignum(a) && mpz_sgn(((const BigNum *)(uintptr_t)*a)->v) < 0;
 }
 
 /* Int.toNat: a negative value is 0; a non-negative one is the same Nat word (borrowed, so incremented). */
@@ -2274,76 +2650,6 @@ static void int_natabs(LO *dst, const LO *a) {
   set_mpz(dst, p);
   mpz_clear(p);
 }
-#else
-static __int128 int_value(const LO *o) {
-  int_check(o);
-  if (LEANRT_IS_SCALAR(*o)) return (__int128)LEANRT_UNBOX(*o);
-  return (__int128)((const BigNum *)(uintptr_t)*o)->i64;
-}
-
-/* Store r: a scalar when it is 0..2^63-1, a BIGNUM holding a negative value in int64, else panic. */
-static void int_store(LO *dst, __int128 r) {
-  if (r >= 0 && r <= LEANRT_SMALL_MAX) {
-    set_small(dst, (int64_t)r);
-    return;
-  }
-  if (r < 0 && r >= (__int128)INT64_MIN) {
-    BigNum *b = malloc(sizeof(BigNum));
-    if (!b) leanrt_panic("out of memory");
-    b->h.rc = 1;
-    b->h.kind = LEANRT_BIGNUM;
-    b->i64 = (int64_t)r;
-    *dst = (LO)(uintptr_t)b;
-    return;
-  }
-  leanrt_panic("Int result beyond 64 bits: needs a GMP build (LEANRT_HAVE_GMP)");
-}
-
-static void int_binop(LO *dst, const LO *a, const LO *b, char op) {
-  __int128 x = int_value(a), y = int_value(b);
-  int_store(dst, op == '+' ? x + y : op == '-' ? x - y : x * y);
-}
-
-static int int_cmp(const LO *a, const LO *b) {
-  __int128 x = int_value(a), y = int_value(b);
-  return x < y ? -1 : x > y;
-}
-/* Euclidean division (Lean's Int `/` and `%`): the remainder is never negative. x / 0 = 0 and x % 0 = x. */
-static void int_divmod(LO *dst, const LO *a, const LO *b, int want_mod) {
-  __int128 x = int_value(a), y = int_value(b);
-  __int128 q = 0, r = x;
-  if (y != 0) {
-    q = x / y;
-    r = x % y;
-    if (r < 0) {
-      if (y > 0) {
-        r += y;
-        q -= 1;
-      } else {
-        r -= y;
-        q += 1;
-      }
-    }
-  }
-  int_store(dst, want_mod ? r : q);
-}
-
-static int int_negative(const LO *a) { return int_value(a) < 0; }
-
-static void int_tonat(LO *dst, const LO *a) {
-  if (int_negative(a)) {
-    *dst = LEANRT_BOX(0);
-    return;
-  }
-  *dst = *a;
-  leanrt_inc(dst);
-}
-
-static void int_natabs(LO *dst, const LO *a) {
-  __int128 x = int_value(a);
-  int_store(dst, x < 0 ? -x : x);
-}
-#endif
 
 void leanrt_int_add(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '+'); }
 void leanrt_int_sub(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '-'); }
@@ -2358,7 +2664,7 @@ void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1
 void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
 
-/* Nat bitwise & gcd helpers: small-Nat fast path + GMP fallback. */
+/* Nat bitwise & gcd helpers: small-Nat fast path, else bignums. */
 static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
   int64_t x, y;
   if (small_nat(a, &x) && small_nat(b, &y)) {
@@ -2383,7 +2689,6 @@ static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
       }
     }
   }
-#ifdef LEANRT_HAVE_GMP
   mpz_t mx, my, mr;
   mpz_inits(mx, my, mr, NULL);
   to_mpz(mx, a);
@@ -2393,8 +2698,8 @@ static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
     case '|': mpz_ior(mr, mx, my); break;
     case '^': mpz_xor(mr, mx, my); break;
     case '<': {
-      unsigned long s = mpz_fits_ulong_p(my) ? mpz_get_ui(my) : (mpz_sgn(mx) == 0 ? 0 : 1000000UL);
-      mpz_mul_2exp(mr, mx, s);
+      if (mpz_sgn(mx) != 0 && !mpz_fits_ulong_p(my)) leanrt_panic("Nat.shiftLeft: the result is too large");
+      if (mpz_sgn(mx) != 0) mpz_mul_2exp(mr, mx, mpz_get_ui(my));
       break;
     }
     case '>': {
@@ -2406,10 +2711,6 @@ static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
   }
   set_mpz(dst, mr);
   mpz_clears(mx, my, mr, NULL);
-#else
-  (void)op;
-  set_small(dst, 0);
-#endif
 }
 
 void leanrt_nat_land(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '&'); }
@@ -2441,7 +2742,6 @@ void leanrt_nat_pow(LO *dst, LO *argv) {
     }
     if (ok && res <= LEANRT_SMALL_MAX) { set_small(dst, (int64_t)res); return; }
   }
-#ifdef LEANRT_HAVE_GMP
   int64_t eb = 0;
   if (!small_nat(&argv[1], &eb)) leanrt_panic("Nat.pow exponent too large");
   mpz_t mx, mr;
@@ -2450,9 +2750,6 @@ void leanrt_nat_pow(LO *dst, LO *argv) {
   mpz_pow_ui(mr, mx, (unsigned long)eb);
   set_mpz(dst, mr);
   mpz_clears(mx, mr, NULL);
-#else
-  set_small(dst, 0);
-#endif
 }
 
 void leanrt_int_pow(LO *dst, LO *argv) {
@@ -2481,16 +2778,12 @@ void leanrt_int_pow(LO *dst, LO *argv) {
 static uint64_t uint_of_lo(const LO *o, uint64_t mask) {
   int64_t x;
   if (small_nat(o, &x)) return (uint64_t)x & mask;
-#ifdef LEANRT_HAVE_GMP
   mpz_t mx;
   mpz_init(mx);
   to_mpz(mx, o);
   uint64_t r = (uint64_t)mpz_get_ui(mx) & mask;
   mpz_clear(mx);
   return r;
-#else
-  return 0;
-#endif
 }
 
 static void uint_binop(LO *dst, const LO *a, const LO *b, uint64_t mask, char op) {
@@ -2538,20 +2831,22 @@ static double flt_of_lo(LO w) {
   return ((const Flt *)(uintptr_t)w)->v;
 }
 
+/* The nearest double, ties to even: 64 bits of the number with the last one set for what is cut off. */
 static double int_to_double(const LO *o) {
   int64_t x;
-  if (small_nat(o, &x)) return (double)x;
-#ifdef LEANRT_HAVE_GMP
-  mpz_t mx;
-  mpz_init(mx);
+  if (small_int(o, &x)) return (double)x;
+  mpz_t mx, top, back;
+  mpz_inits(mx, top, back, NULL);
   to_mpz(mx, o);
-  double d = mpz_get_d(mx);
-  mpz_clear(mx);
-  return d;
-#else
-  if (is_kind(*o, LEANRT_BIGNUM)) return (double)((const BigNum *)(uintptr_t)*o)->i64;
-  return 0.0;
-#endif
+  int negative = mpz_sgn(mx) < 0;
+  mpz_abs(mx, mx);
+  size_t bits = mpz_sizeinbase(mx, 2), cut = bits > 64 ? bits - 64 : 0;
+  mpz_fdiv_q_2exp(top, mx, cut);
+  mpz_mul_2exp(back, top, cut);
+  uint64_t head = (uint64_t)mpz_get_ui(top) | (mpz_cmp(back, mx) != 0);
+  mpz_clears(mx, top, back, NULL);
+  double d = ldexp((double)head, cut > 100000 ? 100000 : (int)cut);
+  return negative ? -d : d;
 }
 
 void leanrt_float_add(LO *dst, LO *argv) { *dst = new_flt(flt_of_lo(argv[0]) + flt_of_lo(argv[1])); }
@@ -2602,8 +2897,9 @@ static int g_lib_active = 0;
 static char g_lib_panic[256];
 /* Lowered frames live on the C stack (driver.c): the call's thread gets the same 512 MiB, committed as it is used. */
 #define LEANRT_LIB_STACK ((size_t)512 << 20)
-#if defined(LEANRT_THREADS_NONE)
 static jmp_buf g_lib_jmp;
+static int g_lib_here = 0; /* the running call is on its caller's stack: a panic jumps to g_lib_jmp */
+#if defined(LEANRT_THREADS_NONE)
 #elif defined(LEANRT_THREADS_WIN32)
 static DWORD g_lib_thread;
 static SRWLOCK g_lib_lock = SRWLOCK_INIT;
@@ -2621,11 +2917,13 @@ void leanrt_panic(const char *msg) {
 #elif defined(LEANRT_THREADS_WIN32)
   if (g_lib_active && GetCurrentThreadId() == g_lib_thread) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    if (g_lib_here) longjmp(g_lib_jmp, 1);
     _endthreadex(1);
   }
 #else
   if (g_lib_active && pthread_equal(pthread_self(), g_lib_thread)) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    if (g_lib_here) longjmp(g_lib_jmp, 1);
     pthread_exit(NULL); /* the host survives; what the call had allocated is not freed */
   }
 #endif
@@ -2666,8 +2964,9 @@ static void *lib_run(void *p) {
 }
 #endif
 
-char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
-  LO result = 0;
+/* `here`: run on the caller's stack instead of a thread (always so without threads). */
+static char *lib_call(const char *in, size_t n, size_t *out_len, int here) {
+  static LO result; /* not a local: it would be indeterminate after the longjmp of a panic */
   char *out = NULL;
 #if defined(LEANRT_THREADS_WIN32)
   AcquireSRWLockExclusive(&g_lib_lock);
@@ -2679,15 +2978,26 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
   g_lib_arg_len = in ? n : 0;
   g_lib_panic[0] = '\0';
   g_lib_done = 0;
+  result = 0;
 #if defined(LEANRT_THREADS_NONE)
-  if (setjmp(g_lib_jmp) == 0) {
-    LO args = LEANRT_BOX(0);
-    g_lib_active = 1;
-    leanf_0(&result, &args);
-    g_lib_done = 1;
+  here = 1;
+#endif
+  g_lib_here = here;
+  if (here) {
+#if defined(LEANRT_THREADS_WIN32)
+    g_lib_thread = GetCurrentThreadId();
+#elif defined(LEANRT_THREADS_POSIX)
+    g_lib_thread = pthread_self();
+#endif
+    if (setjmp(g_lib_jmp) == 0) {
+      LO args = LEANRT_BOX(0);
+      g_lib_active = 1;
+      leanf_0(&result, &args);
+      g_lib_done = 1;
+    }
   }
-#elif defined(LEANRT_THREADS_WIN32)
-  {
+#if defined(LEANRT_THREADS_WIN32)
+  else {
     HANDLE th = (HANDLE)_beginthreadex(NULL, (unsigned)LEANRT_LIB_STACK, lib_run, &result,
                                        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th) {
@@ -2697,8 +3007,8 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
       snprintf(g_lib_panic, sizeof g_lib_panic, "could not start the thread of the call");
     }
   }
-#else
-  {
+#elif defined(LEANRT_THREADS_POSIX)
+  else {
     pthread_attr_t attr;
     pthread_t th;
     if (pthread_attr_init(&attr) == 0) {
@@ -2733,6 +3043,10 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
 #endif
   return out;
 }
+
+char *leanrt_call_string(const char *in, size_t n, size_t *out_len) { return lib_call(in, n, out_len, 0); }
+
+char *leanrt_call_string_here(const char *in, size_t n, size_t *out_len) { return lib_call(in, n, out_len, 1); }
 
 /* Equality through an instance the lowering could not name (argv: the instance, then the two values). A derived
  * DecidableEq is a closure and is called. An instance that was a constant where it was bound -- Nat's, String's,

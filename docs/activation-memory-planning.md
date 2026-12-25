@@ -40,7 +40,7 @@ Two passes, run once per call:
    produces that allocator's offsets.
 
 2. **Greedy best-fit placement.** Tensors are placed largest-first (ties
-   broken by name for determinism). For each tensor, every already-placed
+   in the order they are produced). For each tensor, every already-placed
    tensor whose liveness interval overlaps it marks out an offset range this
    tensor must avoid; the tensor goes into the smallest gap that still fits
    among those ranges, or gets appended after the last one if nothing fits.
@@ -59,7 +59,7 @@ safe for.
 
 ## In-place aliasing
 
-Before the two passes above run, a separate pass unions a safe elementwise
+Before a tensor gets a place of its own, the planner unions a safe elementwise
 op's input with its output whenever overwriting the input in place is
 provably correct:
 
@@ -72,6 +72,11 @@ provably correct:
   corruption, not reused space);
 - the input is consumed exactly once, by this node — the only read of the
   original value, so overwriting it can't corrupt some other node's read.
+  A read from inside the body of an `If`, `Loop` or `Scan` counts too.
+
+The choice of places itself is machine-checked: no two live tensors overlap
+except where this section allows it. See
+[proved arithmetic](proved-arith.md#memory-plans) for what exactly is proved.
 
 A chain of such ops (`Relu -> Sigmoid -> Tanh -> ...`) unions transitively
 into one group that needs a single slot for its *entire* span, rather than

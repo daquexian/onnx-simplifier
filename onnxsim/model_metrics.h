@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,11 @@ struct GraphView {
   ShapeMap shapes;
   DTypeMap dtypes;
 };
+
+// The tensors of the owning graph that must exist while `node` runs: its
+// inputs, and what its subgraphs read of the graphs around them (an If's
+// branches have no inputs at all, everything they use comes in that way).
+std::set<std::string> NamesRead(const NodeView& node);
 
 // MACs and memory-access traffic aggregated over a graph and all its subgraphs.
 // FLOPs are 2 * macs; peak footprint is computed separately (see below).

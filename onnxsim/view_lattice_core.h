@@ -36,6 +36,11 @@
 //     step -1 reversal); anything else bails.
 //   * Expand on an axis needs d == n (SymExpr equality) or a literal 1 d.
 //
+// FoldChain runs `fold` of nfcxx's lean/Arith/View.lean: proved, for every size
+// of at least 1, to name an operator that gives the same tensor as the chain
+// (docs/proved-arith.md). The strided views below are the same method in C++,
+// for builds without the proved library.
+//
 // No onnx:: type is used here, so this file builds standalone (and under WASM).
 
 #pragma once
@@ -58,10 +63,6 @@ bool SymEq(const SymExpr& a, const SymExpr& b);
 std::optional<std::int64_t> AsInt(const SymExpr& a);
 // a is the integer constant `v`.
 bool IsLiteral(const SymExpr& a, std::int64_t v);
-// a >= 0 provably, assuming every symbol >= 1: every negative term is covered
-// by positive terms whose monomials it divides (H*D - H >= 0, N + S - 2 >= 0,
-// but N - M and N - 1 are undecidable). Sound, not complete.
-bool ProvablyNonNegative(const SymExpr& a);
 // -1 if a <= b is provable, +1 if a >= b is provable, 0 if a == b, nullopt if
 // neither is. (Non-strict on purpose: Reshape grouping only needs "advance the
 // side that cannot be larger", and stays valid when a symbolic dim is 1.)
@@ -145,6 +146,13 @@ inline FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
                             std::int64_t max_elements) {
   return FoldChain(ops, in_shape, &expected_out, max_elements);
 }
+
+// FoldChain in C++, for builds without the proved library, and to compare with
+// it (proved_graph_test.cpp).
+namespace unproved {
+FoldResult FoldChain(const std::vector<Op>& ops, const Shape& in_shape,
+                     const Shape* expected_out, std::int64_t max_elements);
+}  // namespace unproved
 
 }  // namespace view_lattice
 }  // namespace onnxsim

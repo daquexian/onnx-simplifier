@@ -1,6 +1,6 @@
 // Standalone test for the ONNX-free memory-planning core:
-//   g++ -std=c++20 memory_planning.cpp model_metrics.cpp sym_expr.cpp \
-//       memory_planning_test.cpp -o t && ./t
+//   g++ -std=c++20 memory_planning.cpp arena.cpp model_metrics.cpp \
+//       sym_expr.cpp proved_arith.cpp memory_planning_test.cpp -o t && ./t
 #include "memory_planning.h"
 
 #include <cassert>
@@ -472,6 +472,34 @@ void TestSymbolicShapeUnplanned() {
   assert(plan.unplanned.size() == 2);  // both x and y are symbolically sized
 }
 
+// x -> Relu -> a -> Neg -> b, then an If whose branch reads `a` although the
+// node itself has no such input: `a` lives until the If, so neither `b` nor
+// anything else may take its place.
+void TestTensorCapturedBySubgraphStaysAlive() {
+  GraphView g;
+  for (const char* n : {"x", "a", "b", "c", "y", "inner"}) {
+    g.shapes[n] = {SymExpr(25)};
+    g.dtypes[n] = 4;  // 100 bytes each
+  }
+  g.inputs = {"x"};
+  g.outputs = {"y"};
+  GraphView branch;
+  branch.shapes = g.shapes;
+  branch.dtypes = g.dtypes;
+  branch.nodes = {{"Relu", {"a"}, {"inner"}, {}, {}}};
+  branch.outputs = {"inner"};
+  g.nodes = {{"Relu", {"x"}, {"a"}, {}, {}},
+             {"Neg", {"a"}, {"b"}, {}, {}},
+             {"Softmax", {"b"}, {"c"}, {}, {}},
+             {"If", {"c"}, {"y"}, {}, {branch}}};
+  const MemoryPlan plan = ComputeActivationMemoryPlan(g);
+  assert(plan.offsets.at("a").first != plan.offsets.at("b").first);
+  assert(plan.offsets.at("a").first != plan.offsets.at("c").first);
+  // a, c, y and the 100 bytes of the branch while the If runs.
+  assert(onnxsim::PeakMemoryFootprint(g).to_int() >= 400);
+  assert(plan.arena_bytes >= 400);
+}
+
 // A node with two control-flow subgraphs (modeling an `If`'s then_branch /
 // else_branch) between a graph input `x` and graph output `y`. Each
 // subgraph is a handful of unconsumed graph inputs with no nodes at all --
@@ -646,6 +674,7 @@ int main() {
   TestBinaryInPlaceAliasingSkipsBroadcastOperand();
   TestBinaryInPlaceAliasingBlockedByMultipleConsumers();
   TestSymbolicShapeUnplanned();
+  TestTensorCapturedBySubgraphStaysAlive();
   TestSubgraphsPlannedIndependentlyAndReserved();
   TestSingleSubgraphNodeReservation();
   TestSubgraphNodeWithoutOutputNameFallsBackToSyntheticKey();

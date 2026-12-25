@@ -132,6 +132,10 @@ standard library only), and run the gradient tests on the wheel;
 `proved-grad.yml` checks the proofs, that the committed C is what nfcxx
 generates, and the C inside Pyodide.
 
+The library also carries the proved arithmetic of symbolic sizes and integer
+accumulators: see [proved-arith.md](proved-arith.md).
+Its short requests run on the caller's stack, on every platform.
+
 Two things differ by platform:
 
 - **Where the call runs.** On Linux, macOS and Windows a call runs on a thread

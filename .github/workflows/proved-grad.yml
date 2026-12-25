@@ -1,9 +1,11 @@
 name: Proved Gradients
 
 # graph_grad.build_backward runs the machine-checked `backward` of nfcxx's
-# lean/Autograd (docs/proved-grad.md). This repository carries that code as
-# generated C (third_party/proved_autograd), which every build links into the
-# extension. Two of the checks this takes are here:
+# lean/Autograd (docs/proved-grad.md), and symbolic sizes and accumulator
+# ranges the arithmetic of its lean/Arith (docs/proved-arith.md). This
+# repository carries that code as generated C (third_party/proved_autograd),
+# which every build links into the extension. Two of the checks this takes are
+# here:
 #
 #   regenerate  the committed C is what nfcxx generates at the commit
 #               third_party/proved_autograd/NFCXX_REF names, where the proofs
@@ -64,7 +66,9 @@ jobs:
         run: scripts/setup-qbe.sh
       - name: Proofs, and the library against Lean's own compiler
         working-directory: nfcxx
-        run: bash tests/lean-pathb/autograd/run.sh
+        run: |
+          bash tests/lean-pathb/autograd/run.sh
+          bash tests/lean-pathb/arith/run.sh
       - name: Regenerate and compare
         run: |
           cp -R third_party/proved_autograd "$RUNNER_TEMP/committed"

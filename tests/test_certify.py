@@ -126,15 +126,21 @@ def test_encoding_matches_reference_evaluator(case):
 _BOX = {"x": (-1.0, 1.0)}
 
 
+@pytest.fixture
+def solver_only(monkeypatch):
+    """Without the proved comparison of layers, which would settle these models first."""
+    monkeypatch.setattr(C._Prover, "_same_layer", lambda self, a, b: False)
+
+
 def test_proves_real_simplify_conv_bn_relu():
     model = _conv_bn_relu(np.random.default_rng(1))
     sim, _ = onnxsim.simplify(model)
     assert "BatchNormalization" not in {n.op_type for n in sim.graph.node}
     report = C.certify(model, sim, input_ranges=_BOX)
     assert report.ok, str(report)
-    # Relu is peeled by congruence; only the Conv/BN window reaches the solver.
+    # Relu is peeled by congruence, and Conv/BN is one layer with folded constants.
     assert report.outputs["y"] == C.PROVED_CONGRUENCE
-    assert any(w.status == C.PROVED_SMT for w in report.windows)
+    assert any(w.status == C.PROVED_LINEAR for w in report.windows)
 
 
 def test_proves_real_simplify_matmul_add_to_gemm():
@@ -226,6 +232,7 @@ def test_unsupported_op_is_skipped_not_proved():
     assert "Abs" in report.windows[0].detail
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_large_window_is_skipped(monkeypatch):
     rng = np.random.default_rng(7)
     model = _conv_bn_relu(rng, relu=False)
@@ -236,6 +243,7 @@ def test_large_window_is_skipped(monkeypatch):
     assert report.outputs["y"] == C.SKIPPED and "too large" in report.windows[0].detail
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_large_window_falls_back_to_zonotope():
     rng = np.random.default_rng(7)
     model = _conv_bn_relu(rng, relu=False)
@@ -301,6 +309,7 @@ def _run(model, x):
     return sess.run(None, {"x": x.astype(np.float32)})[0]
 
 
+@pytest.mark.usefixtures("solver_only")
 @pytest.mark.parametrize(
     "h,w,strides,pads",
     [
@@ -367,6 +376,7 @@ def test_shrink_through_two_stacked_convs():
     assert "32x32 -> 5x5" in win.detail  # 2 top + 1 interior + 2 bottom positions
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_shrink_peels_a_relu_on_top_of_a_shrunk_window():
     model = _conv_bn_model(np.random.default_rng(18), 64, 64, relu=True)
     sim, _ = onnxsim.simplify(model, certify=False)
@@ -505,6 +515,7 @@ def test_shrink_refuses_a_positional_constant():
     _skipped_with_reason(a, b, "varies over space")
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_shrink_refuses_an_input_range_that_varies_over_space():
     model = _conv_bn_model(np.random.default_rng(17), 64, 64)
     sim, _ = onnxsim.simplify(model, certify=False)
@@ -571,3 +582,171 @@ def test_total_budget_holds_inside_one_window():
     assert time.monotonic() - start < 10
     assert report.outputs == {"y": C.SKIPPED}
     assert "budget exhausted" in report.windows[0].detail
+
+
+_TEXT = """<ir_version: 8, opset_import: ["" : {opset}{more}]>
+g ({type}[2,3] x) => (float[2,3] y) {{ {body} }} {functions}"""
+
+
+def _text(body, opset=17, type="float", functions="", more=""):
+    return parser.parse_model(
+        _TEXT.format(body=body, opset=opset, type=type, functions=functions, more=more)
+    )
+
+
+def _structural(a, b):
+    return C.certify(a, b).outputs == {"y": "proved-structural"}
+
+
+def test_operators_of_other_definitions_are_not_the_same():
+    # Softmax normalizes over all axes from ``axis`` on up to opset 12.
+    soft = "y = Softmax<axis=0>(x)"
+    assert _structural(_text(soft, 11), _text(soft, 11))
+    assert _structural(_text(soft, 13), _text(soft, 17))
+    assert not C.certify(_text(soft, 11), _text(soft, 13)).ok
+
+
+def test_local_functions_are_compared_by_what_they_do():
+    def model(op):
+        body = f'<domain: "l", opset_import: ["" : 17]> f (a) => (b) {{ b = {op}(a) }}'
+        return _text("y = l.f(x)", functions=body, more=', "l" : 1')
+
+    assert _structural(model("Relu"), model("Relu"))
+    assert _structural(model("Relu"), _text("y = Relu(x)"))
+    assert not C.certify(model("Relu"), model("Neg")).ok
+
+
+def test_random_draws_are_not_merged():
+    draw = "a = RandomNormalLike(x) "
+    two = _text(draw + "b = RandomNormalLike(x) y = Sub(a, b)")
+    assert _structural(two, two)
+    assert not C.certify(two, _text(draw + "y = Sub(a, a)")).ok
+    # Without training_mode, Dropout draws nothing.
+    drop = "a = Dropout(x) "
+    twice = _text(drop + "b = Dropout(x) y = Sub(a, b)")
+    assert _structural(twice, _text(drop + "y = Sub(a, a)"))
+
+
+def test_other_input_types_raise():
+    cast = "y = Cast<to=1>(x)"
+    with pytest.raises(ValueError, match="other types"):
+        C.certify(_text(cast), _text(cast, type="int32"))
+
+
+def test_edits_that_keep_the_computation_are_structural():
+    before = _text(
+        "a = Relu(x) b = Relu(x) c = Identity(b) d = Neg(x) e = Exp(d) y = Add(a, c)"
+    )
+    assert _structural(before, _text("r = Relu(x) y = Add(r, r)"))
+
+
+def test_a_wrong_numbering_is_found(monkeypatch):
+    before, after = _text("y = Relu(x)"), _text("y = Neg(x)")
+    monkeypatch.setattr(C._Numbering, "_definition", lambda self, node: ("", "same", 1))
+    # An operator number that says too little is beyond the check ...
+    assert _structural(before, after)
+    monkeypatch.undo()
+    # ... but a tensor that gets the id of another one is not.
+    monkeypatch.setattr(C._Space, "intern", _first_id_always(C._Space.intern))
+    with pytest.raises(RuntimeError, match="wrongly"):
+        C.certify(before, after)
+
+
+def _first_id_always(intern):
+    def wrong(self, op, args, make):
+        return min(intern(self, op, args, make), 1)
+
+    return wrong
+
+
+def _layers(before, after, consts, ranges=None, opset=17, shape="[2,3]", **kw):
+    head = f"g (float{shape} x) => (float y) "
+    a = _model(head + "{ " + before + " }", consts, opset=opset)
+    b = _model(head + "{ " + after + " }", consts, opset=opset)
+    return C.certify(a, b, input_ranges=ranges, **kw).outputs["y"]
+
+
+def test_folded_constants_are_proved_for_every_input():
+    w = np.array([[1, 2], [3, 4], [5, 6]], np.float32)
+    b = np.array([1, -2], np.float32)
+    s = np.array([2, 0.5], np.float32)
+    c = dict(W=w, WT=w.T, b=b, s=s, Ws=w * s, bs=b * s, n=-w, nb=-b, W2=w / 2)
+    c["wrong"] = w * s[::-1]
+    linear = C.PROVED_LINEAR
+    add = "m = MatMul(x, W) y = Add(m, b)"
+    assert _layers(add, "y = Gemm(x, W, b)", c) == linear
+    assert _layers(add, "y = Gemm<transB=1>(x, WT, b)", c) == linear
+    assert _layers(add, "y = Gemm<alpha=2.0>(x, W2, b)", c) == linear
+    # Neg of a constant is not a constant here.
+    assert _layers(add, "m = MatMul(x, W) t = Neg(b) y = Sub(m, t)", c) != linear
+    mul = "m = Gemm(x, W, b) y = Mul(s, m)"
+    assert _layers(mul, "y = Gemm(x, Ws, bs)", c) == linear
+    assert _layers(mul, "y = Gemm(x, wrong, bs)", c) != linear
+    assert _layers(mul, "y = Gemm(x, Ws, b)", c) != linear
+    assert _layers("m = Gemm(x, W, b) y = Neg(m)", "y = Gemm(x, n, nb)", c) == linear
+    # The order of the operators after the layer.
+    then = "m = MatMul(x, W) k = Mul(m, s) y = Add(k, b)"
+    assert _layers(then, "y = Gemm(x, Ws, b)", c) == linear
+    assert _layers(then, "y = Gemm(x, Ws, bs)", c) != linear
+
+
+def test_rounded_constants_need_a_range():
+    rng = np.random.default_rng(3)
+    w, s = _f32(rng, 3, 4), _f32(rng, 4)
+    c = dict(W=w, s=s, Ws=w * s)
+    pair = ("m = MatMul(x, W) y = Mul(m, s)", "y = MatMul(x, Ws)", c)
+    assert _layers(*pair, ranges=_BOX) == C.PROVED_LINEAR
+    assert _layers(*pair) != C.PROVED_LINEAR
+    assert _layers(*pair, ranges=_BOX, atol=1e-9) != C.PROVED_LINEAR
+
+
+def test_constants_that_are_not_per_channel_are_no_layer():
+    w = np.ones((2, 2), np.float32)
+    c = dict(W=w, row=np.array([[1], [2]], np.float32), s=np.array([1, 2], np.float32))
+    # One factor for each row of the batch, not for each output channel.
+    assert (
+        _layers(
+            "m = MatMul(x, W) y = Mul(m, row)", "y = MatMul(x, W)", c, shape="[2,2]"
+        )
+        != C.PROVED_LINEAR
+    )
+    k = dict(K=np.ones((2, 2, 1, 1), np.float32), s=np.array([1, 2], np.float32))
+    k["Ks"] = k["K"] * k["s"].reshape(2, 1, 1, 1)
+    # Along the last axis of a Conv, which is not its channels.
+    assert (
+        _layers("m = Conv(x, K) y = Mul(m, s)", "y = Conv(x, Ks)", k, shape="[1,2,2,2]")
+        != C.PROVED_LINEAR
+    )
+
+
+def test_the_padding_of_a_conv_counts_as_an_input():
+    kernel = np.ones((1, 1, 2, 2), np.float32)
+    c = dict(K=kernel, L=kernel + 1, b=np.array([-4], np.float32))
+    pair = (
+        "y = Conv<pads=[{0},{0},{0},{0}]>(x, K)",
+        "y = Conv<pads=[{0},{0},{0},{0}]>(x, L, b)",
+    )
+    ones = {"x": (1.0, 1.0)}
+
+    def status(pad):
+        return _layers(
+            *(p.format(pad) for p in pair), c, ranges=ones, shape="[1,1,4,4]"
+        )
+
+    assert status(0) == C.PROVED_LINEAR
+    assert not status(1).startswith("proved")
+
+
+def test_stacked_layers_that_are_equal_need_no_solver(monkeypatch):
+    rng = np.random.default_rng(5)
+    c = dict(W=_f32(rng, 3, 4), b=_f32(rng, 4), V=_f32(rng, 4, 3), c=_f32(rng, 3))
+    before = """m = MatMul(x, W) n = Add(m, b) r = Relu(n)
+                k = MatMul(r, V) y = Add(k, c)"""
+    after = "n = Gemm(x, W, b) r = {}(n) y = Gemm(r, V, c)"
+    monkeypatch.setattr(C._Prover, "_smt", lambda self, a, b, mk: mk(C.SKIPPED))
+    assert _layers(before, after.format("Relu"), c) == C.PROVED_LINEAR
+    assert _layers(before, after.format("Sigmoid"), c) != C.PROVED_LINEAR
+    # Within the tolerance is not equal: a later layer could make more of it.
+    c["b2"] = c["b"] + np.float32(2**-20)
+    close = after.format("Relu").replace("x, W, b", "x, W, b2")
+    assert _layers(before, close, c) != C.PROVED_LINEAR

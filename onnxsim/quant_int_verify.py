@@ -17,11 +17,10 @@ answers, per layer and with certificates, three questions:
    between the two routes is reported as an internal inconsistency, never ignored.
 2. **REQUANT-EXACT** (soundness for ``QLinear*``): the integer pipeline computes
    ``saturate(rne(fl32(acc) * fl32(sa*sb/sy)) + zy)``; the ideal (real-arithmetic)
-   specification computes ``saturate(rne(acc * sa*sb/sy) + zy)``. The two can only
-   differ where a half-way tie ``k + 1/2`` lies between the exact and the fp32
-   value, i.e. in a window of at most ``eps*|t|`` around each of at most 255
-   ties. That is a *finite* set of accumulators computed exactly
-   (:func:`requant_differences`), so the claim is decided for **all** accumulators
+   specification computes ``saturate(rne(acc * sa*sb/sy) + zy)``. Both only grow with
+   the accumulator, so they differ exactly between the places where one and the
+   other reach an output level. Those places are found for each level by
+   machine-checked code (:mod:`onnxsim.proved_arith`), so the claim is decided for **all** accumulators
    at once -- this decomposition (per-output dot product, plus the requantisation
    function checked once over its whole input range) is what scales to large
    layers. A differing accumulator is reported with an input that reaches it, or
@@ -57,7 +56,6 @@ What a verdict means -- so it is not over-read
 """
 
 import dataclasses
-import math
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -65,10 +63,11 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
+from onnxsim import proved_arith
+
 INT32_MIN = -(2**31)
 INT32_MAX = 2**31 - 1
 FP32_EXACT_INT = 2**24
-_U32 = Fraction(1, 2**24)  # unit roundoff of fp32 with round-to-nearest
 _MAX_REACH_CHECKS = 200  # candidate tie accumulators checked for reachability before giving up (bounds the cost)
 
 PROVED = "proved"
@@ -200,16 +199,6 @@ def requant_multiplier(sa: Any, sb: Any, sy: Any) -> Tuple[Fraction, Any]:
     return m_real, m32
 
 
-def requant_rel_eps(m_real: Fraction, m32: Any) -> Fraction:
-    """Sound relative error of the fp32 pipeline vs the exact one: ``|p - v| <= eps*|v|``.
-
-    ``p = fl(fl(acc) * m32)``: the cast contributes <= u, the multiply <= u, and the
-    multiplier itself differs from the exact one by ``|m32 - m| / m``.
-    """
-    e0 = abs(_frac(m32) - m_real) / m_real
-    return (1 + e0) * (1 + _U32) ** 2 - 1
-
-
 def requant_differences(
     m_real: Fraction,
     m32: Any,
@@ -222,51 +211,24 @@ def requant_differences(
 ) -> Optional[List[int]]:
     """Every accumulator in ``[acc_lo, acc_hi]`` where fp32 and exact requant differ.
 
-    Exact and complete: the two pipelines produce the same real number up to a
-    relative ``eps``, so their roundings can differ only if a tie ``t = k + 1/2`` lies
-    between them, hence only if ``|acc*m - t| <= eps*|t| / (1 - eps)``. Only ties whose
-    two neighbouring outputs are not both saturated matter, and there are at most
-    ``qmax - qmin`` of them. Each window is enumerated and both pipelines evaluated
-    exactly. Returns ``None`` if the windows hold more than ``max_candidates`` values
-    (then nothing is claimed).
+    Exact and complete, by the machine-checked comparison of :mod:`onnxsim.proved_arith`.
+    Returns ``None`` if there are more than ``max_candidates`` (then nothing is claimed).
     """
-    eps = requant_rel_eps(m_real, m32)
-    diffs: List[int] = []
-    seen = 0
-    for k in range(qmin - zy, qmax - zy):
-        t = Fraction(2 * k + 1, 2)
-        delta = eps * abs(t) / (1 - eps)
-        lo = max(acc_lo, math.ceil((t - delta) / m_real))
-        hi = min(acc_hi, math.floor((t + delta) / m_real))
-        if hi < lo:
-            continue
-        seen += hi - lo + 1
-        if seen > max_candidates:
-            return None
-        for acc in range(lo, hi + 1):
-            if fp32_requant(acc, m32, zy, qmin, qmax) != real_requant(
-                acc, m_real, zy, qmin, qmax
-            ):
-                diffs.append(acc)
-    return sorted(set(diffs))
+    r = proved_arith.requant_comparison(
+        [(m_real, _frac(m32), acc_lo, acc_hi)], zy, qmin, qmax
+    )[0]
+    if r.total() > max_candidates:
+        return None
+    return [acc for lo, hi in r.differ for acc in range(lo, hi + 1)]
 
 
 def dynamic_rel_error_bound(acc_abs_max: int) -> Fraction:
     """Relative error bound of ``Cast<float>(acc) * (Xs * Ws)`` vs the exact ``acc*Xs*Ws``.
 
-    ``fl(fl(acc) * fl(Xs*Ws))`` is ``acc*Xs*Ws*(1+d1)(1+d2)(1+d3)`` with ``|d_i| <= u``
-    (``d1 = 0`` when ``|acc| <= 2**24`` because the cast is then exact). The product
-    ``(1+d1)(1+d2)(1+d3)`` is multilinear in the ``d_i``, so its extremes over the box
-    are at the 8 corners; they are enumerated exactly. Sound for any operand values.
+    The product of a factor ``1 + 2**-24`` for each of the three roundings, less one; the
+    cast does not round when ``|acc| <= 2**24``. Machine-checked (:mod:`onnxsim.proved_arith`).
     """
-    u = _U32
-    d1s = [Fraction(0)] if acc_abs_max <= FP32_EXACT_INT else [-u, u]
-    worst = Fraction(0)
-    for a in d1s:
-        for b in (-u, u):
-            for c in (-u, u):
-                worst = max(worst, abs((1 + a) * (1 + b) * (1 + c) - 1))
-    return worst
+    return proved_arith.product_relative_error(acc_abs_max)
 
 
 # --------------------------------------------------------------------------
@@ -279,15 +241,12 @@ def accumulator_range(
 ) -> Tuple[int, int]:
     """Exact ``(min, max)`` of ``bias + sum_k w_k * d_k`` over ``d_k in [d_lo, d_hi]``.
 
-    ``w`` is the integer weight column already offset by its zero point. Each term
-    is independent, so the extremes sit at box vertices: ``max = P*d_hi - N*d_lo`` and
-    ``min = P*d_lo - N*d_hi`` where ``P``/``N`` are the sums of positive weights and
-    of absolute negative weights.
+    ``w`` is the integer weight column already offset by its zero point. The closed form is
+    the machine-checked one of :mod:`onnxsim.proved_arith`.
     """
-    wi = np.asarray(w, dtype=np.int64).reshape(-1)
-    p = int(wi[wi > 0].sum())
-    n = int((-wi[wi < 0]).sum())
-    return bias + p * d_lo - n * d_hi, bias + p * d_hi - n * d_lo
+    wi = np.asarray(w, dtype=np.int64).reshape(1, -1)
+    r = proved_arith.accumulator_ranges(wi, d_lo, d_hi, np.asarray([bias]))[0]
+    return r.lo, r.hi
 
 
 def _vertex_input(w: np.ndarray, d_lo: int, d_hi: int, maximise: bool) -> np.ndarray:
@@ -588,28 +547,6 @@ def _conv_geometry(
     return _Geometry(padded, interior, (h, w))
 
 
-def _bound_with_padding(
-    w: np.ndarray, d_lo: int, d_hi: int, padded: bool
-) -> Tuple[int, int, bool, bool]:
-    """``(min, max, min_exact_if_interior, max_exact_if_interior)`` of ``sum w_k d_k`` over a Conv tap set.
-
-    Padded taps contribute exactly 0 (the input is padded with its zero point, so
-    ``d = 0``). With padding present, a tap may be absent, so each term is clamped
-    towards 0 for the *bound*; the bound is attained iff no clamp was needed.
-    """
-    wi = np.asarray(w, dtype=np.int64).reshape(-1)
-    c_hi = np.maximum(wi * d_lo, wi * d_hi)
-    c_lo = np.minimum(wi * d_lo, wi * d_hi)
-    if not padded:
-        return int(c_lo.sum()), int(c_hi.sum()), True, True
-    return (
-        int(np.minimum(c_lo, 0).sum()),
-        int(np.maximum(c_hi, 0).sum()),
-        bool((c_lo <= 0).all()),
-        bool((c_hi >= 0).all()),
-    )
-
-
 # --------------------------------------------------------------------------
 # Layer analysis
 # --------------------------------------------------------------------------
@@ -762,36 +699,43 @@ def _extract_layer(
     )
 
 
+def _channel_ranges_and_fit(
+    layer: _Layer,
+) -> Tuple[List[int], List[int], List[bool], List[bool], bool]:
+    """Per-channel ``(min, max, min_attained, max_attained)`` of the int32 accumulator, and
+    whether it can never wrap in any channel.
+
+    Padded taps contribute exactly 0 (the input is padded with its zero point, so ``d = 0``).
+    With padding a tap may be absent, so the range is that of ``d = 0`` or in the box, and an
+    end of it is attained only if a window without padding reaches it and there is one.
+    """
+    bias = np.asarray(layer.bias, dtype=np.int64).reshape(-1)
+    if not (layer.is_conv and layer.geometry is not None and layer.geometry.padded):
+        rs = proved_arith.accumulator_ranges(layer.wq, layer.d_lo, layer.d_hi, bias)
+        yes = [True] * len(rs)
+        return (
+            [r.lo for r in rs],
+            [r.hi for r in rs],
+            yes,
+            yes,
+            all(r.fits_int32 for r in rs),
+        )
+    ps = proved_arith.padded_accumulator_ranges(layer.wq, layer.d_lo, layer.d_hi, bias)
+    interior = layer.geometry.interior is not None
+    return (
+        [r.lo for r in ps],
+        [r.hi for r in ps],
+        [r.lo_attained and interior for r in ps],
+        [r.hi_attained and interior for r in ps],
+        all(r.fits_int32 for r in ps),
+    )
+
+
 def _channel_ranges(
     layer: _Layer,
 ) -> Tuple[List[int], List[int], List[bool], List[bool]]:
     """Per-channel ``(min, max, min_attained, max_attained)`` of the int32 accumulator."""
-    mins: List[int] = []
-    maxs: List[int] = []
-    amin: List[bool] = []
-    amax: List[bool] = []
-    for c in range(layer.wq.shape[0]):
-        b = (
-            int(layer.bias[c])
-            if layer.bias.size > 1
-            else int(layer.bias.reshape(-1)[0])
-        )
-        if layer.is_conv and layer.geometry is not None:
-            lo, hi, e_lo, e_hi = _bound_with_padding(
-                layer.wq[c], layer.d_lo, layer.d_hi, layer.geometry.padded
-            )
-            interior = layer.geometry.interior is not None
-            mins.append(lo + b)
-            maxs.append(hi + b)
-            amin.append(e_lo and (interior or not layer.geometry.padded))
-            amax.append(e_hi and (interior or not layer.geometry.padded))
-        else:
-            lo, hi = accumulator_range(layer.wq[c], layer.d_lo, layer.d_hi, b)
-            mins.append(lo)
-            maxs.append(hi)
-            amin.append(True)
-            amax.append(True)
-    return mins, maxs, amin, amax
+    return _channel_ranges_and_fit(layer)[:4]
 
 
 def _conv_counterexample(
@@ -827,7 +771,7 @@ def _conv_counterexample(
 
 
 def _no_wrap_findings(layer: _Layer, z3_max_k: int, timeout_ms: int) -> List[Finding]:
-    mins, maxs, amin, amax = _channel_ranges(layer)
+    mins, maxs, amin, amax, fits = _channel_ranges_and_fit(layer)
     worst_hi = max(maxs)
     worst_lo = min(mins)
     c_hi = int(np.argmax(maxs))
@@ -840,7 +784,7 @@ def _no_wrap_findings(layer: _Layer, z3_max_k: int, timeout_ms: int) -> List[Fin
     )
     over_hi = worst_hi > INT32_MAX
     under_lo = worst_lo < INT32_MIN
-    if not over_hi and not under_lo:
+    if fits:
         detail = (
             f"every accumulator lies in [{worst_lo}, {worst_hi}] "
             f"(int32 is [{INT32_MIN}, {INT32_MAX}]; {taps} taps/channel, "
@@ -989,35 +933,50 @@ def _requant_findings(
             "closed form",
         )
     )
-    # Candidate tie accumulators per channel are exact (see requant_differences); which of them
-    # an input can actually reach is decided lazily -- the first reachable one is enough to
-    # refute "bit-exact", and re-checking thousands of candidates over a 70000-tap channel
-    # would only repeat the same answer.
-    candidates: List[Tuple[int, int]] = []
-    incomplete = False
+    # The accumulators of each channel that rescale differently are exact (proved_arith). Which of
+    # them an input can actually reach is decided lazily: the first reachable one is enough to
+    # refute "bit-exact", and re-checking thousands of candidates over a 70000-tap channel would
+    # only repeat the same answer.
     sw = rq["sw"]
+    scales = []
+    owners = []
     for c in range(layer.wq.shape[0]):
-        s_w = sw[c] if sw.size > 1 else sw[0]
-        m_real, m32 = requant_multiplier(rq["sa"], s_w, rq["sy"])
+        m_real, m32 = requant_multiplier(
+            rq["sa"], sw[c] if sw.size > 1 else sw[0], rq["sy"]
+        )
         lo, hi = max(mins[c], INT32_MIN), min(maxs[c], INT32_MAX)
-        diffs = requant_differences(m_real, m32, rq["zy"], qmin, qmax, lo, hi)
-        if diffs is None:
-            incomplete = True
-            continue
-        candidates += [(c, acc) for acc in diffs]
+        if lo <= hi:
+            scales.append((m_real, _frac(m32), int(lo), int(hi)))
+            owners.append(c)
+    try:
+        compared = proved_arith.requant_comparison(scales, int(rq["zy"]), qmin, qmax)
+    except ValueError as e:
+        out += [
+            Finding(kind, severity, SKIPPED, f"the multiplier is out of range: {e}")
+            for kind, severity in (
+                ("requant-1lsb", SOUNDNESS),
+                ("requant-bit-exact", INFORMATIONAL),
+            )
+        ]
+        return out
+    n_candidates = sum(r.total() for r in compared)
+    candidates = (
+        (c, acc)
+        for c, r in zip(owners, compared)
+        for a, b in r.differ
+        for acc in range(a, b + 1)
+    )
     reachable: Optional[Tuple[int, int, Optional[np.ndarray]]] = None
     undecided = 0
+    unknown = 0
     checked = 0
     orders: Dict[int, np.ndarray] = {}
     for c, acc in candidates:
-        if layer.is_conv or not reach_exact:
+        if layer.is_conv or not reach_exact or checked >= _MAX_REACH_CHECKS:
             # Reaching one specific accumulator through a convolution's tap structure is not decided
             # here, nor through a kernel whose accumulator is not a plain dot product.
-            undecided += 1
-            continue
-        if checked >= _MAX_REACH_CHECKS:
-            undecided += 1
-            continue
+            undecided = n_candidates - checked
+            break
         checked += 1
         b = int(layer.bias[c] if layer.bias.size > 1 else layer.bias[0])
         if c not in orders:
@@ -1029,40 +988,22 @@ def _requant_findings(
             reachable = (c, acc, d)
             break
         if status == "unknown":
-            undecided += 1
-    # Soundness: whatever differs, it differs by at most 1 LSB. Differences only occur at
-    # ties (enumerated above), and the fp32 value is within eps*|v| of the exact one;
-    # eps*|v| < 1 for every v the clamp can distinguish, so the roundings differ by <= 1.
-    worst_eps = max(
-        requant_rel_eps(
-            *requant_multiplier(rq["sa"], (sw[c] if sw.size > 1 else sw[0]), rq["sy"])
-        )
-        for c in range(layer.wq.shape[0])
-    )
-    reach_v = max(abs(qmin - rq["zy"]), abs(qmax - rq["zy"])) + 1
-    within = worst_eps * reach_v < 1
+            unknown += 1
+    undecided += unknown
+    off = [c for c, r in zip(owners, compared) if not r.within_one]
     out.append(
         Finding(
             "requant-1lsb",
             SOUNDNESS,
-            PROVED if within and not incomplete else SKIPPED,
-            f"fp32 requantisation is within relative {float(worst_eps):.3g} of the ideal value, so the "
-            f"integer output differs from the ideal specification by at most 1 LSB wherever it differs"
-            if within and not incomplete
-            else "could not bound the requantisation difference",
-            "tie-window enumeration",
+            SKIPPED if off else PROVED,
+            f"some accumulator of channel {off[0]} rescales to an output more than 1 LSB from the ideal one; "
+            "whether an input reaches it is not decided"
+            if off
+            else "no accumulator in range rescales to an output more than 1 LSB from the ideal one",
+            "machine-checked comparison",
         )
     )
-    if incomplete:
-        out.append(
-            Finding(
-                "requant-bit-exact",
-                INFORMATIONAL,
-                SKIPPED,
-                "too many candidate accumulators to enumerate",
-            )
-        )
-    elif reachable is not None:
+    if reachable is not None:
         c, acc, d = reachable
         cex = None
         if d is not None:
@@ -1073,9 +1014,9 @@ def _requant_findings(
                 INFORMATIONAL,
                 REFUTED,
                 f"accumulator {acc} of channel {c} is reachable and rounds differently from the ideal "
-                f"specification ({len(candidates)} candidate tie accumulators in total); a half-way tie that a "
+                f"specification ({n_candidates} candidate tie accumulators in total); a half-way tie that a "
                 f"runtime rounding half-away, or using a double multiplier, would resolve differently",
-                "tie-window enumeration (exact) + reachability witness",
+                "machine-checked comparison + reachability witness",
                 counterexample=cex,
             )
         )
@@ -1085,8 +1026,8 @@ def _requant_findings(
                 "requant-bit-exact",
                 INFORMATIONAL,
                 SKIPPED,
-                f"{len(candidates)} candidate tie accumulators; reachability of {undecided} could not be decided",
-                "tie-window enumeration (exact)",
+                f"{n_candidates} candidate tie accumulators; reachability of {undecided} could not be decided",
+                "machine-checked comparison",
             )
         )
     else:
@@ -1097,11 +1038,11 @@ def _requant_findings(
                 PROVED,
                 "the fp32 pipeline equals the ideal real-arithmetic requantisation for every reachable accumulator"
                 + (
-                    f" ({len(candidates)} candidate tie accumulators, none reachable)"
-                    if candidates
+                    f" ({n_candidates} candidate tie accumulators, none reachable)"
+                    if n_candidates
                     else ""
                 ),
-                "tie-window enumeration (exact)",
+                "machine-checked comparison",
             )
         )
     return out
@@ -1188,17 +1129,12 @@ def _dynamic_accumulator_range(
 ) -> Tuple[int, int, int, int]:
     """Exact ``(min, max, zp_at_min, zp_at_max)`` of ``sum w_k (xq_k - zp)`` with ``xq in [0,255]``, ``zp in [zp_lo, zp_hi]``.
 
-    For a fixed zero point the extremes are at vertices (``P*(255-zp) + N*zp`` for the
-    maximum); that is linear in ``zp``, so over the zero-point interval it is attained at an
-    endpoint. The activation codes and the zero point are *coupled* (one zero point for the
-    whole tensor), which is why this is tighter than ``255 * sum|w|``.
+    The activation codes and the zero point are *coupled* (one zero point for the whole
+    tensor), which is why this is tighter than ``255 * sum|w|``.
     """
-    wi = np.asarray(w, dtype=np.int64).reshape(-1)
-    p = int(wi[wi > 0].sum())
-    n = int((-wi[wi < 0]).sum())
-    best_hi = max(((p * (255 - z) + n * z), z) for z in (zp_lo, zp_hi))
-    best_lo = min(((-p * z - n * (255 - z)), z) for z in (zp_lo, zp_hi))
-    return best_lo[0], best_hi[0], best_lo[1], best_hi[1]
+    wi = np.asarray(w, dtype=np.int64).reshape(1, -1)
+    r = proved_arith.dynamic_accumulator_ranges(wi, zp_lo, zp_hi)[0]
+    return r.lo, r.hi, r.zero_point_at_lo, r.zero_point_at_hi
 
 
 def _dynamic_counterexample(
@@ -2069,16 +2005,11 @@ def _verify_dynamic(
     zp_lo, zp_hi = _dynamic_zero_points(
         fr if fr is not None and np.isfinite(fr[0]) and np.isfinite(fr[1]) else None
     )
-    mins, maxs, zmin, zmax = [], [], [], []
-    for c in range(w.shape[0]):
-        lo, hi, zl, zh = _dynamic_accumulator_range(w[c], zp_lo, zp_hi)
-        mins.append(lo)
-        maxs.append(hi)
-        zmin.append(zl)
-        zmax.append(zh)
+    ranges = proved_arith.dynamic_accumulator_ranges(w, zp_lo, zp_hi)
+    mins, maxs = [r.lo for r in ranges], [r.hi for r in ranges]
     worst_hi, worst_lo = max(maxs), min(mins)
     method = "closed form with the zero point coupled to the codes (exact)"
-    if worst_hi <= INT32_MAX and worst_lo >= INT32_MIN:
+    if all(r.fits_int32 for r in ranges):
         rep.findings.append(
             Finding(
                 "no-wrap",
@@ -2092,7 +2023,7 @@ def _verify_dynamic(
     else:
         over_hi = worst_hi > INT32_MAX
         c = int(np.argmax(maxs)) if over_hi else int(np.argmin(mins))
-        zp = zmax[c] if over_hi else zmin[c]
+        zp = ranges[c].zero_point_at_hi if over_hi else ranges[c].zero_point_at_lo
         val = worst_hi if over_hi else worst_lo
         cex = _dynamic_counterexample(w[c], zp, over_hi, x_name)
         wrapped = ((val - INT32_MIN) % 2**32) + INT32_MIN

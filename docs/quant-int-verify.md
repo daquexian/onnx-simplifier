@@ -8,6 +8,9 @@ integer form, with certificates instead of sampled inputs:
    (`requant-1lsb`, `dynamic-rel-error`, `weight-fidelity`, soundness findings; and the informational
    `requant-bit-exact`, `float-cast-exact`)
 
+The accumulator ranges behind the first answer, and the test for wrap-around itself, are machine-checked code: see
+[proved-arith.md](proved-arith.md).
+
 It understands `MatMulInteger`, `ConvInteger`, `QLinearMatMul`, `QLinearConv`, and onnxsim's own
 `DynamicQuantizeLinear -> MatMulInteger -> Cast -> Mul` chain (what `onnxsim.quantize_dynamic` emits).
 It complements, and does not replace, `onnxsim.precision_estimator` (which assumes the activation uses
@@ -113,7 +116,7 @@ weight-fidelity soundness proved
 | kind | severity | claim |
 |---|---|---|
 | `no-wrap` | soundness | for every input the layer can receive, the int32 accumulator stays inside `[-2**31, 2**31-1]` |
-| `requant-1lsb` | soundness | (`QLinear*`) wherever the integer output differs from the ideal real-arithmetic requantization, it differs by exactly one step, never more |
+| `requant-1lsb` | soundness | (`QLinear*`) wherever the integer output differs from the ideal real-arithmetic requantization, it differs by exactly one step, never more ([machine-checked](proved-arith.md#rescaling-an-accumulator)) |
 | `dynamic-rel-error` | soundness | (dynamic chain) `Cast<float>(acc) * (Xs * Ws)` is within a stated relative error of the exact `acc * Xs * Ws`, for every operand value |
 | `weight-fidelity` | soundness | (needs `reference_model`) every integer weight is the round-to-nearest quantization of a reference weight |
 | `requant-bit-exact` | informational | the fp32 requantization equals the ideal one for every reachable accumulator, or else a reachable *tie hazard* is listed |
@@ -148,11 +151,11 @@ That is tighter than the naive `255 * sum|w|`.
 
 **Requantization is checked for all accumulators at once.** The runtime computes
 `saturate(rne(fl32(acc) * m32) + zy)`; the ideal specification computes `saturate(rne(acc * m) + zy)` in exact
-arithmetic. The two real numbers differ by at most a relative `eps` (the cast, the multiply, and the multiplier's
-own rounding), so their roundings can differ only if a half-way tie `t = k + 1/2` lies between them, i.e. only if
-`|acc*m - t| <= eps*|t| / (1 - eps)`. There are at most `qmax - qmin` ties, so the candidate accumulators are
-a finite, small set; `requant_differences` enumerates each window and evaluates both pipelines exactly. The test
-suite checks the enumerated set against exhaustive evaluation of every accumulator in a 120,000-wide range.
+arithmetic. `requant_differences` finds every accumulator where the two differ, with
+[machine-checked code](proved-arith.md#rescaling-an-accumulator) that does not try them one by one: the output only
+ever grows (or only falls) with the accumulator, so between two outputs there is one place where each side steps, and
+the accumulators in between are those that differ. The test suite compares the set with every accumulator in a
+120,000-wide range.
 This is the decomposition that scales: a per-output dot product plus one function checked once over its
 whole input range, instead of a proof per layer size.
 

@@ -24,17 +24,15 @@
 #include "dlpack/dlpack.h"
 #include "dlpack_bridge.h"
 #include "onnxsim.h"
+#include "proved_arith.h"
 
 namespace {
 
 // MatMulInteger's operands are uint8 (activation, offset by a zero-point
 // of 128) and int8 (weight) -- see llm_int8.py's own module docstring.
 // The worst-case per-term product magnitude is therefore 127 * 255, so
-// past this many reduction terms the int32 accumulator could wrap around
-// in the worst case. Mirrors llm_int8.py's own
-// _MAX_SAFE_INT32_REDUCTION_DEPTH exactly.
-constexpr int64_t kMaxSafeInt32ReductionDepth =
-    (2147483647LL) / (127 * 255);  // 66353
+// past MaxSafeInt32Depth() reduction terms the int32 accumulator could wrap
+// around in the worst case.
 
 // --- MatMul/vanilla-Gemm matching, protobuf level --------------------------
 //
@@ -427,7 +425,7 @@ onnx::ModelProto ApplyLlmInt8(
       continue;  // Nothing to decompose.
     }
     if (static_cast<int64_t>(regular_idx.size()) >
-        kMaxSafeInt32ReductionDepth) {
+        onnxsim::MaxSafeInt32Depth()) {
       continue;  // MatMulInteger's int32 accumulator could overflow.
     }
     const int64_t no = static_cast<int64_t>(outlier_idx.size());
