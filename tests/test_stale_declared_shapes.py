@@ -68,9 +68,7 @@ def test_stale_shape_on_consumed_output(stale, rewriter):
 
 
 def test_stale_value_info():
-    model = _model(
-        _PYRAMID.format(outputs="float[1,3,16,24] z"), [("y", [1, 3, 5, 7])]
-    )
+    model = _model(_PYRAMID.format(outputs="float[1,3,16,24] z"), [("y", [1, 3, 5, 7])])
     simplified, _ = onnxsim.simplify(model)
     onnx.checker.check_model(simplified, full_check=True)
 

@@ -42,8 +42,7 @@ bool DropContradictedShapesOnGraph(
     // A custom op's schema may only guess (bev_pool_v2 assumes one level unless
     // told otherwise), so its declared shape is the better source, for this
     // pass's own inference of the consumers too.
-    const bool custom =
-        !node->domain().empty() && node->domain() != "ai.onnx";
+    const bool custom = !node->domain().empty() && node->domain() != "ai.onnx";
     for (onnx::Value* v : node->outputs()) {
       if (custom && v->has_sizes()) {
         continue;
