@@ -11,8 +11,8 @@ Storage is **model-level** ``metadata_props``, one entry per tensor::
     onnxsim.range.<tensor name> = {"min": <number | nested list | null>,
                                    "max": <number | nested list | null>}
 
-not per-input/per-output ``ValueInfoProto.metadata_props``: ``simplify`` drops
-those (checked), while model-level entries survive. ``null`` means unbounded on
+not per-input/per-output ``ValueInfoProto.metadata_props``: those need IR version
+10, while model-level entries work in every model. ``null`` means unbounded on
 that side. Lists must broadcast to the tensor's shape, so a per-channel range for
 an NCHW image is written ``[[[[0.0]], [[0.0]], [[0.0]]]]`` (shape ``[1, 3, 1, 1]``),
 which :func:`set_range` builds for you from any numpy array.

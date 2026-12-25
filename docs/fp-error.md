@@ -244,8 +244,8 @@ print("no range  :", certify.certify(model, model, atol="certified").outputs)
 ```
 
 ```
-default   : {'y': 'proved-congruence'} (real arithmetic, atol=1e-5, rtol=1e-4)
-certified : {'y': 'proved-fp32'} | real arithmetic was: {'y': 'proved-congruence'}
+default   : {'y': 'proved-bound'} (real arithmetic, atol=1e-5, rtol=1e-4)
+certified : {'y': 'proved-fp32'} | real arithmetic was: {'y': 'proved-bound'}
   fp32 tolerance X   = 1.68e-04
     real part        = 1.34e-06
     roundoff (orig)  = 9.71e-05
