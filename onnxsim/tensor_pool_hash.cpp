@@ -195,6 +195,12 @@ std::string RawDigest(HashAlgorithm algo, std::string_view data) {
   throw std::invalid_argument("tensor_pool: unknown HashAlgorithm enumerator");
 }
 
+std::string Sha256OfChunks(const std::vector<std::string_view>& chunks) {
+  Sha256 hash;
+  for (std::string_view chunk : chunks) hash.Update(chunk);
+  return hash.Finalize();
+}
+
 std::string ContentDigest(HashAlgorithm algo, int32_t dtype,
                           const std::vector<int64_t>& shape,
                           std::string_view data) {

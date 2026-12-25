@@ -77,6 +77,9 @@ HashAlgorithm ParseHashAlgorithm(std::string_view name);
 // dtype/shape.
 std::string RawDigest(HashAlgorithm algo, std::string_view data);
 
+// SHA-256 of the concatenation of `chunks`.
+std::string Sha256OfChunks(const std::vector<std::string_view>& chunks);
+
 // Digest of `dtype` + `shape` + `data`, domain-separated so two tensors
 // with identical raw bytes but different dtype/shape never collide by
 // construction (not just by the underlying hash's own collision

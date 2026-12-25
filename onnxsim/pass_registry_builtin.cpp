@@ -21,6 +21,7 @@
 #include "pass_registry.h"
 #include "ported_analysis_checks.h"
 #include "ported_calib_correction.h"
+#include "ported_fitq.h"
 #include "ported_fp_error.h"
 #include "ported_full_qdq.h"
 #include "ported_fusion.h"
@@ -3914,6 +3915,7 @@ void RegisterBuiltinPasses() {
   RegisterQuarkGraphsPasses();
   RegisterReconstructPasses();
   RegisterGgufReconstructPasses();
+  RegisterFitqPasses();
   RegisterFullQdqPasses();
   RegisterQuarkRotationPasses();
   RegisterQuarkQdqPasses();

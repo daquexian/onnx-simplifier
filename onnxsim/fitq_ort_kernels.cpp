@@ -1,5 +1,5 @@
 // An ONNX Runtime custom-op library with native CPU kernels for the
-// ai.onnxsim.fitq operators TrellisDecode_<code> (onnxsim/fitq_ops.py). Load it
+// ai.onnxsim.fitq operators TrellisDecode_<code> (ported_fitq.h). Load it
 // with SessionOptions::RegisterCustomOpsLibrary, or from Python with
 // onnxsim.register_fitq_kernels(). ONNX Runtime prefers these kernels to the
 // function bodies stored in the model.
