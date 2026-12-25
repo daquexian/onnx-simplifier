@@ -232,7 +232,8 @@ def test_fuse_consecutive_mul_per_channel():
 def test_fuse_matmul_add_bias_into_gemm_batched():
     # A rank-3 linear layer MatMul(X[2,3,4], W[4,5]) + b[5] that the 2-D-only
     # fuse_matmul_add_bias_into_gemm cannot fuse becomes a Gemm (with reshape
-    # scaffolding), so no batched MatMul remains.
+    # scaffolding), so no batched MatMul remains. The default backend leaves it
+    # alone: one layer on its own only gets longer.
     w = _f32(np.random.randn(4, 5), "W")
     b = _f32(np.random.randn(5), "B")
     model = _model(
@@ -245,9 +246,96 @@ def test_fuse_matmul_add_bias_into_gemm_batched():
         """,
         initializer=[w, b],
     )
-    sim, ops = _simplify(model)
+    sim, ops = _simplify(model, gemm_fusion_backend="unrestricted")
     assert ops["Gemm"] >= 1
     assert "MatMul" not in ops
+
+    _, ops = _simplify(model)
+    assert ops == {"MatMul": 1, "Add": 1}
+
+
+def _two_linear_layers(between):
+    return _model(
+        f"""
+        g (float[2,3,4] X) => (float[2,3,4] Y)
+        {{
+          Z1 = MatMul(X, W1)
+          A = Add(Z1, B1)
+          {between}
+          Z2 = MatMul(H, W2)
+          Y = Add(Z2, B2)
+        }}
+        """,
+        initializer=[
+            _f32(np.random.randn(4, 5), "W1"),
+            _f32(np.random.randn(5), "B1"),
+            _f32(np.random.randn(5, 4), "W2"),
+            _f32(np.random.randn(4), "B2"),
+            _f32(np.random.randn(5), "gamma"),
+        ],
+    )
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_when_the_reshapes_cancel():
+    # Only element-wise ops between two layers: the inner Reshapes cancel, so
+    # there are as many nodes as before.
+    _, ops = _simplify(_two_linear_layers("S = Sigmoid(A) H = Mul(S, gamma)"))
+    assert ops == {"Reshape": 2, "Gemm": 2, "Sigmoid": 1, "Mul": 1}
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_keeps_matmul_around_grn():
+    # The global response normalization of a ConvNeXt V2 block reduces over a
+    # leading dim, which no longer exists between the Reshapes, so none cancels.
+    _, ops = _simplify(
+        _two_linear_layers(
+            """
+            N = ReduceL2<axes = [1]>(A)
+            S = Mul(A, N)
+            H = Add(S, A)
+            """
+        )
+    )
+    assert ops["MatMul"] == 2
+    assert "Gemm" not in ops and "Reshape" not in ops
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_next_to_a_reshape():
+    # The Reshape that restores the leading dims merges with the one after it,
+    # e.g. the split into heads after a query projection.
+    model = _model(
+        """
+        g (float[2,3,4] X) => (float[2,3,5,1] Y)
+        {
+          Z = MatMul(X, W)
+          A = Add(Z, B)
+          Y = Reshape(A, shape)
+        }
+        """,
+        initializer=[
+            _f32(np.random.randn(4, 5), "W"),
+            _f32(np.random.randn(5), "B"),
+            onnx.numpy_helper.from_array(np.array([2, 3, 5, 1]), "shape"),
+        ],
+    )
+    _, ops = _simplify(model)
+    assert ops == {"Reshape": 2, "Gemm": 1}
+
+
+def test_fuse_matmul_add_bias_into_gemm_batched_before_a_split():
+    # Attention head pruning finds a joint query/key/value projection by its Gemm.
+    model = _model(
+        """
+        g (float[2,3,4] X) => (float[2,3,3] P, float[2,3,3] Q)
+        {
+          Z = MatMul(X, W)
+          A = Add(Z, B)
+          P, Q = Split<axis = -1>(A)
+        }
+        """,
+        initializer=[_f32(np.random.randn(4, 6), "W"), _f32(np.random.randn(6), "B")],
+    )
+    _, ops = _simplify(model)
+    assert ops["Gemm"] == 1
 
 
 def test_fuse_matmul_add_bias_into_gemm_batched_dynamic_many_matches():
@@ -319,7 +407,9 @@ def test_fuse_matmul_add_bias_into_gemm_batched_one_dynamic_dim():
         ("2,height,6", (2, 3, 6, 4)),
     ):
         sim, ops = _simplify(
-            _linear_layer(x_shape), test_input_shapes={"X": test_shape}
+            _linear_layer(x_shape),
+            test_input_shapes={"X": test_shape},
+            gemm_fusion_backend="unrestricted",
         )
         assert ops == {"Reshape": 2, "Gemm": 1}, x_shape
 
@@ -341,8 +431,10 @@ def test_fuse_matmul_add_bias_into_gemm_batched_keeps_matmul_when_shape_is_dynam
 def test_fuse_matmul_add_bias_into_gemm_batched_zero_dim_beside_dynamic_dim():
     # Reshape cannot infer -1 next to a zero dim, so this must not take the
     # constant-shape path.
-    _, ops = _simplify(_linear_layer("batch,0"), check_n=0)
-    assert "Gemm" not in ops
+    _, ops = _simplify(
+        _linear_layer("batch,0"), check_n=0, gemm_fusion_backend="unrestricted"
+    )
+    assert ops["Shape"] == 1
 
 
 # --------------------------------------------------------------------------- #

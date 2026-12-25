@@ -52,7 +52,7 @@ def simplify_isolated(model, *pass_names, check_n=3):
     return sim_model, collections.Counter(n.op_type for n in sim_model.graph.node)
 
 
-def simplify_isolated_extra(model, *pass_names, check_n=3):
+def simplify_isolated_extra(model, *pass_names, check_n=3, **kwargs):
     """Like ``simplify_isolated``, but for opt-in ("other") passes -- ones not
     part of the default set, which must be named via ``extra_optimizers`` to
     run at all (see ``onnxsim --list-other-optimizers``). Every default pass
@@ -67,6 +67,7 @@ def simplify_isolated_extra(model, *pass_names, check_n=3):
         check_n=check_n,
         extra_optimizers=sorted(names),
         skipped_optimizers=sorted(C._list_optimizers()),
+        **kwargs,
     )
     assert check_ok, "simplified model failed onnxsim's own equivalence check"
     return sim_model, collections.Counter(n.op_type for n in sim_model.graph.node)

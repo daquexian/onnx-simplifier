@@ -36,9 +36,18 @@
 //     That trades MatMul + Add for seven nodes, so under the default
 //     GemmFusionBackend::kOrtCpu the pass leaves such a MatMul alone;
 //     kUnrestricted still rewrites it.
+//
+// Under kOrtCpu the pass also leaves a MatMul alone when neither Reshape would
+// go away again, since MatMul + Add then becomes three nodes and runs no
+// faster. A Reshape goes away when it meets another one, or when only
+// element-wise ops are between it and another such linear layer (see
+// eliminate_reshape_around_elementwise.h). A ConvNeXt V2 block has neither: its
+// GRN between the two layers reduces over the leading dims.
 
+#include <unordered_set>
 #include <vector>
 
+#include "eliminate_reshape_around_elementwise.h"
 #include "gemm_fusion_backend.h"
 #include "onnx/common/assertions.h"
 #include "onnxoptimizer/pass.h"
@@ -119,7 +128,7 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
     return -1;
   }
 
-  bool patternMatchPredicate(Node* node) override {
+  static bool IsFusible(Node* node) {
     const int mm_idx = MatMulOperandIndex(node);
     if (mm_idx < 0) {
       return false;
@@ -195,6 +204,100 @@ struct FuseMatMulAddBiasIntoGemmBatched final : public PredicateBasedPass {
       }
     }
     return true;
+  }
+
+  using Elementwise = EliminateReshapeAroundElementwise;
+
+  // Whether ``node`` is the bias Add of a linear layer that this pass rewrites,
+  // or the Reshape it has already become.
+  static bool IsLinearOutput(Node* node) {
+    return IsFusible(node) || (node->kind() == kReshape &&
+                               CheckKind(node->input(0)->node(), kGemm));
+  }
+
+  // Whether only element-wise ops lie between ``x``, the input of a linear
+  // layer, and the outputs of other linear layers, so that the Reshapes on both
+  // sides cancel. The conditions are those of
+  // eliminate_reshape_around_elementwise. ``source``, if given, has to be one
+  // of those outputs.
+  static bool ComesFromLinear(const Value* x, const Node* reader,
+                              const Value* source = nullptr) {
+    for (const auto& d : x->sizes()) {
+      if (!d.is_int) return false;
+    }
+    std::unordered_set<const Node*> region = {reader};
+    std::vector<const Value*> pending = {x};
+    bool from_linear = false;
+    bool from_source = source == nullptr;
+    while (!pending.empty()) {
+      const Value* v = pending.back();
+      pending.pop_back();
+      for (const auto& use : v->uses()) {
+        if (region.count(use.user) == 0) return false;
+      }
+      Node* producer = const_cast<Node*>(v->node());
+      if (IsLinearOutput(producer)) {
+        from_linear = true;
+        from_source |= v == source;
+        continue;
+      }
+      if (!Elementwise::IsElementwise(producer) || !v->has_sizes() ||
+          !Elementwise::SameShape(v->sizes(), x->sizes())) {
+        return false;
+      }
+      region.insert(producer);
+      for (const Value* in : producer->inputs()) {
+        if (Elementwise::IsTrailingBroadcastConstant(in)) continue;
+        if (region.count(in->node()) == 0) pending.push_back(in);
+      }
+    }
+    return from_linear && from_source;
+  }
+
+  // Whether another linear layer reads ``out`` through element-wise ops only.
+  static bool GoesToLinear(const Value* out) {
+    std::unordered_set<const Node*> seen;
+    std::vector<const Value*> pending = {out};
+    while (!pending.empty()) {
+      const Value* v = pending.back();
+      pending.pop_back();
+      for (const auto& use : v->uses()) {
+        Node* user = use.user;
+        if (!seen.insert(user).second) continue;
+        if (user->kind() == kMatMul && use.offset == 0) {
+          const auto uses = user->output()->uses();
+          if (uses.size() == 1 && IsFusible(uses[0].user) &&
+              ComesFromLinear(v, user, out)) {
+            return true;
+          }
+        } else if (Elementwise::IsElementwise(user)) {
+          pending.push_back(user->output());
+        }
+      }
+    }
+    return false;
+  }
+
+  static bool IsWorthRewriting(Node* add) {
+    Node* matmul = add->input(MatMulOperandIndex(add))->node();
+    const Value* x = matmul->input(0);
+    if (CheckKind(x->node(), kReshape) && x->uses().size() == 1) return true;
+    const auto uses = add->output()->uses();
+    bool only_reshaped = !uses.empty();
+    for (const auto& use : uses) {
+      // Not a Reshape, but attention head pruning (pruning.py) recognizes the
+      // joint query/key/value projection before a Split by its Gemm.
+      if (use.user->kind() == Symbol("Split")) return true;
+      only_reshaped &= use.user->kind() == kReshape && use.offset == 0;
+    }
+    return only_reshaped || ComesFromLinear(x, matmul) ||
+           GoesToLinear(add->output());
+  }
+
+  bool patternMatchPredicate(Node* node) override {
+    return IsFusible(node) && (onnxsim::GetGemmFusionBackend() !=
+                                   onnxsim::GemmFusionBackend::kOrtCpu ||
+                               IsWorthRewriting(node));
   }
 
   bool runTransform(Node* n, Graph& graph,
