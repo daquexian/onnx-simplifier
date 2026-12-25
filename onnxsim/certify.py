@@ -1623,9 +1623,9 @@ class _Prover:
                 la = _layer(space, a, whole)
                 lb = la if a == b else la and _layer(space, b, whole)
                 if la is not None and lb is not None and la.key == lb.key:
-                    return [
-                        (la.data, lb.data)
-                    ], lambda facts: self._layer_fact(facts[0], a, b, whole) or same
+                    return [(la.data, lb.data)], lambda facts: self._layer_fact(
+                        facts[0], a, b, whole
+                    ) or same
 
         same_op = (
             (da.domain, da.name, da.attrs, da.out_index)
