@@ -243,8 +243,8 @@ def test_same_computation():
         same_computation(classes, first, ["0"])
 
 
-def test_layers_within_against_the_corners_of_the_box():
-    from onnxsim.proved_arith import layers_within
+def test_reach_layer_against_the_corners_of_the_box():
+    from onnxsim.proved_arith import reach_layer, same_tensor, within
 
     rng = np.random.default_rng(0)
     seen = set()
@@ -264,8 +264,10 @@ def test_layers_within_against_the_corners_of_the_box():
                 one = (one + Fraction(b[k])) * Fraction(s[k]) + Fraction(t[k])
                 two = sum(Fraction(a) * Fraction(z) for a, z in zip(v[k], x))
                 worst = max(worst, abs(one - two - Fraction(c[k])))
+        fact = reach_layer(same_tensor((lo, hi)), (w, b, [(s, t)]), (v, c, []))
+        assert worst <= fact.difference <= float(worst) * (1 + 1e-12)
         for tolerance in (float(worst) * 0.999, float(worst) * 1.001):
-            answer = layers_within(tolerance, (lo, hi), (w, b, [(s, t)]), (v, c, []))
+            answer = within(fact, tolerance)
             assert answer == (worst <= Fraction(tolerance))
             seen.add(answer)
     assert seen == {True, False}

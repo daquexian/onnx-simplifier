@@ -17,11 +17,12 @@ works in four layers, cheapest first:
    the same attributes, it is enough to prove their inputs pairwise equal. This
    keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
    ``Conv``) out of the solver.
-   **Folded constants.** Before that, two tensors that are both one ``Conv``, ``MatMul`` or
-   ``Gemm`` of the same input, with per-channel constants applied after it or folded into its
-   weights, are compared by machine-checked code (``docs/proved-arith.md``): the greatest
-   difference over the input's range, or over every input, is at most ``atol``. The verdict is
-   ``proved-linear``. It holds at full size, and decides nothing when the bound is missed.
+   **Bounded difference.** Before that, machine-checked rules (``docs/proved-arith.md``) carry
+   the range of each tensor and the greatest difference between the models from operator to
+   operator: through ``Conv``, ``MatMul`` and ``Gemm`` with constants folded into the weights,
+   ``Relu``, ``Clip``, sums, pooling and operators that only move elements. If the difference
+   of an output is at most ``atol`` for every input in the range, the verdict is
+   ``proved-bound``. The bound grows with each layer, and decides nothing when it is missed.
 3. **SMT window.** What is left -- the region a pass actually rewrote -- is
    encoded over exact rationals (Z3 reals) between shared cut points, and Z3 is
    asked for an input where the two sides differ by more than ``atol + rtol*|b|``.
@@ -75,7 +76,8 @@ works in four layers, cheapest first:
    runs as before (default thresholds) and each proved output is then given the certified
    tolerance ``X = t + roundoff(orig) + roundoff(simplified)``, where ``t`` is the smaller of
    the zonotope bound on ``|orig - simplified|`` and the bound the proof itself established
-   (``0`` for a structural proof, ``atol + rtol * max|simplified|`` for an SMT/shrink proof;
+   (``0`` for a structural proof, ``atol + rtol * max|simplified|`` for an SMT/shrink proof,
+   the machine-checked bound of step 2 where there is one;
    a *congruence* proof is not used, see below), and the roundoff terms come from
    ``onnxsim.fp_error.roundoff_bound``. The verdict is ``proved-fp32``, which counts as
    proved; the real-arithmetic verdicts stay available as ``CertifyReport.real_outputs``.
@@ -117,7 +119,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import onnx
@@ -130,7 +132,7 @@ from onnxsim import proved_arith
 NEEDS_RANGES_HINT = "no input_ranges given"
 PROVED_STRUCTURAL = "proved-structural"
 PROVED_CONGRUENCE = "proved-congruence"
-PROVED_LINEAR = "proved-linear"
+PROVED_BOUND = "proved-bound"
 PROVED_SMT = "proved-smt"
 PROVED_REDUCED = "proved-reduced"
 PROVED_AFFINE = "proved-affine"
@@ -270,6 +272,7 @@ class _Space:
         self.graphs: List[List[str]] = []
         self.defs: List[_Def] = []
         self.shape: Dict[int, Optional[Tuple[int, ...]]] = {}
+        self.dims: Dict[int, _Dims] = {}
         self.dtype: Dict[int, Optional[int]] = {}
 
     def intern(self, op: int, args: Tuple[int, ...], make) -> int:
@@ -313,12 +316,25 @@ def _subgraphs(node: onnx.NodeProto) -> List[onnx.GraphProto]:
     return out
 
 
+#: The sizes of a tensor, None for one that is not known; None when their number is not.
+_Dims = Optional[Tuple[Optional[int], ...]]
+
+
+def _known(dims: _Dims) -> Optional[Tuple[int, ...]]:
+    known = tuple(d for d in dims or () if d is not None)
+    return known if dims is not None and len(known) == len(dims) else None
+
+
 def _shapes(model: onnx.ModelProto) -> Dict[str, Tuple[Optional[Tuple[int, ...]], int]]:
+    return {name: (_known(dims), elem) for name, (dims, elem) in _dims(model).items()}
+
+
+def _dims(model: onnx.ModelProto) -> Dict[str, Tuple[_Dims, int]]:
     try:
         inferred = onnx.shape_inference.infer_shapes(model)
     except Exception:
         inferred = model
-    out: Dict[str, Tuple[Optional[Tuple[int, ...]], int]] = {}
+    out: Dict[str, Tuple[_Dims, int]] = {}
     g = inferred.graph
     for vi in list(g.input) + list(g.value_info) + list(g.output):
         tt = vi.type.tensor_type
@@ -326,8 +342,7 @@ def _shapes(model: onnx.ModelProto) -> Dict[str, Tuple[Optional[Tuple[int, ...]]
             out[vi.name] = (None, tt.elem_type)
             continue
         dims = [d.dim_value if d.HasField("dim_value") else None for d in tt.shape.dim]
-        known = tuple(d for d in dims if d is not None)
-        out[vi.name] = (known if len(known) == len(dims) else None, tt.elem_type)
+        out[vi.name] = (tuple(dims), tt.elem_type)
     for t in g.initializer:
         out[t.name] = (tuple(t.dims), t.data_type)
     return out
@@ -862,7 +877,34 @@ class _Encoder:
 # --------------------------------------------------------------------------
 
 _LAYER_MAX_WEIGHTS = 4_000_000
-_LAYER_CHUNK = 200_000  # weights in one call
+_LAYER_CHUNK = 200_000
+# How many weights the rules that bound the difference of the models may read in all.
+_FACTS_MAX_WEIGHTS = 30_000_000
+_REAL = (
+    onnx.TensorProto.FLOAT,
+    onnx.TensorProto.DOUBLE,
+    onnx.TensorProto.FLOAT16,
+    onnx.TensorProto.BFLOAT16,
+)
+_ZERO = proved_arith.Fact("0 0 0 0 0 0")  # a zero in both models
+# Each element of the output is an element of the first input, the other inputs saying which.
+_CHOOSE = {
+    "DepthToSpace",
+    "Expand",
+    "Flatten",
+    "Gather",
+    "GatherElements",
+    "GatherND",
+    "Identity",
+    "Reshape",
+    "Slice",
+    "SpaceToDepth",
+    "Split",
+    "Squeeze",
+    "Tile",
+    "Transpose",
+    "Unsqueeze",
+}  # weights in one call
 
 
 @dataclasses.dataclass
@@ -886,9 +928,132 @@ class _Layer:
         )
 
 
-def _layer(space: _Space, i: int) -> Optional[_Layer]:
+def _elementwise(space: _Space, i: int, after: List[tuple]) -> Optional[_Layer]:
+    """``y * s + t`` for each of ``after``, the last first, on every element of tensor ``i``."""
+    shape = space.dims.get(i)
+    if not after or shape is None or i < 0:
+        return None
+    if space.defs[i].value is not None:
+        return None
+    pairs = []
+    for s, t, along_1 in reversed(after):
+        if along_1:
+            if len(shape) < 2:
+                return None
+            s, t = (np.reshape(c, (-1,) + (1,) * (len(shape) - 2)) for c in (s, t))
+        pairs.append((np.asarray(s), np.asarray(t)))
+    try:
+        wide = np.broadcast_shapes(*(c.shape for pair in pairs for c in pair))
+    except ValueError:
+        return None
+    # The constants must not add elements: element k of the output is made of element k.
+    if len(wide) > len(shape) or any(
+        n != 1 and n != m for n, m in zip(wide[::-1], shape[::-1])
+    ):
+        return None
+    size = int(np.prod(wide, dtype=np.int64))
+    if size == 0 or size > _LAYER_MAX_WEIGHTS:
+        return None
+    while wide and wide[0] == 1:
+        wide = wide[1:]
+    rows = [
+        tuple(
+            np.broadcast_to(
+                c,
+                (1,) * (c.ndim - len(wide)) + wide
+                if c.ndim <= len(wide)
+                else c.shape[: c.ndim - len(wide)] + wide,
+            ).reshape(-1)
+            for c in pair
+        )
+        for pair in pairs
+    ]
+    return _Layer(
+        ("elementwise", wide), i, False, np.ones((size, 1)), np.zeros(size), rows
+    )
+
+
+#: What a step makes of the facts about the inputs it lists.
+_Step = Tuple[
+    List[int], Callable[[List[proved_arith.Fact]], Optional[proved_arith.Fact]]
+]
+
+
+def _steps(space: _Space, d: "_Def") -> Optional[_Step]:
+    """An operator whose inputs may differ between the models; those not listed may not."""
+    attrs, ins = _node_attrs(d), d.inputs
+    shape = space.dims.get(ins[0]) if ins and ins[0] >= 0 else None
+
+    def number(k: int) -> Optional[float]:
+        value = space.defs[ins[k]].value if k < len(ins) and ins[k] >= 0 else None
+        if value is None or value.size != 1 or value.dtype.kind != "f":
+            return None
+        return float(value.reshape(-1)[0])
+
+    def limits(lo: float, hi: float) -> Optional[_Step]:
+        if np.isnan(lo) or np.isnan(hi):
+            return None
+
+        def run(facts):
+            fact = facts[0]
+            if np.isfinite(lo):
+                fact = proved_arith.reach("max", fact, limit=lo)
+            if np.isfinite(hi) and fact is not None:
+                fact = proved_arith.reach("min", fact, limit=hi)
+            return fact
+
+        return [0], run
+
+    if d.name == "Relu":
+        return limits(0.0, np.inf)
+    if d.name == "Clip":
+        if len(ins) == 1:
+            return limits(attrs.get("min", -np.inf), attrs.get("max", np.inf))
+        lo = number(1) if ins[1] >= 0 else -np.inf
+        hi = number(2) if len(ins) > 2 and ins[2] >= 0 else np.inf
+        return None if lo is None or hi is None else limits(lo, hi)
+    if d.name == "Neg":
+        return [0], lambda facts: proved_arith.reach("negate", facts[0])
+    if d.name in ("Add", "Sum"):
+        return list(range(len(ins))), lambda facts: proved_arith.reach("add", *facts)
+    if d.name == "Sub":
+
+        def subtract(facts):
+            other = proved_arith.reach("negate", facts[1])
+            return other and proved_arith.reach("add", facts[0], other)
+
+        return [0, 1], subtract
+    if d.name in _CHOOSE:
+        return [0], lambda facts: facts[0]
+    if d.name == "Concat":
+        every = list(range(len(ins)))
+        return every, lambda facts: proved_arith.reach("join", *facts)
+    if d.name == "Where":
+        return [1, 2], lambda facts: proved_arith.reach("join", *facts)
+
+    # The greatest element or the mean of a window, which must not be empty.
+    if shape is None or 0 in shape or d.out_index != 0:
+        return None
+    if d.name in ("GlobalMaxPool", "ReduceMax", "GlobalAveragePool", "ReduceMean"):
+        return [0], lambda facts: facts[0]
+    if d.name in ("MaxPool", "AveragePool"):
+        pads = attrs.get("pads", ())
+        if attrs.get("ceil_mode", 0) or attrs.get("auto_pad", b"NOTSET") != b"NOTSET":
+            return None
+        if any(n != 1 for n in attrs.get("dilations", ())):
+            return None
+        if any(p >= n for p, n in zip(pads, tuple(attrs["kernel_shape"]) * 2)):
+            return None
+        if d.name == "AveragePool" and any(pads):  # the padding may count as zeros
+            return [0], lambda facts: proved_arith.reach("join", facts[0], _ZERO)
+        return [0], lambda facts: facts[0]
+    return None
+
+
+def _layer(space: _Space, i: int, whole: bool = True) -> Optional[_Layer]:
     """Tensor ``i`` as a Conv, MatMul or Gemm of constant weights followed by operators with
-    constants of one value for each channel; None for anything else."""
+    constants of one value for each channel. Or else operators with constants alone, as a layer
+    of one weight per element of the constants; only the last operator, if not ``whole``."""
 
     def const(k: int) -> Optional[np.ndarray]:
         value = space.defs[k].value if k >= 0 else None
@@ -901,10 +1066,14 @@ def _layer(space: _Space, i: int) -> Optional[_Layer]:
     while True:
         d = space.defs[i]
         if d.kind != "op" or d.domain not in ("", "ai.onnx"):
-            return None
+            return _elementwise(space, i, after)
         attrs = _node_attrs(d)
+        if after and not whole:
+            return _elementwise(space, i, after)
         if d.name in ("Conv", "MatMul", "Gemm"):
-            break
+            if len(d.inputs) > 1 and const(d.inputs[1]) is not None:
+                break
+            return _elementwise(space, i, after)
         # Before opset 7 broadcasting went by attributes, and training was the default.
         version = d.attrs[0][0][0][2]
         if not isinstance(version, int) or version < 7:
@@ -917,7 +1086,7 @@ def _layer(space: _Space, i: int) -> Optional[_Layer]:
             at = 0 if values[0] is None else 1
             c = values[1 - at]
             if c is None or values[at] is not None:
-                return None
+                return _elementwise(space, i, after)
             if d.name == "Mul":
                 after.append((c, zero, False))
             elif d.name == "Add":
@@ -940,7 +1109,7 @@ def _layer(space: _Space, i: int) -> Optional[_Layer]:
             after.append((one, -mean, True))
             i = d.inputs[0]
         else:
-            return None
+            return _elementwise(space, i, after)
 
     ins = d.inputs
     data, w = ins[0], const(ins[1]) if len(ins) > 1 else None
@@ -984,7 +1153,7 @@ def _layer(space: _Space, i: int) -> Optional[_Layer]:
                 after.append((one, extra, False))
             after.append((np.float64(attrs.get("alpha", 1.0)), zero, False))
         else:
-            shape = space.shape.get(data)
+            shape = space.dims.get(data)
             if shape is None or len(shape) < 2:
                 return None
             rank = len(shape)
@@ -1339,7 +1508,12 @@ class _Prover:
         # original models at full size (see ``_make_replay``); ``None`` disables it.
         self.replay = replay
         self.memo: Dict[Tuple[int, int], Window] = {}
-        self.equal: Dict[Tuple[int, int], bool] = {}
+        self.facts: Dict[Tuple[int, int], Optional[proved_arith.Fact]] = {}
+        self.weights_left = _FACTS_MAX_WEIGHTS
+        # Leave the other steps half of the time.
+        self.facts_deadline = (
+            None if deadline is None else (time.monotonic() + deadline) / 2
+        )
         self.windows: List[Window] = []
 
     def label(self, i):
@@ -1358,8 +1532,9 @@ class _Prover:
 
         if a == b:
             return mk(PROVED_STRUCTURAL)
-        if self._same_layer(a, b):
-            return mk(PROVED_LINEAR, "one layer with folded constants")
+        fact = self.fact(a, b)
+        if fact is not None and proved_arith.within(fact, self.atol):
+            return mk(PROVED_BOUND, f"differs by at most {fact.difference:.3g}")
         da, db = self.space.defs[a], self.space.defs[b]
         if (
             da.kind == db.kind == "op"
@@ -1393,56 +1568,119 @@ class _Prover:
                     return w
         return self._smt(a, b, mk)
 
-    def _exactly_equal(self, a: int, b: int) -> bool:
-        """Whether both are the same for every input, with no tolerance at all. Equal inputs of
-        one operator then give equal outputs, whatever it does. ``False`` proves nothing."""
-        if a == b:
-            return True
-        if (a, b) not in self.equal:
-            da, db = self.space.defs[a], self.space.defs[b]
-            self.equal[(a, b)] = self._same_layer(a, b, exactly=True) or (
-                da.kind == db.kind == "op"
-                and (da.domain, da.name, da.attrs, da.out_index)
-                == (db.domain, db.name, db.attrs, db.out_index)
-                and da.name not in _NONDETERMINISTIC
-                and len(da.inputs) == len(db.inputs)
-                and all(
-                    x >= 0 and y >= 0 and self._exactly_equal(x, y)
-                    for x, y in zip(da.inputs, db.inputs)
-                    if x != y
-                )
-            )
-        return self.equal[(a, b)]
+    # -- how far apart the two models can be, from operator to operator --------
 
-    def _same_layer(self, a: int, b: int, exactly: bool = False) -> bool:
-        """Whether machine-checked code confirms that both are the same Conv, MatMul or Gemm
-        up to ``atol`` (or ``exactly``), with constants folded into its weights. ``False``
-        proves nothing."""
-        la, lb = _layer(self.space, a), _layer(self.space, b)
-        if la is None or lb is None or la.key != lb.key:
-            return False
-        if not self._exactly_equal(la.data, lb.data):
-            return False
-        data = self.space.defs[la.data]
-        tolerance, box = 0.0 if exactly else self.atol, None
-        ranges = self.input_ranges or {}
-        if data.kind == "input" and data.name in ranges and not exactly:
-            lo, hi = ranges[data.name]
-            box = (float(np.min(lo)), float(np.max(hi)))
-            if la.padded:
-                box = (min(box[0], 0.0), max(box[1], 0.0))
+    def fact(self, a: int, b: int) -> Optional[proved_arith.Fact]:
+        """How far apart the two tensors can be, and the range of the first, by machine-checked
+        rules (``docs/proved-arith.md``). None proves nothing."""
+        stack = [(a, b)]
+        while stack:
+            pair = stack[-1]
+            if pair in self.facts:
+                stack.pop()
+                continue
+            needs, result = self._rule(*pair)
+            missing = [p for p in needs if p not in self.facts]
+            if missing:
+                stack.extend(missing)
+                continue
+            stack.pop()
+            self.facts[pair] = result([self.facts[p] for p in needs])
+        return self.facts[(a, b)]
+
+    def _out_of_budget(self) -> bool:
+        return self.weights_left <= 0 or (
+            self.facts_deadline is not None and time.monotonic() > self.facts_deadline
+        )
+
+    def _rule(self, a: int, b: int) -> Tuple[List[Tuple[int, int]], Callable]:
+        """The pairs of tensors whose facts are needed, and what gives the fact of this pair."""
+        space = self.space
+        da, db = space.defs[a], space.defs[b]
+        same = proved_arith.same_tensor() if a == b else None
+        # A tensor both models share only needs a range, which starts at the inputs.
+        if same is not None and (not self.input_ranges or self._out_of_budget()):
+            return [], lambda _: same
+        real = space.dtype.get(a) in _REAL and space.dtype.get(b) in _REAL
+        if same is not None and da.kind != "op":
+            ends: Optional[Tuple] = None
+            if da.kind == "input" and real:
+                ends = self.input_ranges.get(da.name)
+            elif da.value is not None and da.value.dtype.kind == "f" and da.value.size:
+                ends = (da.value, da.value)
+            if ends is None:
+                return [], lambda _: same
+            box = float(np.min(ends[0])), float(np.max(ends[1]))
             if not np.all(np.isfinite(box)):
-                box = None
-        rows = max(1, _LAYER_CHUNK // la.weights.shape[1])
-        for at in range(0, len(la.weights), rows):
-            if self.deadline is not None and time.monotonic() > self.deadline:
-                return False
-            part = slice(at, at + rows)
-            if not proved_arith.layers_within(
-                tolerance, box, la.rows(part), lb.rows(part)
+                return [], lambda _: same
+            return [], lambda _: proved_arith.same_tensor(box)
+        if da.kind != "op" or db.kind != "op":
+            return [], lambda _: same
+
+        # Two layers of one kind, constants folded into the weights or not.
+        if real and not self._out_of_budget():
+            for whole in (True, False):
+                la = _layer(space, a, whole)
+                lb = la if a == b else la and _layer(space, b, whole)
+                if la is not None and lb is not None and la.key == lb.key:
+                    return [(la.data, lb.data)], lambda facts: self._layer_fact(
+                        facts[0], a, b, whole
+                    ) or same
+
+        same_op = (
+            (da.domain, da.name, da.attrs, da.out_index)
+            == (db.domain, db.name, db.attrs, db.out_index)
+            and len(da.inputs) == len(db.inputs)
+            and all((x < 0) == (y < 0) for x, y in zip(da.inputs, db.inputs))
+        )
+        if not same_op:
+            return [], lambda _: None
+        pairs = list(zip(da.inputs, db.inputs))
+        if real and da.domain in ("", "ai.onnx"):
+            step = _steps(space, da)
+            if step is not None and all(
+                x == y for k, (x, y) in enumerate(pairs) if k not in step[0]
             ):
-                return False
-        return True
+                # Without a fact about its inputs, a shared tensor is still shared.
+                return [
+                    pairs[k] for k in step[0]
+                ], lambda facts: same if None in facts else step[1](facts) or same
+        if same is not None:
+            return [], lambda _: same
+        if da.name in _NONDETERMINISTIC:
+            return [], lambda _: None
+        # Whatever the operator does, it does the same to equal inputs.
+        return (
+            [p for p in pairs if p[0] != p[1]],
+            lambda facts: (
+                proved_arith.same_tensor()
+                if all(fact is not None and fact.equal for fact in facts)
+                else None
+            ),
+        )
+
+    def _layer_fact(
+        self, fact: Optional[proved_arith.Fact], a: int, b: int, whole: bool
+    ) -> Optional[proved_arith.Fact]:
+        la = _layer(self.space, a, whole)
+        lb = la if a == b else _layer(self.space, b, whole)
+        if fact is None or la is None or lb is None:
+            return None
+        if la.padded:
+            fact = proved_arith.reach("join", fact, _ZERO)
+        rows = max(1, _LAYER_CHUNK // la.weights.shape[1])
+        parts = []
+        for at in range(0, len(la.weights), rows):
+            if self._out_of_budget():
+                return None
+            part = slice(at, at + rows)
+            self.weights_left -= la.weights[part].size
+            assert fact is not None
+            one = proved_arith.reach_layer(fact, la.rows(part), lb.rows(part))
+            if one is None:
+                return None
+            parts.append(one)
+        return proved_arith.reach("join", *parts)
 
     def _smt(self, a, b, mk) -> Window:
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -1951,9 +2189,11 @@ def certify(
     if any(ta[o] != tb[o] for o in out_a):
         # Something differs: only now pay for shape inference (needed by the SMT encoding).
         for model, tid in ((orig, ta), (simplified, tb)):
-            for name, (shape, elem) in _shapes(model).items():
+            for name, (dims, elem) in _dims(model).items():
                 if name in tid:
-                    space.shape.setdefault(tid[name], shape)
+                    space.shape.setdefault(tid[name], _known(dims))
+                    if space.dims.get(tid[name]) is None:
+                        space.dims[tid[name]] = dims
                     space.dtype.setdefault(tid[name], elem)
     names: Dict[int, str] = {}
     for name, i in list(tb.items()) + list(ta.items()):
@@ -2001,10 +2241,27 @@ def certify(
 
     for o in out_a:
         collect(tops[o])
+    # The proved bound on the difference of each output, also where it misses the tolerance.
+    bounds = {
+        o: fact.difference
+        for o in out_a
+        if (fact := prover.facts.get((ta[o], tb[o]))) is not None
+    }
+    for o in out_a:
+        if outputs[o] == SKIPPED and o in bounds:
+            tops[o].detail += f"; differs by at most {bounds[o]:.3g}"
     report = CertifyReport(outputs, windows)
     if certified:
         _apply_certified_tolerance(
-            report, orig, simplified, input_ranges, atol, rtol, precision, deadline
+            report,
+            orig,
+            simplified,
+            input_ranges,
+            atol,
+            rtol,
+            precision,
+            deadline,
+            bounds,
         )
     return report
 
@@ -2043,6 +2300,7 @@ def _certified_tolerance(
     precision: str,
     real_status: Dict[str, str],
     deadline: Optional[float],
+    bounds: Optional[Dict[str, float]] = None,
 ) -> Tuple[Optional[CertifiedTolerance], str]:
     """``(tolerance, "")`` or ``(None, reason)``; never raises. See step 6 of the module notes."""
     inf = float("inf")
@@ -2077,15 +2335,13 @@ def _certified_tolerance(
         t_proof = inf
         if status == PROVED_STRUCTURAL:
             t_proof = 0.0
-        elif status == PROVED_LINEAR:
-            t_proof = atol
         elif status in (PROVED_SMT, PROVED_REDUCED):
             try:
                 lo, hi = hull.hull(o)
                 t_proof = atol + rtol * max(abs(lo), abs(hi))
             except Exception:
                 t_proof = inf
-        real[o] = min(d_zono, t_proof)
+        real[o] = min(d_zono, t_proof, (bounds or {}).get(o, inf))
         out_atol[o] = (
             real[o]
             + tol.roundoff_orig.get(o, inf)
@@ -2113,6 +2369,7 @@ def _apply_certified_tolerance(
     rtol: float,
     precision: str,
     deadline: Optional[float],
+    bounds: Dict[str, float],
 ) -> None:
     """Upgrade proved outputs to ``proved-fp32`` (or ``skipped`` with a reason), in place."""
     report.real_outputs = dict(report.outputs)
@@ -2124,7 +2381,15 @@ def _apply_certified_tolerance(
     candidates = {o: s for o, s in report.outputs.items() if s != REFUTED}
     tol, why = (
         _certified_tolerance(
-            orig, simplified, input_ranges, atol, rtol, precision, candidates, deadline
+            orig,
+            simplified,
+            input_ranges,
+            atol,
+            rtol,
+            precision,
+            candidates,
+            deadline,
+            bounds,
         )
         if candidates
         else (None, "")

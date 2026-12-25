@@ -81,7 +81,9 @@ _BOX = {"x": (-1.0, 1.0)}
 
 @pytest.fixture
 def smt_gives_up(monkeypatch):
-    """Make every SMT window end ``skipped``, as when Z3 times out, so the fallback runs."""
+    """Make every SMT window end ``skipped``, as when Z3 times out, so the fallback runs, and
+    switch off the machine-checked bound, which would settle these models before."""
+    monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
     monkeypatch.setattr(
         C._Prover,
         "_smt",

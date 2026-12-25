@@ -218,7 +218,7 @@ when certification ran; nothing is written when it was skipped. The values are:
 
 | Verdict | Meaning |
 |---|---|
-| `proved` | Every output was proved equal within `check_atol`/`check_rtol`. The detail names what proved each one: `proved-structural`, `proved-congruence`, `proved-linear`, `proved-smt`, `proved-reduced` or `proved-affine` (see below). |
+| `proved` | Every output was proved equal within `check_atol`/`check_rtol`. The detail names what proved each one: `proved-structural`, `proved-congruence`, `proved-bound`, `proved-smt`, `proved-reduced` or `proved-affine` (see below). |
 | `refuted` | Z3 found an input in the range where the two models differ. Always printed. |
 | `unproven-no-ranges` | Z3 found a difference, but only for huge inputs and no range was annotated; see below. |
 | `skipped` | Some window was too large for the encoder, used an unsupported op, or timed out, and the zonotope fallback (below) did not prove it either. |
@@ -279,10 +279,12 @@ genuinely different rewrite costs precision. When the certified bound satisfies
 `max|orig - simplified| <= atol + rtol * min|simplified|` the output's verdict is
 `proved-affine`, and it counts as `proved`.
 
-Measured with real `onnxsim.simplify` output and `x` in `[-1, 1]`: two
-`Conv -> BatchNorm -> Relu` blocks on a `1x3x8x8` input went from `skipped` (Z3 gave up) to
-`proved-affine` with a bound of `2.2e-06`, and the `1x3x16x16`, 4-channel version from
-`skipped` to `proved-affine` with `2.8e-06`, about half a second later.
+Such a network is first tried with machine-checked rules (verdict `proved-bound`,
+[proved-arith.md](proved-arith.md)), which need no zonotopes. Measured with real
+`onnxsim.simplify` output and `x` in `[-1, 1]`: two `Conv -> BatchNorm -> Relu` blocks on a
+`1x3x8x8` input are proved with a bound of `2.2e-06`, and the `1x3x16x16`, 4-channel version
+with `2.7e-06`. With 8 channels that bound is `1.5e-05`, over the tolerance, and the zonotope
+fallback still proves it (`6.3e-06`).
 
 What the fallback does not do:
 

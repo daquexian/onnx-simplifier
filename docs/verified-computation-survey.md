@@ -279,11 +279,11 @@ values (after a BN fold, `c` is the BN output, not the Conv output). It works in
 2. congruence peeling (same op + equal inputs => equal), which keeps an untouched `Relu` out of the solver;
 3. a Z3 window over exact rationals for what a pass actually rewrote, cut at structurally shared tensors.
 
-Verdicts per output: `proved-structural`, `proved-congruence`, `proved-linear`, `proved-smt`, `refuted` (with a counterexample),
+Verdicts per output: `proved-structural`, `proved-congruence`, `proved-bound`, `proved-smt`, `refuted` (with a counterexample),
 or `skipped` (unsupported op, symbolic shape, over budget) -- never silently "ok".
 
 Measured on real `onnxsim.simplify` output: MatMul/Add -> Gemm proved in under 0.1 s; Conv+BN+Relu proved in
-1.3 s with `input_ranges={"x": (-1, 1)}`. Without ranges it correctly refutes Conv+BN (the folded weights differ
+milliseconds with `input_ranges={"x": (-1, 1)}`. Without ranges it correctly refutes Conv+BN (the folded weights differ
 by ~1e-8, a huge enough input exposes it) and says so in the message, so ranges are effectively required --
 which is what the range annotation proposal is for. Wrong rewrites (bad bias, RGB/BGR weight swap) are refuted.
 

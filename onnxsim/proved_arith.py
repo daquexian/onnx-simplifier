@@ -16,8 +16,8 @@ float multiply rescales to another output than exact arithmetic
 :func:`same_computation` checks a numbering of the values of two graphs
 (``lean/Arith/Graph.lean``, ``same_value``).
 
-:func:`layers_within` bounds the difference of two layers whose weights were
-computed differently (``lean/Arith/Affine.lean``, ``near_correct``).
+:func:`reach_layer` and :func:`reach` bound the difference of two networks,
+from operator to operator (``lean/Arith/Reach.lean``, ``layer_holds`` and others).
 
 Not covered by the proof: this file, which adds up the positive and the
 negative weights of each channel and hands the two sums over.
@@ -34,17 +34,21 @@ from onnxsim.proved_grad import ProvedAutogradUnavailable, _call_library
 __all__ = [
     "PaddedRange",
     "DynamicRange",
+    "Fact",
     "ProvedAutogradUnavailable",
     "Range",
     "RequantComparison",
     "accumulator_ranges",
     "dynamic_accumulator_ranges",
-    "layers_within",
     "max_safe_depth",
     "padded_accumulator_ranges",
     "product_relative_error",
+    "reach",
+    "reach_layer",
     "requant_comparison",
     "same_computation",
+    "same_tensor",
+    "within",
 ]
 
 
@@ -205,25 +209,71 @@ def _dyads(values: np.ndarray) -> List[str]:
     ]
 
 
-#: The weights of one side of :func:`layers_within`: ``(weights, bias, after)``
-#: with one row of weights and one bias for each output channel. ``after`` is a
-#: list of ``(s, t)``, each one number per channel: the layer is followed by
+#: One side of :func:`reach_layer`: ``(weights, bias, after)`` with one row of
+#: weights and one bias for each output channel. ``after`` is a list of
+#: ``(s, t)``, each one number per channel: the layer is followed by
 #: ``y * s + t`` for each of them, the first first.
 Layer = Tuple[np.ndarray, np.ndarray, Sequence[Tuple[np.ndarray, np.ndarray]]]
 
 
-def layers_within(
-    tolerance: float,
-    box: Optional[Tuple[float, float]],
-    first: Layer,
-    second: Layer,
-) -> bool:
-    """Whether the outputs of two layers ``sum_k w_k * x_k + b`` over the same
-    inputs differ by at most ``tolerance``, for all inputs in the box, or for
-    all inputs. In exact arithmetic over the numbers given, which must be finite.
-    ``False`` with a box means that some inputs in it give a greater difference,
-    if every ``x_k`` can be chosen freely.
-    """
+class Fact(NamedTuple):
+    """About a tensor of one network and its counterpart in another: the
+    greatest difference between an element and its counterpart, and the range
+    of the first network's elements, if known. The numbers are exact, in the
+    form the proved code reads (``M E`` for ``M / 2**E``)."""
+
+    text: str
+
+    @property
+    def equal(self) -> bool:
+        return self.text.split(maxsplit=1)[0] == "0"
+
+    @property
+    def difference(self) -> float:
+        """The greatest difference, rounded up."""
+        m, e = map(int, self.text.split()[:2])
+        exact = Fraction(m, 2**e)
+        try:
+            near = float(exact)
+        except OverflowError:
+            return float("inf")
+        return near if near >= exact else float(np.nextafter(near, np.inf))
+
+    @property
+    def box(self) -> Optional[Tuple[float, float]]:
+        """The range, to the nearest floats: for people to read."""
+        n = [int(word) for word in self.text.split()]
+        if len(n) < 6:
+            return None
+        return float(Fraction(n[2], 2 ** n[3])), float(Fraction(n[4], 2 ** n[5]))
+
+
+def same_tensor(box: Optional[Tuple[float, float]] = None) -> Fact:
+    """The fact about a tensor that both networks share."""
+    return Fact(" ".join(["0 0", *_dyads(np.array(box or ()))]))
+
+
+def _reach(rule: str, lines: Sequence[str]) -> Optional[Fact]:
+    request = "\n".join([f"arith reach {rule}", *lines])
+    answer = _call_library(None)(request.encode()).decode().split("\n")
+    if answer[0] != "ok":
+        raise ValueError(f"proved arithmetic: {answer[0]}")
+    return None if answer[1] == "none" else Fact(answer[1])
+
+
+def reach(rule: str, *facts: Fact, limit: Optional[float] = None) -> Optional[Fact]:
+    """The fact about the output of an operator, from those about its inputs:
+    ``max`` and ``min`` with ``limit``, ``negate``, ``add``, or ``join`` when each
+    element comes from one of the inputs. None when nothing is known."""
+    if limit is not None:
+        rule += " " + _dyads(np.array([limit]))[0]
+    return _reach(rule, [fact.text for fact in facts])
+
+
+def reach_layer(fact: Fact, first: Layer, second: Layer) -> Optional[Fact]:
+    """The fact about the outputs of two layers ``sum_k w_k * x_k + b``, from the
+    one about their inputs. In exact arithmetic over the numbers given, which
+    must be finite."""
     weights = [_dyads(np.stack([w, v], -1)) for w, v in zip(first[0], second[0])]
     biases = _dyads(np.stack([first[1], second[1]], -1))
     after = [
@@ -231,12 +281,17 @@ def layers_within(
         for side in (first, second)
     ]
     channels = len(weights)
-    lines = []
+    lines = [fact.text]
     for c in range(channels):
         lines.append(" ".join(biases[2 * c : 2 * c + 2]))
         for numbers in after:
             each = len(numbers) // channels
             lines.append(" ".join(numbers[each * c : each * (c + 1)]))
         lines.append(" ".join(weights[c]))
-    head = _dyads(np.array([tolerance, *(box or ())]))
-    return all(near == [1] for near in _ask("affine " + " ".join(head), lines))
+    return _reach("layer", lines)
+
+
+def within(fact: Fact, tolerance: float) -> bool:
+    """Whether the proved code confirms that the difference is at most this."""
+    request = f"arith reach within {_dyads(np.array([tolerance]))[0]}\n{fact.text}"
+    return _call_library(None)(request.encode()) == b"ok\ntrue"
