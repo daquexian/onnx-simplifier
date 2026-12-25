@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fix_inputs.h"
 
+#include <clocale>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
-#include <locale>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 
 #include "pass_registry.h"
@@ -77,6 +77,41 @@ uint64_t ParseUInt(const std::string& input, const std::string& text) {
   return value;
 }
 
+// [+-] digits [. digits] [(e|E) [+-] digits], with a digit before or after the
+// point.
+bool IsDecimal(const std::string& text) {
+  size_t i = 0;
+  const auto sign = [&] {
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+      ++i;
+    }
+  };
+  const auto digits = [&] {
+    const size_t begin = i;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+      ++i;
+    }
+    return i - begin;
+  };
+  sign();
+  size_t mantissa = digits();
+  if (i < text.size() && text[i] == '.') {
+    ++i;
+    mantissa += digits();
+  }
+  if (mantissa == 0) {
+    return false;
+  }
+  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+    ++i;
+    sign();
+    if (digits() == 0) {
+      return false;
+    }
+  }
+  return i == text.size();
+}
+
 double ParseFloat(const std::string& input, const std::string& text) {
   if (text == "inf" || text == "+inf") {
     return std::numeric_limits<double>::infinity();
@@ -87,12 +122,22 @@ double ParseFloat(const std::string& input, const std::string& text) {
   if (text == "nan") {
     return std::numeric_limits<double>::quiet_NaN();
   }
-  // Not stod: it follows the process locale's decimal separator.
-  std::istringstream stream(text);
-  stream.imbue(std::locale::classic());
+  // Not a string stream: in the llvm-mingw Windows wheels `stream >> value`
+  // rejects a plain "1" on some runs. strtod follows the process locale's
+  // decimal separator, so it is given that one, and only for a decimal number.
+  std::string number = text;
   double value = 0;
-  stream >> value;
-  if (text.empty() || stream.fail() || !stream.eof()) {
+  bool ok = IsDecimal(text);
+  if (ok) {
+    const size_t point = number.find('.');
+    if (point != std::string::npos) {
+      number.replace(point, 1, std::localeconv()->decimal_point);
+    }
+    char* end = nullptr;
+    value = std::strtod(number.c_str(), &end);
+    ok = end == number.c_str() + number.size() && std::isfinite(value);
+  }
+  if (!ok) {
     Fail(input, "'" + text + "' is not a number");
   }
   return value;

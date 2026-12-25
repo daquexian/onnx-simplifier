@@ -1526,6 +1526,16 @@ RunOpsOnGraphResult RunOpsOnGraph(
   return result;
 }
 
+// Whether a subgraph of `g` reads the value of `g` that is called `name`.
+bool IsCapturedInSubgraph(onnx::Graph& g, const std::string& name) {
+  bool captured = false;
+  g.forEachNodeInSubgraphs([&](onnx::Node* node) {
+    captured = captured || (node->kind() == onnx::kCaptured &&
+                            node->output()->uniqueName() == name);
+  });
+  return captured;
+}
+
 // Graph-native counterpart of FoldGroup: splices each successfully-folded
 // output directly into `g` -- as a new initializer (Graph::
 // addInitializerAndCreateValue) when it is in `impure_outputs` (see
@@ -1608,6 +1618,17 @@ void FoldGroupOnGraph(
     const onnx::TensorProto& tp = result.tensors[i];
     onnx::Value* old_value = result.values[i];
     onnx::Node* owner = old_value->node();
+    if (IsCapturedInSubgraph(g, tp.name()) &&
+        std::find(g.outputs().begin(), g.outputs().end(), old_value) ==
+            g.outputs().end()) {
+      // Subgraphs refer to a value by name, and the new one takes over this
+      // one's: what captured the old value reads the new one as it is. Give up
+      // the name first, or the old value still counts those uses as its own,
+      // which replaceAllUsesWith asserts against and which kept `owner` alive.
+      // (For a graph output, replaceAllUsesWith does this itself.)
+      old_value->setUniqueName(g.getNextUniqueName(),
+                               /*update_related_names=*/false);
+    }
     onnx::Tensor t;
     t.setName(tp.name());
     t.elem_type() = tp.data_type();
