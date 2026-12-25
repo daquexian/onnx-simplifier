@@ -29,6 +29,96 @@ void _InferShapes(onnx::ModelProto& model) {
   onnx::shape_inference::InferShapes(model);
 }
 
+bool DropContradictedShapesOnGraph(
+    onnx::Graph& g, const onnx::shape_inference::ModelLocalFunctionsMap&
+                        model_local_functions) {
+  struct Declared {
+    onnx::Value* value;
+    std::vector<onnx::Dimension> sizes;
+  };
+  std::vector<onnx::Value*> outputs;
+  std::vector<Declared> declared;
+  for (onnx::Node* node : g.nodes()) {
+    // A custom op's schema may only guess (bev_pool_v2 assumes one level unless
+    // told otherwise), so its declared shape is the better source, for this
+    // pass's own inference of the consumers too.
+    const bool custom = !node->domain().empty() && node->domain() != "ai.onnx";
+    for (onnx::Value* v : node->outputs()) {
+      if (custom && v->has_sizes()) {
+        continue;
+      }
+      outputs.push_back(v);
+      if (v->has_sizes()) {
+        declared.push_back({v, v->sizes()});
+      }
+    }
+  }
+  if (declared.empty()) {
+    return false;
+  }
+
+  // Infer from the graph inputs and initializers alone. Data propagation is
+  // needed to see through shapes computed by Shape/Gather/Concat chains.
+  for (const Declared& d : declared) {
+    d.value->wipeSizes();
+  }
+  std::unordered_map<onnx::Value*, std::vector<onnx::Dimension>> inferred;
+  try {
+    onnx::shape_inference::DataValueMap data_map;
+    onnx::InferShapesOnGraph(
+        g,
+        onnx::ShapeInferenceOptions(/*check_type=*/false, /*error_mode=*/0,
+                                    /*enable_data_propagation=*/true),
+        &data_map, model_local_functions);
+    for (const Declared& d : declared) {
+      if (d.value->has_sizes()) {
+        inferred.emplace(d.value, d.value->sizes());
+      }
+    }
+  } catch (const std::exception&) {
+    inferred.clear();
+  }
+
+  // Put the graph back as it was, except where the two disagree.
+  for (onnx::Value* v : outputs) {
+    v->wipeSizes();
+  }
+  bool changed = false;
+  for (Declared& d : declared) {
+    const auto it = inferred.find(d.value);
+    if (it != inferred.end()) {
+      const std::vector<onnx::Dimension>& actual = it->second;
+      if (actual.size() != d.sizes.size()) {
+        const auto uses = d.value->uses();
+        if (std::all_of(uses.begin(), uses.end(), [&g](const onnx::Use& use) {
+              return use.user == g.return_node();
+            })) {
+          // The declared rank of a graph output nothing else reads can't
+          // mislead any node, and is what the model promises its caller
+          // (rank0_to_rank1 acts on it).
+          d.value->setSizes(std::move(d.sizes));
+          continue;
+        }
+        d.sizes.assign(actual.size(), onnx::Dimension());
+        changed = true;
+      }
+      for (size_t i = 0; i < actual.size(); ++i) {
+        // Neither side is certain (data propagation can misjudge a rank>=2
+        // value, see CollectRankUnsafeDataValues), so forget a disputed dim
+        // rather than pick a winner: ordinary inference fills it back in. A
+        // dim inference left symbolic can't contradict anything.
+        if (actual[i].is_int && d.sizes[i].is_int &&
+            d.sizes[i].dim != actual[i].dim) {
+          d.sizes[i] = onnx::Dimension();
+          changed = true;
+        }
+      }
+    }
+    d.value->setSizes(std::move(d.sizes));
+  }
+  return changed;
+}
+
 // Build a lookup from tensor name to its type, gathering shapes from every
 // place a shape can be declared: value_info (populated by shape inference),
 // graph inputs and graph outputs. Pointers reference `model`, so the map must
