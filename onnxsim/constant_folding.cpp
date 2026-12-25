@@ -13,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -344,6 +345,133 @@ static void EnsureIrVersionForSubByteTypes(
   if (needs) m.set_ir_version(kMinIrForInt4);
 }
 
+bool HasSubgraph(const onnx::NodeProto& node) {
+  for (const auto& attr : node.attribute()) {
+    if (attr.type() == onnx::AttributeProto::GRAPH ||
+        attr.type() == onnx::AttributeProto::GRAPHS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether `op` produces a sequence. A sequence can be stored neither in an
+// initializer nor in a Constant node, so a constant one is treated like a
+// large tensor: its node stays, and is run again as a part of folding whatever
+// reads it (ConcatFromSequence, SequenceAt, ...).
+bool ProducesSequence(const std::string& op) {
+  static const std::set<std::string> ops{"SequenceEmpty", "SequenceConstruct",
+                                         "SequenceInsert", "SequenceErase",
+                                         "SplitToSequence"};
+  return ops.count(op) > 0;
+}
+
+// The nodes with a body that constant folding runs when everything they read
+// is constant.
+bool IsControlFlow(const std::string& domain, const std::string& op) {
+  return (domain.empty() || domain == "ai.onnx") &&
+         (op == "If" || op == "Loop" || op == "Scan");
+}
+
+// Whether folding may run a node of this kind, inside or outside a body.
+bool IsFoldableOp(const std::string& domain, const std::string& op,
+                  int opset_version) {
+  return IsOfficialOp(domain, op) &&
+         IsDeterministic(domain, op, opset_version) && !IsQDQ(domain, op);
+}
+
+using OpsetVersionOf = std::function<int(const std::string&)>;
+
+// Looks at a body and the bodies nested in it. Returns whether folding may run
+// all of their nodes, and adds the names they read from outside to `captured`.
+bool InspectBody(const onnx::GraphProto& body, const OpsetVersionOf& version,
+                 std::unordered_set<std::string>& captured) {
+  std::unordered_set<std::string> local{""};
+  for (const auto& x : body.input()) local.insert(x.name());
+  for (const auto& x : body.initializer()) local.insert(x.name());
+  for (const auto& x : body.sparse_initializer()) {
+    local.insert(x.values().name());
+  }
+  for (const auto& node : body.node()) {
+    local.insert(node.output().begin(), node.output().end());
+  }
+  std::unordered_set<std::string> read;
+  for (const auto& x : body.output()) read.insert(x.name());
+  for (const auto& node : body.node()) {
+    read.insert(node.input().begin(), node.input().end());
+    if (!IsControlFlow(node.domain(), node.op_type()) &&
+        (HasSubgraph(node) || !IsFoldableOp(node.domain(), node.op_type(),
+                                            version(node.domain())))) {
+      return false;
+    }
+    for (const auto& attr : node.attribute()) {
+      if (attr.has_g() && !InspectBody(attr.g(), version, read)) return false;
+    }
+  }
+  for (const auto& name : read) {
+    if (local.count(name) == 0) captured.insert(name);
+  }
+  return true;
+}
+
+// The names the bodies of `node` read from outside, or nullopt when folding
+// must not run them.
+std::optional<std::unordered_set<std::string>> FoldableCaptures(
+    const onnx::NodeProto& node, const OpsetVersionOf& version) {
+  std::unordered_set<std::string> captured;
+  for (const auto& attr : node.attribute()) {
+    if (attr.has_g() && !InspectBody(attr.g(), version, captured)) {
+      return std::nullopt;
+    }
+  }
+  return captured;
+}
+
+// A control flow node can turn small inputs into a large output, whose size is
+// only known once it has run. Throws, so that the node is left as it is.
+void CheckControlFlowOutputSize(
+    const std::vector<DLManagedTensorPtr>& outputs) {
+  size_t bytes = 0;
+  for (const auto& output : outputs) {
+    const DLTensor& t = output->dl_tensor;
+    size_t size = (static_cast<size_t>(t.dtype.bits) * t.dtype.lanes + 7) / 8;
+    for (int i = 0; i < t.ndim; i++) size *= static_cast<size_t>(t.shape[i]);
+    bytes += size;
+  }
+  if (bytes > config.tensor_size_threshold) {
+    throw std::runtime_error("its output is larger than the size threshold");
+  }
+}
+
+// Recursively collect the names of every tensor consumed as a node input,
+// descending into subgraphs (e.g. the branches of "If" or the body of "Loop").
+// Because ONNX subgraphs can reference tensors from the enclosing scope, an
+// initializer in the main graph may be used only by a node inside a subgraph.
+// Collecting names recursively ensures such initializers are not mistaken for
+// unused ones (issue #174).
+void CollectUsedTensorNames(const onnx::GraphProto& graph,
+                            std::set<std::string>& used) {
+  for (const auto& node : graph.node()) {
+    for (const auto& input : node.input()) {
+      if (!input.empty()) {
+        used.insert(input);
+      }
+    }
+    for (const auto& attr : node.attribute()) {
+      if (attr.has_g()) {
+        CollectUsedTensorNames(attr.g(), used);
+      }
+      for (const auto& subgraph : attr.graphs()) {
+        CollectUsedTensorNames(subgraph, used);
+      }
+    }
+  }
+  // Graph outputs must be kept even if no node consumes them.
+  for (const auto& output : graph.output()) {
+    used.insert(output.name());
+  }
+}
+
 // Fold a group of const nodes together by building one sub-model that produces
 // all of their outputs, running it through `executor` in a single Session, and
 // returning the resulting tensors (named, in group order). Folding many nodes
@@ -370,6 +498,15 @@ std::vector<onnx::TensorProto> RunOps(
         deferred_producers,
     const std::unordered_map<std::string, const onnx::NodeProto*>&
         constant_node_producers) {
+  std::unordered_map<std::string, int> versions;
+  for (const auto& x : model.opset_import()) {
+    versions[x.domain() == "ai.onnx" ? "" : x.domain()] =
+        static_cast<int>(x.version());
+  }
+  const OpsetVersionOf version_of = [&versions](const std::string& domain) {
+    const auto it = versions.find(domain == "ai.onnx" ? "" : domain);
+    return it == versions.end() ? 0 : it->second;
+  };
   std::vector<std::string> input_names;
   // Pointers borrow directly from `model`'s own initializers -- `model` is
   // const and not touched again until every pointer here has been consumed
@@ -432,7 +569,15 @@ std::vector<onnx::TensorProto> RunOps(
         if (!included.insert(&node).second) {
           return;
         }
-        for (const auto& input : node.input()) {
+        std::vector<std::string> reads(node.input().begin(),
+                                       node.input().end());
+        if (HasSubgraph(node)) {
+          // What its bodies capture has to be in the sub-model as well.
+          if (const auto captured = FoldableCaptures(node, version_of)) {
+            reads.insert(reads.end(), captured->begin(), captured->end());
+          }
+        }
+        for (const auto& input : reads) {
           // skip "" which represents the unset optional input
           if (input.empty()) {
             continue;
@@ -486,9 +631,15 @@ std::vector<onnx::TensorProto> RunOps(
   // Mark every grouped output as a graph output so the single Run materializes
   // all of them. `output_names` records them in graph-output order, which is
   // the order the executor returns the tensors in.
+  // A control flow node is always folded on its own, and only for the outputs
+  // that are used: the others may be sequences.
+  const bool control_flow = ops.size() == 1 && HasSubgraph(*ops.front());
+  std::set<std::string> used;
+  if (control_flow) CollectUsedTensorNames(model.graph(), used);
   std::vector<std::string> output_names;
   for (const auto* op : ops) {
     for (const auto& x : op->output()) {
+      if (control_flow && used.count(x) == 0) continue;
       onnx::ValueInfoProto vi;
       // In principle output ValueInfoProto must have type. But it is not
       // checked.
@@ -538,6 +689,7 @@ std::vector<onnx::TensorProto> RunOps(
     onnxsim::ProfiledScope session_scope("OrtSession");
     output_dls = executor.Run(op_model, input_ptrs);
   }
+  if (control_flow) CheckControlFlowOutputSize(output_dls);
   std::vector<onnx::TensorProto> output_tps;
   onnxsim::ProfiledScope dlpack_output_scope("DLPackOutputCopy");
   output_tps.reserve(output_dls.size());
@@ -591,16 +743,6 @@ void RunOpsAndAddInitializers(
     new_constant_nodes.push_back(MakeConstantNode(output_tp));
     constant_node_producers[output_tp.name()] = &new_constant_nodes.back();
   }
-}
-
-bool HasSubgraph(const onnx::NodeProto& node) {
-  for (const auto& attr : node.attribute()) {
-    if (attr.type() == onnx::AttributeProto::GRAPH ||
-        attr.type() == onnx::AttributeProto::GRAPHS) {
-      return true;
-    }
-  }
-  return false;
 }
 
 size_t size_of_dtype(onnx::TensorProto::DataType dtype) {
@@ -739,6 +881,35 @@ ConstantNodePartition GetConstantNodes(const onnx::ModelProto& model) {
     auto iter = domain_to_version.find(key);
     return iter == domain_to_version.end() ? 0 : iter->second;
   };
+  // Built on first use: most models hold no control flow node to fold.
+  std::set<std::string> used;
+  std::unordered_set<std::string> tensors;
+  // Whether everything `node` and its bodies read is constant, and its used
+  // outputs are known to be tensors.
+  const auto control_flow_foldable = [&](const onnx::NodeProto& node) {
+    const auto captured = FoldableCaptures(node, opset_version_of);
+    if (!captured ||
+        !std::all_of(captured->begin(), captured->end(),
+                     [&](const auto& x) { return const_names.count(x) > 0; })) {
+      return false;
+    }
+    if (used.empty()) {
+      CollectUsedTensorNames(model.graph(), used);
+      for (const auto* infos :
+           {&model.graph().value_info(), &model.graph().output()}) {
+        for (const auto& info : *infos) {
+          if (info.type().has_tensor_type()) tensors.insert(info.name());
+        }
+      }
+    }
+    bool any_used = false;
+    for (const auto& x : node.output()) {
+      if (x.empty() || used.count(x) == 0) continue;
+      if (tensors.count(x) == 0) return false;
+      any_used = true;
+    }
+    return any_used;
+  };
   // node is already topo sorted
   for (const auto& node : model.graph().node()) {
     // A Constant node's output is already a fully-resolved value -- leave it
@@ -763,19 +934,23 @@ ConstantNodePartition GetConstantNodes(const onnx::ModelProto& model) {
       non_const_nodes.push_back(node);
       continue;
     }
+    const bool control_flow = IsControlFlow(node.domain(), node.op_type());
     const bool foldable =
-        IsOfficialOp(node.domain(), node.op_type()) &&
-        IsDeterministic(node.domain(), node.op_type(),
-                        opset_version_of(node.domain())) &&
-        !IsQDQ(node.domain(), node.op_type()) && !HasSubgraph(node) &&
-        std::all_of(
-            node.input().begin(), node.input().end(),
-            [&const_names](const auto& x) { return const_names.count(x) > 0; });
+        (control_flow || (IsFoldableOp(node.domain(), node.op_type(),
+                                       opset_version_of(node.domain())) &&
+                          !HasSubgraph(node))) &&
+        std::all_of(node.input().begin(), node.input().end(),
+                    [&const_names](const auto& x) {
+                      return const_names.count(x) > 0;
+                    }) &&
+        (!control_flow || control_flow_foldable(node));
     if (!foldable) {
       non_const_nodes.push_back(node);
       continue;
     }
-    if (!ProduceLargeTensor(model, node, config.tensor_size_threshold)) {
+    const bool sequence = ProducesSequence(node.op_type());
+    if (!sequence &&
+        !ProduceLargeTensor(model, node, config.tensor_size_threshold)) {
       // Ordinary constant folding: the output is materialized (as an
       // initializer, or a Constant node if not purely initializer-derived)
       // and the node is dropped.
@@ -797,8 +972,10 @@ ConstantNodePartition GetConstantNodes(const onnx::ModelProto& model) {
     // graph but its output is still treated as constant so consumers keep
     // folding, and RunOps inlines it into the executor's sub-model at fold time
     // rather than materializing the large tensor as an initializer. Other
-    // large-tensor ops (e.g. Tile) remain fully excluded from folding.
-    if (node.op_type() == "ConstantOfShape" || node.op_type() == "Expand") {
+    // large-tensor ops (e.g. Tile) remain fully excluded from folding. A
+    // sequence is handled in the same way, see ProducesSequence.
+    if (sequence || node.op_type() == "ConstantOfShape" ||
+        node.op_type() == "Expand") {
       const_names.insert(node.output().begin(), node.output().end());
       partition.deferred_outputs.insert(node.output().begin(),
                                         node.output().end());
@@ -806,35 +983,6 @@ ConstantNodePartition GetConstantNodes(const onnx::ModelProto& model) {
     non_const_nodes.push_back(node);
   }
   return partition;
-}
-
-// Recursively collect the names of every tensor consumed as a node input,
-// descending into subgraphs (e.g. the branches of "If" or the body of "Loop").
-// Because ONNX subgraphs can reference tensors from the enclosing scope, an
-// initializer in the main graph may be used only by a node inside a subgraph.
-// Collecting names recursively ensures such initializers are not mistaken for
-// unused ones (issue #174).
-void CollectUsedTensorNames(const onnx::GraphProto& graph,
-                            std::set<std::string>& used) {
-  for (const auto& node : graph.node()) {
-    for (const auto& input : node.input()) {
-      if (!input.empty()) {
-        used.insert(input);
-      }
-    }
-    for (const auto& attr : node.attribute()) {
-      if (attr.has_g()) {
-        CollectUsedTensorNames(attr.g(), used);
-      }
-      for (const auto& subgraph : attr.graphs()) {
-        CollectUsedTensorNames(subgraph, used);
-      }
-    }
-  }
-  // Graph outputs must be kept even if no node consumes them.
-  for (const auto& output : graph.output()) {
-    used.insert(output.name());
-  }
 }
 
 // Remove initializers of the main graph that are no longer referenced by any
@@ -1031,12 +1179,16 @@ onnx::ModelProto _FoldConstant(const ModelExecutor& executor,
   // slice and a later batch reads any earlier batch's outputs as ordinary
   // initializers. Two budgets bound ORT's peak memory: a batch is closed once
   // its outputs would exceed kBatchByteBudget or it reaches kBatchMaxNodes.
-  // Nodes that consume a deferred (large-tensor) output are folded on their
-  // own so the large intermediate is materialized transiently for just that
-  // node, exactly as in the per-node path.
+  // Control flow nodes, and nodes that consume a deferred (large-tensor or
+  // sequence) output, are folded on their own: for the latter so the large
+  // intermediate is materialized transiently for just that node, exactly as in
+  // the per-node path.
   constexpr size_t kBatchByteBudget = size_t(256) << 20;  // 256 MiB
   constexpr size_t kBatchMaxNodes = 1024;
-  auto consumes_deferred = [&](const onnx::NodeProto& node) {
+  auto folded_alone = [&](const onnx::NodeProto& node) {
+    if (HasSubgraph(node)) {
+      return true;
+    }
     if (partition.deferred_outputs.empty()) {
       return false;
     }
@@ -1051,7 +1203,7 @@ onnx::ModelProto _FoldConstant(const ModelExecutor& executor,
   std::set<std::string> folded_outputs;
   const size_t num_const_nodes = const_nodes.size();
   for (size_t i = 0; i < num_const_nodes;) {
-    if (consumes_deferred(const_nodes[i])) {
+    if (folded_alone(const_nodes[i])) {
       FoldGroup(executor, model, const_nodes, i, i + 1, deferred_producers,
                 partition.impure_outputs, constant_node_producers,
                 new_constant_nodes, folded_outputs);
@@ -1061,7 +1213,7 @@ onnx::ModelProto _FoldConstant(const ModelExecutor& executor,
     size_t j = i;
     size_t bytes = 0;
     while (j < num_const_nodes && j - i < kBatchMaxNodes &&
-           !consumes_deferred(const_nodes[j])) {
+           !folded_alone(const_nodes[j])) {
       const size_t node_bytes = EstimateOutputBytes(vi_map, const_nodes[j]);
       if (j > i && bytes + node_bytes > kBatchByteBudget) {
         break;
@@ -1171,6 +1323,59 @@ bool HasSubgraphAttr(onnx::Node* node) {
   return false;
 }
 
+// Graph-native counterpart of InspectBody.
+bool InspectBodyOnGraph(const onnx::Graph& body, const OpsetVersionOf& version,
+                        std::unordered_set<std::string>& captured) {
+  std::unordered_set<std::string> local{""};
+  for (const auto* v : body.inputs()) local.insert(v->uniqueName());
+  for (const auto& name : body.initializer_names()) local.insert(name);
+  std::unordered_set<std::string> read;
+  const auto reads = [&read](const onnx::Value* v) {
+    if (v->node()->kind() != onnx::kUndefined) read.insert(v->uniqueName());
+  };
+  for (const auto* v : body.outputs()) reads(v);
+  for (const onnx::Node* node : body.nodes()) {
+    if (node->kind() == onnx::kUndefined || node->kind() == onnx::kCaptured) {
+      continue;
+    }
+    for (const auto* v : node->outputs()) local.insert(v->uniqueName());
+    for (const auto* v : node->inputs()) reads(v);
+    const std::string domain =
+        node->has_domain() ? node->domain() : std::string();
+    const std::string op_type = node->kind().toString();
+    const bool control_flow = IsControlFlow(domain, op_type);
+    if (!control_flow && !IsFoldableOp(domain, op_type, version(domain))) {
+      return false;
+    }
+    for (onnx::Symbol name : node->attributeNames()) {
+      const auto kind = node->kindOf(name);
+      if (kind == onnx::AttributeKind::gs ||
+          (kind == onnx::AttributeKind::g &&
+           (!control_flow ||
+            !InspectBodyOnGraph(*node->g(name), version, read)))) {
+        return false;
+      }
+    }
+  }
+  for (const auto& name : read) {
+    if (local.count(name) == 0) captured.insert(name);
+  }
+  return true;
+}
+
+// Graph-native counterpart of FoldableCaptures.
+std::optional<std::unordered_set<std::string>> FoldableCapturesOnGraph(
+    onnx::Node* node, const OpsetVersionOf& version) {
+  std::unordered_set<std::string> captured;
+  for (onnx::Symbol name : node->attributeNames()) {
+    if (node->kindOf(name) == onnx::AttributeKind::g &&
+        !InspectBodyOnGraph(*node->g(name), version, captured)) {
+      return std::nullopt;
+    }
+  }
+  return captured;
+}
+
 // Graph-native counterpart of ProduceLargeTensor: reads the node's own
 // output Value directly instead of looking it up in a separate value_info
 // map (a Value already carries its own current shape/type in the IR).
@@ -1269,6 +1474,21 @@ ConstantNodePartitionGraph GetConstantNodesOnGraph(
     auto iter = domain_to_version.find(key);
     return iter == domain_to_version.end() ? 0 : iter->second;
   };
+  // Whether everything the bodies of `node` read is constant, and its used
+  // outputs are known to be tensors.
+  const auto control_flow_foldable = [&](onnx::Node* node) {
+    bool any_used = false;
+    for (const onnx::Value* out : node->outputs()) {
+      if (out->uses().empty()) continue;
+      if (out->elemType() == onnx::TensorProto::UNDEFINED) return false;
+      any_used = true;
+    }
+    if (!any_used) return false;
+    const auto captured = FoldableCapturesOnGraph(node, opset_version_of);
+    return captured &&
+           std::all_of(captured->begin(), captured->end(),
+                       [&](const auto& x) { return const_names.count(x) > 0; });
+  };
   for (onnx::Node* node : node_ptrs) {
     if (node->kind() == onnx::kUndefined || node->kind() == onnx::kCaptured) {
       continue;
@@ -1305,21 +1525,25 @@ ConstantNodePartitionGraph GetConstantNodesOnGraph(
       }
       continue;
     }
+    const bool control_flow = IsControlFlow(domain, op_type);
     const bool foldable =
-        IsOfficialOp(domain, op_type) &&
-        IsDeterministic(domain, op_type, opset_version_of(domain)) &&
-        !IsQDQ(domain, op_type) && !HasSubgraphAttr(node) &&
+        (control_flow ||
+         (IsFoldableOp(domain, op_type, opset_version_of(domain)) &&
+          !HasSubgraphAttr(node))) &&
         std::all_of(
             node->inputs().begin(), node->inputs().end(),
             [&const_names](onnx::Value* v) {
               const std::string name =
                   v->node()->kind() == onnx::kUndefined ? "" : v->uniqueName();
               return const_names.count(name) > 0;
-            });
+            }) &&
+        (!control_flow || control_flow_foldable(node));
     if (!foldable) {
       continue;
     }
-    if (!ProduceLargeTensorOnGraph(node, config.tensor_size_threshold)) {
+    const bool sequence = ProducesSequence(op_type);
+    if (!sequence &&
+        !ProduceLargeTensorOnGraph(node, config.tensor_size_threshold)) {
       const bool pure = std::all_of(
           node->inputs().begin(), node->inputs().end(),
           [&pure_names](onnx::Value* v) {
@@ -1338,7 +1562,7 @@ ConstantNodePartitionGraph GetConstantNodesOnGraph(
       partition.const_nodes.push_back(node);
       continue;
     }
-    if (op_type == "ConstantOfShape" || op_type == "Expand") {
+    if (sequence || op_type == "ConstantOfShape" || op_type == "Expand") {
       for (onnx::Value* out : node->outputs()) {
         const_names.insert(out->uniqueName());
         partition.deferred_outputs.insert(out->uniqueName());
@@ -1367,6 +1591,15 @@ RunOpsOnGraphResult RunOpsOnGraph(
     const std::unordered_map<std::string, onnx::Node*>& deferred_producers,
     const std::unordered_map<std::string, onnx::Node*>& constant_node_producers,
     int64_t ir_version) {
+  std::unordered_map<std::string, int> versions;
+  for (const onnx::OpSetID& x : g.opset_versions_mutable()) {
+    versions[x.domain() == "ai.onnx" ? "" : x.domain()] =
+        static_cast<int>(x.version());
+  }
+  const OpsetVersionOf version_of = [&versions](const std::string& domain) {
+    const auto it = versions.find(domain == "ai.onnx" ? "" : domain);
+    return it == versions.end() ? 0 : it->second;
+  };
   std::vector<std::string> input_names;
   std::vector<const onnx::Tensor*> input_tensors;
   std::set<std::string> seen_inputs;
@@ -1400,11 +1633,20 @@ RunOpsOnGraphResult RunOpsOnGraph(
     if (!included.insert(node).second) {
       return;
     }
+    std::vector<std::string> reads;
     for (onnx::Value* input : node->inputs()) {
       if (input->node()->kind() == onnx::kUndefined) {
         continue;  // unset optional input
       }
-      const std::string& name = input->uniqueName();
+      reads.push_back(input->uniqueName());
+    }
+    if (HasSubgraphAttr(node)) {
+      // What its bodies capture has to be in the sub-model as well.
+      if (const auto captured = FoldableCapturesOnGraph(node, version_of)) {
+        reads.insert(reads.end(), captured->begin(), captured->end());
+      }
+    }
+    for (const std::string& name : reads) {
       if (internal_outputs.count(name) > 0) {
         continue;
       }
@@ -1483,8 +1725,12 @@ RunOpsOnGraphResult RunOpsOnGraph(
   }
   std::vector<std::string> output_names;
   std::vector<onnx::Value*> output_values;
+  // A control flow node is always folded on its own, and only for the outputs
+  // that are used: the others may be sequences.
+  const bool control_flow = ops.size() == 1 && HasSubgraphAttr(ops.front());
   for (onnx::Node* op : ops) {
     for (onnx::Value* out : op->outputs()) {
+      if (control_flow && out->uses().empty()) continue;
       op_model.mutable_graph()->add_output()->set_name(out->uniqueName());
       output_names.push_back(out->uniqueName());
       output_values.push_back(out);
@@ -1512,6 +1758,7 @@ RunOpsOnGraphResult RunOpsOnGraph(
     onnxsim::ProfiledScope session_scope("OrtSession");
     output_dls = executor.Run(op_model, input_ptrs);
   }
+  if (control_flow) CheckControlFlowOutputSize(output_dls);
   RunOpsOnGraphResult result;
   result.tensors.reserve(output_dls.size());
   for (size_t i = 0; i < output_dls.size(); i++) {
@@ -1611,8 +1858,8 @@ void FoldGroupOnGraph(
   // should now never throw in the first place; (2) the check itself, so
   // there is nothing left here for a stale retry to have papered over.
   std::unordered_map<onnx::Node*, size_t> remaining_outputs;
-  for (onnx::Node* node : ops) {
-    remaining_outputs[node] = node->outputs().size();
+  for (onnx::Value* value : result.values) {
+    ++remaining_outputs[value->node()];
   }
   for (size_t i = 0; i < result.tensors.size(); i++) {
     const onnx::TensorProto& tp = result.tensors[i];
@@ -1667,9 +1914,15 @@ void FoldGroupOnGraph(
       // constant_node_producers, drop its entry before destroying it --
       // see the seeding loop's own comment on why transient nodes are
       // seeded despite being foldable: this is the other half of that,
-      // keeping the map from ever pointing at freed memory.
-      constant_node_producers.erase(tp.name());
-      // Defensive: every one of owner's outputs has its own entry in
+      // keeping the map from ever pointing at freed memory. The entry may also
+      // be the Constant created just above under the same name: keep that one,
+      // a later batch looks it up.
+      const auto producer = constant_node_producers.find(tp.name());
+      if (producer != constant_node_producers.end() &&
+          producer->second == owner) {
+        constant_node_producers.erase(producer);
+      }
+      // Defensive: every one of owner's used outputs has its own entry in
       // result.tensors, so by the time remaining_outputs[owner] reaches 0
       // each has already individually gone through replaceAllUsesWith
       // above and should have zero uses left -- Node::destroy() asserts
@@ -1797,7 +2050,10 @@ bool _FoldConstantOnGraph(const ModelExecutor& executor, onnx::Graph& g,
 
   constexpr size_t kBatchByteBudget = size_t(256) << 20;  // 256 MiB
   constexpr size_t kBatchMaxNodes = 1024;
-  auto consumes_deferred = [&](onnx::Node* node) {
+  auto folded_alone = [&](onnx::Node* node) {
+    if (HasSubgraphAttr(node)) {
+      return true;
+    }
     if (partition.deferred_outputs.empty()) {
       return false;
     }
@@ -1812,7 +2068,7 @@ bool _FoldConstantOnGraph(const ModelExecutor& executor, onnx::Graph& g,
   size_t num_folded = 0;
   const size_t num_const_nodes = const_nodes.size();
   for (size_t i = 0; i < num_const_nodes;) {
-    if (consumes_deferred(const_nodes[i])) {
+    if (folded_alone(const_nodes[i])) {
       FoldGroupOnGraph(executor, g, const_nodes, i, i + 1, deferred_producers,
                        partition.impure_outputs, constant_node_producers,
                        num_folded, ir_version);
@@ -1822,7 +2078,7 @@ bool _FoldConstantOnGraph(const ModelExecutor& executor, onnx::Graph& g,
     size_t j = i;
     size_t bytes = 0;
     while (j < num_const_nodes && j - i < kBatchMaxNodes &&
-           !consumes_deferred(const_nodes[j])) {
+           !folded_alone(const_nodes[j])) {
       const size_t node_bytes = EstimateOutputBytesOnGraph(const_nodes[j]);
       if (j > i && bytes + node_bytes > kBatchByteBudget) {
         break;
