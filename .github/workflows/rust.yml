@@ -23,6 +23,7 @@ on:
       - "scripts/bump_binding_versions.sh"
       - "scripts/test_rust_package_standalone.sh"
       - "scripts/convertmodel/test/model.onnx"
+      - "tests/data/fitq_converter/**"
       - ".github/workflows/rust.yml"
   pull_request:
     paths: *rust-paths
@@ -139,7 +140,7 @@ jobs:
       - name: Run tests (unit + linked integration tests)
         run: |
           cargo test --release --workspace
-          cargo test --release -- --ignored list_optimizers_is_non_empty
+          cargo test --release -- --ignored list_optimizers_is_non_empty run_pass
       # Same standalone package test as the `package` job, but linking the
       # native library this job just built (--lib-dir auto finds it under
       # rust/target), so the packaged crates are linked and executed outside

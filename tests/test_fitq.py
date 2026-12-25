@@ -1,10 +1,11 @@
-"""Tests for reading FITQ 2.0 checkpoints (onnxsim/fitq.py).
+"""Tests for reading FITQ 2.0 checkpoints (onnxsim/ported_fitq.cpp, through
+onnxsim/fitq.py and the fitq_* passes).
 
 The decoder is checked bit for bit against the format's own published
 conformance vectors (tests/data/fitq), which cover every code and storage kind.
 A checkpoint written by FITQ's own converter (tests/data/fitq_converter) checks
 the decoder and the activation scheme against that implementation.
-The ai.onnxsim.fitq operators (onnxsim/fitq_ops.py) are checked against that
+The ai.onnxsim.fitq operators are checked against that
 decoder and a numpy version of the format's INT8 activation scheme. Graph reconstruction is then checked on a FITQ checkpoint made here: any random
 stream is a valid trellis stream, so no encoder is needed.
 """
@@ -28,6 +29,13 @@ _VECTORS = os.path.join(os.path.dirname(__file__), "data", "fitq")
 with open(os.path.join(_VECTORS, "expected.json")) as _f:
     _EXPECTED = json.load(_f)
 
+# Every code and the uint32 words a 16x16 tile of it takes.
+_CODES = {
+    **{"fq0p5": 4, "fq0p75": 6, "fq1": 8, "fq1p25": 10, "fq1p5": 12},
+    **{"fq1p75": 14, "fq2": 16, "fq2p5": 20, "fq3": 24, "fq3p5": 28},
+    **{"fq4": 32, "fq4p5": 36, "fq5": 40, "fq5p5": 44, "fq6": 48},
+}
+
 _CONVERTER = os.path.join(os.path.dirname(__file__), "data", "fitq_converter")
 
 _ST_DTYPES = {"uint32": "U32", "float32": "F32", "uint8": "U8", "float16": "F16"}
@@ -48,15 +56,25 @@ def _write_safetensors(path, tensors):
     path.write_bytes(struct.pack("<Q", len(text)) + text + b"".join(blobs))
 
 
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
 def _sign_manifest(manifest):
     """Fill in weights_sha256 and signature, and return the file's bytes."""
     meta = manifest["meta"]
-    meta["weights_sha256"] = fitq._weights_sha256(
-        meta["tensor_sha256"], manifest["tensors"]
-    )
+    logical = {}
+    for name, record in manifest["tensors"].items():
+        record = {k: v for k, v in record.items() if k not in ("parts", "shard")}
+        if "unit" in record:
+            record["unit"] = struct.pack(">f", record["unit"]).hex()
+        logical[name] = record
+    meta["weights_sha256"] = hashlib.sha256(
+        _canonical_json({"tensor_sha256": meta["tensor_sha256"], "tensors": logical})
+    ).hexdigest()
     meta["signature"] = "0" * 64
-    meta["signature"] = hashlib.sha256(fitq._canonical_json(manifest)).hexdigest()
-    return fitq._canonical_json(manifest)
+    meta["signature"] = hashlib.sha256(_canonical_json(manifest)).hexdigest()
+    return _canonical_json(manifest)
 
 
 class _FitqWriter:
@@ -134,19 +152,15 @@ def test_loads_every_weight_and_no_sign_vectors():
         onnxsim.load_fitq_weights(_VECTORS, ["nope"])
 
 
-def test_chunked_decoding_is_the_same(monkeypatch):
-    whole = onnxsim.load_fitq_weights(_VECTORS)
-    monkeypatch.setattr(fitq, "_CHUNK_WEIGHTS", 1)
-    for name, value in onnxsim.load_fitq_weights(_VECTORS).items():
-        np.testing.assert_array_equal(value, whole[name])
-
-
 def test_corrupt_weights_are_refused(vectors):
     name = "model.language_model.layers.0.proj_fq4.weight"
-    entry = fitq._FitqCheckpoint(str(vectors))._entry(name, "streams")
+    manifest = json.loads((vectors / "fitq_manifest.json").read_bytes())
+    streams = manifest["tensors"][name]["parts"]["streams"]
     file = vectors / "model.safetensors"
     data = bytearray(file.read_bytes())
-    data[entry.start] ^= 1
+    (header_size,) = struct.unpack("<Q", data[:8])
+    header = json.loads(data[8 : 8 + header_size])
+    data[8 + header_size + header[streams]["data_offsets"][0]] ^= 1
     file.write_bytes(data)
     with pytest.raises(onnxsim.FitqFormatError, match="SHA-256"):
         onnxsim.load_fitq_weights(str(vectors), [name])
@@ -349,7 +363,7 @@ def test_reconstruct_hf_graph(tmp_path, tied):
 
 def _one_matmul(checkpoint, name, a8):
     """``y = x @ W.T`` on one weight of a checkpoint, in packed form."""
-    rows, cols = checkpoint.matrix(name).shape
+    rows, cols = checkpoint.shape(name)
     model = onnx.parser.parse_model(
         f"""
         <ir_version: 8, opset_import: ["" : 17]>
@@ -383,22 +397,21 @@ def _run_everywhere(model, feeds):
     yield session.run(None, feeds)
 
 
-@pytest.mark.parametrize("code", sorted(fitq._CODES))
+@pytest.mark.parametrize("code", sorted(_CODES))
 def test_trellis_decode_op(code):
     checkpoint = fitq._FitqCheckpoint(_VECTORS)
     name = f"model.language_model.layers.0.proj_{code}.weight"
     model = _one_matmul(checkpoint, name, a8=False)
-    matrix = checkpoint.matrix(name)
     model.graph.output.append(
         onnx.helper.make_tensor_value_info(
-            f"{name}.q", onnx.TensorProto.UINT8, matrix.shape
+            f"{name}.q", onnx.TensorProto.UINT8, checkpoint.shape(name)
         )
     )
-    x = np.random.default_rng(0).standard_normal((2, 3, matrix.shape[1]))
+    x = np.random.default_rng(0).standard_normal((2, 3, checkpoint.shape(name)[1]))
     x = x.astype(np.float32)
     want = x @ onnxsim.load_fitq_weights(_VECTORS, [name])[name].T
     for y, q in _run_everywhere(model, {"x": x}):
-        np.testing.assert_array_equal(q, fitq._decode_codes(matrix))
+        np.testing.assert_array_equal(q, checkpoint.read(name, fitq.PART_CODES))
         np.testing.assert_allclose(y, want, rtol=1e-5, atol=1e-5)
 
 
@@ -511,18 +524,23 @@ def _decode_model(code, shape):
     )
 
 
-@pytest.mark.parametrize("code", sorted(fitq._CODES))
+@pytest.mark.parametrize("code", sorted(_CODES))
 def test_native_trellis_decode(code):
-    # No function body in this model, so only the native kernel can run it.
-    words = sum(fitq._ring_words(256 // fitq._CODES[code].v, fitq._CODES[code]))
-    shape = (5, 3, words)
-    session = _native_session(_decode_model(code, shape))
+    shape = (5, 3, _CODES[code])
     streams = np.random.default_rng(0).integers(0, 2**32, shape, dtype=np.uint32)
-    (q,) = session.run(None, {"s": streams})
-    matrix = fitq.PackedMatrix(
-        (48, 80), False, code, 1.0, 0.0, np.ones(48), streams, None
-    )
-    np.testing.assert_array_equal(q, fitq._decode_codes(matrix))
+    # No function body in this model, so only the native kernel can run it.
+    model = _decode_model(code, shape)
+    (q,) = _native_session(model).run(None, {"s": streams})
+    name = f"model.language_model.layers.0.proj_{code}.weight"
+    checkpoint = fitq._FitqCheckpoint(_VECTORS)
+    (body,) = [
+        f
+        for f in _one_matmul(checkpoint, name, a8=False).functions
+        if f.name == f"TrellisDecode_{code}"
+    ]
+    model.functions.append(body)
+    (want,) = ReferenceEvaluator(model).run(None, {"s": streams})
+    np.testing.assert_array_equal(q, want)
 
 
 def test_native_trellis_decode_rejects_other_shapes():
@@ -564,7 +582,7 @@ def test_converter_weights():
         records = json.load(f)["tensors"].values()
     for kind in ("packed", "packedrow"):
         codes = {r["code"] for r in records if r["kind"] == kind}
-        assert codes == set(fitq._CODES)
+        assert codes == set(_CODES)
 
 
 @pytest.mark.parametrize("code, error", [("fq4", 0.1), ("fq5", 0.06), ("fq6", 0.05)])
@@ -580,7 +598,7 @@ def test_converter_a8_activations():
     checkpoint = fitq._FitqCheckpoint(_CONVERTER)
     with np.load(os.path.join(_CONVERTER, "expected.npz")) as arrays:
         names = [k[: -len(".x")] for k in arrays if k.endswith(".x")]
-        assert len(names) == 3 + len(fitq._CODES) + 1
+        assert len(names) == 3 + len(_CODES) + 1
         for name in names:
             x, want = arrays[f"{name}.x"][None], arrays[f"{name}.y"][None]
             x, want = np.repeat(x, 2, axis=0), np.repeat(want, 2, axis=0)
@@ -592,3 +610,79 @@ def test_converter_a8_activations():
                 np.testing.assert_allclose(y, want, rtol=0, atol=tolerance)
             (y,) = _native_session(model).run(None, {"x": x})
             np.testing.assert_allclose(y, want, rtol=0, atol=tolerance)
+
+
+def _files_model(path):
+    """A checkpoint's files as the input model of the fitq_* passes."""
+    model = onnx.ModelProto()
+    for file in sorted(os.listdir(path)):
+        with open(os.path.join(path, file), "rb") as f:
+            data = np.frombuffer(f.read(), dtype=np.uint8)
+        model.graph.initializer.append(onnx.numpy_helper.from_array(data, file))
+    return model
+
+
+@pytest.mark.parametrize("mode", ["float", "a16", "a8"])
+def test_reconstruct_pass(tmp_path, mode):
+    """Other languages get the model Python does, from a directory or from the
+    files' bytes, and with its weights in a separate file."""
+    path = tmp_path / "fitq"
+    _tiny_llama(path, tied=True)
+    want = onnxsim.reconstruct_hf_graph(str(path), seq_len=4, fitq_mode=mode)
+
+    def run(files=onnx.ModelProto(), **options):
+        return onnxsim.run_pass(
+            "fitq_reconstruct", files, seq_len=4, mode=mode, **options
+        )
+
+    result = run(checkpoint_dir=str(path))
+    assert result.model == want
+    assert "lm_head.weight" in result.info["weights"]
+    assert run(_files_model(path)).model == want
+
+    external = run(
+        checkpoint_dir=str(path), external_data_path=str(tmp_path / "model.data")
+    ).model
+    assert any(t.external_data for t in external.graph.initializer)
+    onnx.save(external, tmp_path / "model.onnx")
+    loaded = onnx.load(tmp_path / "model.onnx")
+    for tensor in loaded.graph.initializer:
+        tensor.ClearField("data_location")  # onnx.load sets it to the default
+    assert loaded == want
+
+
+def test_load_weights_pass():
+    result = onnxsim.run_pass(
+        "fitq_load_weights", onnx.ModelProto(), checkpoint_dir=_VECTORS
+    )
+    want = onnxsim.load_fitq_weights(_VECTORS)
+    assert [t.name for t in result.model.graph.initializer] == sorted(want)
+    for tensor in result.model.graph.initializer:
+        value = onnx.numpy_helper.to_array(tensor)
+        assert value.dtype == want[tensor.name].dtype
+        np.testing.assert_array_equal(value, want[tensor.name])
+
+
+def test_result_over_2_gib_needs_external_data(tmp_path):
+    """fq0p5 is small enough on disk to test this with real sizes."""
+    rows, cols = 1 << 15, 1 << 15
+    streams = np.zeros((cols // 16, rows // 16, _CODES["fq0p5"]), dtype=np.uint32)
+    writer = _FitqWriter()
+    writer.add(
+        "w",
+        {"streams": streams, "s_row": np.ones(rows, dtype=np.float32)},
+        kind="packed",
+        code="fq0p5",
+        unit=1.0,
+        shape=[rows, cols],
+        rot_in=1,
+        rot_out=1,
+        sign_in=None,
+    )
+    writer.write(tmp_path / "ckpt", {})
+    with pytest.raises(ValueError, match="external_data_path"):
+        onnxsim.run_pass(
+            "fitq_load_weights",
+            onnx.ModelProto(),
+            checkpoint_dir=str(tmp_path / "ckpt"),
+        )

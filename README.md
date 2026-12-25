@@ -1510,7 +1510,7 @@ model = onnxsim.reconstruct_hf_graph(
 
 The packed modes use operators in the `ai.onnxsim.fitq` domain
 (`TrellisDecode_<code>`, `Hadamard_<block>`, `MatMulA8`, ...; see
-`onnxsim/fitq_ops.py`). Each one is a function stored in the model and written in
+`onnxsim/ported_fitq.h`). Each one is a function stored in the model and written in
 standard ONNX operators, so any runtime can execute it, and one with a native
 FITQ kernel can match it by name. onnxsim ships such kernels for decoding the
 weights on CPU in ONNX Runtime 1.16 or later; register them before creating the
@@ -1529,6 +1529,27 @@ kernels that is quick; without them the result is the same, but a 4096x4096 `fq4
 matrix (8 MB in the file) takes about a second and 1.5 GB of temporary memory.
 Embedding tables are always stored as 8-bit codes. Writing FITQ checkpoints is
 not supported.
+
+The converter is C++, so the C API, Rust and the npm package have it too, as two
+passes: `fitq_reconstruct` builds the model and `fitq_load_weights` decodes the
+weights into a model's initializers. In Rust:
+
+```rust
+// The checkpoint is named by an option, so the model input is empty.
+let out = onnxsim::run_pass(
+    "fitq_reconstruct",
+    &[&[]],
+    r#"{"checkpoint_dir": "Qwen3-0.6B-FITQ-3.5bpw", "seq_len": 128, "mode": "a8",
+        "external_data_path": "model.data"}"#,
+)?;
+std::fs::write("model.onnx", out.model.unwrap())?;
+```
+
+`external_data_path` puts the weights in a file of their own, which must stay next
+to the model. Without it they are part of the returned model, which can then not
+exceed protobuf's limit of 2 GiB. Where there is no filesystem, as in a browser,
+leave out `checkpoint_dir` and pass a model whose graph has one `UINT8` initializer
+per checkpoint file, named after the file and holding its bytes as `raw_data`.
 
 ## Diffusion model export
 

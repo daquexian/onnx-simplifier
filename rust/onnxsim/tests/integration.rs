@@ -151,6 +151,24 @@ fn run_pass_analysis_returns_no_model() {
     );
 }
 
+/// A pass whose input is a checkpoint directory: the model input is empty.
+#[test]
+#[ignore = "requires the native onnxsim_c library"]
+fn run_pass_loads_fitq_weights() {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/data/fitq_converter"
+    );
+    let options = format!(r#"{{"checkpoint_dir": {dir:?}, "names": ["norm.weight"]}}"#);
+    let out = onnxsim::run_pass("fitq_load_weights", &[&[]], &options).expect("run_pass");
+    let model = out.model.expect("a model");
+    assert!(model.windows(11).any(|w| w == b"norm.weight"));
+
+    let err = onnxsim::run_pass("fitq_load_weights", &[&[]], r#"{"checkpoint_dir": "nope"}"#)
+        .expect_err("a missing checkpoint must fail");
+    assert!(err.to_string().contains("fitq_manifest.json"), "{err}");
+}
+
 /// Malformed calibration data is rejected on the Rust side, before the FFI.
 #[test]
 fn run_pass_validates_calibration_tensor_sizes() {

@@ -39,6 +39,7 @@
 #include "onnxoptimizer/optimize.h"
 #include "onnxsim.h"
 #include "pass_registry.h"
+#include "ported_fitq.h"
 #include "precision_estimator.h"
 #include "tensor_pool.h"
 #include "tensor_pool_bridge.h"
@@ -414,6 +415,57 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
       "name"_a, "models"_a, "options_json"_a = "",
       "calibration_data"_a.none() = py::none(),
       "executor"_a.none() = py::none());
+
+  // The FITQ reader (ported_fitq.h) behind onnxsim/fitq.py. Unlike the
+  // fitq_* passes, it hands over one tensor at a time, so a checkpoint can be
+  // larger than a serialized ModelProto can. A part is named by its FitqPart
+  // number.
+  py::class_<onnxsim::FitqCheckpoint>(m, "_FitqCheckpoint")
+      .def_static("open", &onnxsim::FitqCheckpoint::Open)
+      .def("names", &onnxsim::FitqCheckpoint::Names)
+      .def("value_dtype", &onnxsim::FitqCheckpoint::ValueDtype)
+      .def("shape",
+           [](const onnxsim::FitqCheckpoint& self, const std::string& weight,
+              int part) {
+             return self.Describe(weight, static_cast<onnxsim::FitqPart>(part))
+                 .dims;
+           })
+      .def("read",
+           [](const onnxsim::FitqCheckpoint& self, const std::string& weight,
+              int part) {
+             auto tensor = std::make_unique<onnxsim::FitqTensor>(
+                 self.Read(weight, static_cast<onnxsim::FitqPart>(part)));
+             const int32_t data_type = tensor->data_type;
+             const std::vector<int64_t> dims = tensor->dims;
+             uint8_t* data = reinterpret_cast<uint8_t*>(tensor->data.data());
+             const size_t size = tensor->data.size();
+             py::capsule owner(tensor.release(), [](void* p) noexcept {
+               delete static_cast<onnxsim::FitqTensor*>(p);
+             });
+             return std::make_tuple(
+                 data_type, dims,
+                 py::ndarray<py::numpy, uint8_t, py::ndim<1>>(data, {size},
+                                                              owner));
+           })
+      .def("use_ops",
+           [](const onnxsim::FitqCheckpoint& self, const py::bytes& model_bytes,
+              const std::vector<std::string>& weights, bool a8) {
+             onnx::ModelProto model;
+             if (!ParseProtoFromBytes(&model, model_bytes.c_str(),
+                                      model_bytes.size())) {
+               throw std::invalid_argument("failed to parse ONNX ModelProto");
+             }
+             std::vector<std::string> left;
+             std::vector<std::tuple<std::string, std::string, int>> sources;
+             for (const auto& source :
+                  onnxsim::UseFitqOps(model, self, weights, a8, &left)) {
+               sources.emplace_back(source.initializer, source.weight,
+                                    static_cast<int>(source.part));
+             }
+             const std::string bytes = model.SerializeAsString();
+             return std::make_tuple(py::bytes(bytes.data(), bytes.size()),
+                                    sources, left);
+           });
 
   m.def("max_default_domain_opset_version", []() {
     return onnx::OpSchemaRegistry::DomainToVersionRange::Instance()
