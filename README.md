@@ -92,6 +92,8 @@ constant folding until the model stops changing. Around that it offers:
 - **[Transformers export](#transformers-export).** Export a Hugging Face
   `transformers` model straight to a simplified ONNX deployment directory with
   `onnxsim.export_transformers_model()`.
+- **[FITQ checkpoints](#fitq-checkpoints).** Build an ONNX model from a FITQ 2.0
+  trellis-quantized checkpoint, or decode its weights to numpy.
 - **[Diffusion model export](#diffusion-model-export).** Export a Hugging
   Face `diffusers` pipeline (Stable Diffusion, SDXL, ...) straight to a
   simplified ONNX deployment directory with
@@ -1469,6 +1471,31 @@ knowledge-distillation demo that trains a ~162M-parameter causal-LM student
 also runs a (much smaller, toy-scale) version of the same distillation
 training live in a browser tab, via ONNX Runtime Web's on-device training
 API -- no PyTorch, no server.
+
+## FITQ checkpoints
+
+[FITQ 2.0](https://github.com/Morrowmake/fitq) is a 0.5–6 bit trellis-coded
+weight format, stored as a Hugging Face-style directory plus a
+`fitq_manifest.json`. `reconstruct_hf_graph()` reads such a directory like the
+unquantized checkpoint it was made from (`llama`, `mistral`, `qwen2` and `qwen3`
+model types), and `load_fitq_weights()` gives you the decoded weights of any
+architecture as numpy arrays:
+
+```python
+import onnx
+import onnxsim
+
+model = onnxsim.reconstruct_hf_graph("Qwen3-0.6B-FITQ-3.5bpw", seq_len=128)
+onnx.save(model, "model.onnx", save_as_external_data=True)
+
+weights = onnxsim.load_fitq_weights(
+    "Some-MoE-FITQ", names=["model.layers.0.self_attn.q_proj.weight"]
+)
+```
+
+Weights are decoded to float32, so the ONNX model reproduces FITQ's
+quantization error but not its small size. Writing FITQ checkpoints and FITQ's
+dynamic INT8 activations are not supported.
 
 ## Diffusion model export
 
