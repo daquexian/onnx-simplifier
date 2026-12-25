@@ -10,55 +10,16 @@ references is covered by test_gguf_reconstruct.py / test_gpt_oss_reconstruct.py
 contract.
 """
 
-import struct
-
 import numpy as np
 import onnx
 import pytest
+from _gguf_file import _gguf_bytes, needs_oversized_memory, write_oversized_gguf
 from onnx import TensorProto, helper, numpy_helper, parser
 
 import onnxsim
 from onnxsim.gguf_reconstruct import UnsupportedArchitectureError
 
-GGML_F32 = 0
 GGML_Q8_0 = 8
-
-
-def _s(text):
-    b = text.encode()
-    return struct.pack("<Q", len(b)) + b
-
-
-def _kv(key, value):
-    if isinstance(value, str):
-        return _s(key) + struct.pack("<I", 8) + _s(value)
-    if isinstance(value, float):
-        return _s(key) + struct.pack("<If", 6, value)
-    return _s(key) + struct.pack("<II", 4, value)
-
-
-def _gguf_bytes(kvs, tensors):
-    """A GGUF v3 file. ``tensors``: name -> float32 array (written as F32) or
-    (shape, ggml_type, raw block bytes)."""
-    infos, blobs, offset = b"", [], 0
-    for name, t in tensors.items():
-        if isinstance(t, np.ndarray):
-            shape, gtype, raw = list(t.shape), GGML_F32, t.astype("<f4").tobytes()
-        else:
-            shape, gtype, raw = t
-        infos += _s(name) + struct.pack("<I", len(shape))
-        infos += b"".join(struct.pack("<Q", d) for d in reversed(shape))
-        infos += struct.pack("<IQ", gtype, offset)
-        blobs.append((offset, raw))
-        offset = (offset + len(raw) + 31) // 32 * 32
-    head = struct.pack("<IIQQ", 0x46554747, 3, len(tensors), len(kvs))
-    head += b"".join(_kv(k, v) for k, v in kvs.items()) + infos
-    start = (len(head) + 31) // 32 * 32
-    data = bytearray(start + offset)
-    data[: len(head)] = head
-    for off, raw in blobs:
-        data[start + off : start + off + len(raw)] = raw
-    return bytes(data)
 
 
 def _llama(rng, arch="llama", n_layer=2, tied=False, q8_embedding=False):
@@ -302,3 +263,14 @@ def test_listed_with_options():
         "batch_size": 1,
         "seq_len": 8,
     }
+
+
+@needs_oversized_memory
+def test_oversized_result_is_an_error(tmp_path):
+    """protobuf cannot serialize a message over 2 GiB. That used to go unnoticed
+    and give an empty model. It has to be a ValueError: simplify() falls back to
+    external data on that type."""
+    path = tmp_path / "big.gguf"
+    write_oversized_gguf(path)
+    with pytest.raises(ValueError, match="failed to serialize.*2 GiB"):
+        onnxsim.run_pass("gguf_reconstruct", onnx.ModelProto(), gguf_path=str(path))
