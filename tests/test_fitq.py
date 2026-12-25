@@ -2,6 +2,8 @@
 
 The decoder is checked bit for bit against the format's own published
 conformance vectors (tests/data/fitq), which cover every code and storage kind.
+A checkpoint written by FITQ's own converter (tests/data/fitq_converter) checks
+the decoder and the activation scheme against that implementation.
 The ai.onnxsim.fitq operators (onnxsim/fitq_ops.py) are checked against that
 decoder and a numpy version of the format's INT8 activation scheme. Graph reconstruction is then checked on a FITQ checkpoint made here: any random
 stream is a valid trellis stream, so no encoder is needed.
@@ -25,6 +27,8 @@ from onnxsim import fitq, fitq_ops
 _VECTORS = os.path.join(os.path.dirname(__file__), "data", "fitq")
 with open(os.path.join(_VECTORS, "expected.json")) as _f:
     _EXPECTED = json.load(_f)
+
+_CONVERTER = os.path.join(os.path.dirname(__file__), "data", "fitq_converter")
 
 _ST_DTYPES = {"uint32": "U32", "float32": "F32", "uint8": "U8", "float16": "F16"}
 
@@ -545,3 +549,46 @@ def test_native_kernels_do_not_change_a_model(tmp_path):
     for _ in range(2):
         (got,) = _native_session(model).run(None, feeds)
         np.testing.assert_array_equal(got, want)
+
+
+def test_converter_weights():
+    with open(os.path.join(_CONVERTER, "expected.json")) as f:
+        expected = json.load(f)
+    weights = onnxsim.load_fitq_weights(_CONVERTER)
+    got = {
+        name: hashlib.sha256(w.astype("<f4").tobytes()).hexdigest()
+        for name, w in weights.items()
+    }
+    assert got == expected
+    with open(os.path.join(_CONVERTER, "fitq_manifest.json")) as f:
+        records = json.load(f)["tensors"].values()
+    for kind in ("packed", "packedrow"):
+        codes = {r["code"] for r in records if r["kind"] == kind}
+        assert codes == set(fitq._CODES)
+
+
+@pytest.mark.parametrize("code, error", [("fq4", 0.1), ("fq5", 0.06), ("fq6", 0.05)])
+def test_converter_encoded_weights(code, error):
+    name = f"model.layers.0.encoded_{code}.weight"
+    weight = onnxsim.load_fitq_weights(_CONVERTER, [name])[name]
+    with np.load(os.path.join(_CONVERTER, "expected.npz")) as arrays:
+        original = arrays["original"]
+    assert np.linalg.norm(weight - original) < error * np.linalg.norm(original)
+
+
+def test_converter_a8_activations():
+    checkpoint = fitq._FitqCheckpoint(_CONVERTER)
+    with np.load(os.path.join(_CONVERTER, "expected.npz")) as arrays:
+        names = [k[: -len(".x")] for k in arrays if k.endswith(".x")]
+        assert len(names) == 3 + len(fitq._CODES) + 1
+        for name in names:
+            x, want = arrays[f"{name}.x"][None], arrays[f"{name}.y"][None]
+            x, want = np.repeat(x, 2, axis=0), np.repeat(want, 2, axis=0)
+            tolerance = 1e-5 * abs(want).max()
+            exact = x @ checkpoint.read(name).T
+            assert abs(want - exact).max() > 10 * tolerance
+            model = _one_matmul(checkpoint, name, a8=True)
+            for (y,) in _run_everywhere(model, {"x": x}):
+                np.testing.assert_allclose(y, want, rtol=0, atol=tolerance)
+            (y,) = _native_session(model).run(None, {"x": x})
+            np.testing.assert_allclose(y, want, rtol=0, atol=tolerance)
