@@ -13,7 +13,8 @@
 // After:
 //   Z = ReduceSum(X, axes=A ∪ B', keepdims=kb)
 //
-// where B' is B remapped back into X's index space (through the axes A
+// if both keep the reduced dimensions or both drop them, where B' is B remapped
+// back into X's index space (through the axes A
 // already dropped, when ka == 0). This holds for every reduction op whose
 // two-step application over disjoint axis groups equals one application over
 // their union: Sum, Mean, Max, Min, Prod, L1, L2 and LogSumExp all reduce to
@@ -317,7 +318,16 @@ struct FuseConsecutiveReduce final : public PredicateBasedPass {
     fused_axes.erase(std::unique(fused_axes.begin(), fused_axes.end()),
                      fused_axes.end());
 
+    // One keepdims applies to all of the fused axes, so it has to leave the
+    // same dimensions as the two did: keepdims=0 followed by keepdims=1 drops
+    // some axes and keeps others, and so does keepdims=1 followed by
+    // keepdims=0, unless the second reduces all of the first's axes again.
     const int64_t kb = GetKeepdims(n);
+    if ((effective_ka != 0) != (kb != 0) &&
+        (kb != 0 || !std::includes(n_axes.begin(), n_axes.end(), a_axes.begin(),
+                                   a_axes.end()))) {
+      return false;
+    }
 
     Node* fused = graph.create(n->kind(), n->outputs().size());
     fused->addInput(x);

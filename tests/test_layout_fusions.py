@@ -235,3 +235,45 @@ def test_reshape_to_a_size_that_may_be_zero_is_kept():
     # first Reshape's own target, past the rank of x, rules that out.
     model = _reshape_twice("one, four, minus, one", "one, four, h, w")
     assert _ops(_simplify(model, _X))["Reshape"] == 2
+
+
+# --- Reshape, then a Transpose that only moves dimensions of size 1 ----------
+
+
+def _reshape_transpose(node, perm, x="24, 256", y="24, 1, 256"):
+    return _model(
+        f"""
+        g (float[{x}] x) => (float[{y}] y)
+        <int64[3] target = {{1, -1, 256}}, int64[1] zero = {{0}}>
+        {{ a = {node} y = Transpose<perm = [{_dims(perm)}]>(a) }}
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    "node, x",
+    [
+        ("Reshape(x, target)", "24, 256"),
+        ("Unsqueeze(x, zero)", "24, 256"),
+        ("Squeeze(x, zero)", "1, 1, 24, 256"),
+        ("Reshape(x, target)", "N, 256"),
+        ("Unsqueeze(x, zero)", "N, 256"),
+    ],
+)
+def test_transpose_of_a_unit_dim_joins_the_reshape(node, x):
+    model = _reshape_transpose(node, [1, 0, 2], x, f"{x.split(', ')[-2]}, 1, 256")
+    feed = _arange(1, 1, 24, 256) if "Squeeze(" in node[:8] else _arange(24, 256)
+    simplified = _simplify(model, {"x": feed})
+    assert sum(_ops(simplified).values()) == 1
+    assert _ops(simplified)["Transpose"] == 0
+
+
+def test_transpose_that_moves_data_after_a_reshape_is_kept():
+    model = _reshape_transpose("Reshape(x, target)", [0, 2, 1], y="1, 256, 24")
+    assert _ops(_simplify(model, {"x": _arange(24, 256)}))["Transpose"] == 1
+
+
+def test_unit_transpose_with_two_unknown_sizes_is_kept():
+    model = _reshape_transpose("Unsqueeze(x, zero)", [1, 0, 2], "N, M", "N, 1, M")
+    simplified = _simplify(model, {"x": _arange(3, 4)}, {"x": _arange(0, 4)})
+    assert _ops(simplified) == {"Unsqueeze": 1, "Transpose": 1}
