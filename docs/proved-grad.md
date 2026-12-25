@@ -129,6 +129,9 @@ and Emscripten) it answers the same fixtures identically. On every pull request
 `build-and-test.yml`'s wheel jobs build it by itself with each platform's own
 compiler and compare with the fixtures (`scripts/check_proved_autograd.py`,
 standard library only), and run the gradient tests on the wheel;
+The library also carries the proved arithmetic of symbolic sizes and integer
+accumulators: see [proved-arith.md](proved-arith.md).
+
 `proved-grad.yml` checks the proofs, that the committed C is what nfcxx
 generates, and the C inside Pyodide.
 

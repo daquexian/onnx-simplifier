@@ -28,6 +28,7 @@
 #include "onnxoptimizer/pass.h"
 #include "onnxoptimizer/passes/pass_util.h"
 #include "passes/endian_read.h"
+#include "proved_arith.h"
 
 namespace ONNX_NAMESPACE {
 namespace optimization {
@@ -42,11 +43,10 @@ namespace onnxsim_passes {
 // DynamicQuantizeLinear / QuantizeLinear produce uint8 (max 255). So the
 // worst possible per-term product is 127 * 255, and K of them can sum to at
 // most K * 127 * 255 -- once that exceeds INT32_MAX the accumulator can wrap
-// around, silently corrupting the result. This bound is exact and
-// independent of the weight's actual values.
+// around, silently corrupting the result. This bound is exact (proved,
+// proved_arith.h) and independent of the weight's actual values.
 inline int64_t MaxSafeInt32ReductionDepth() {
-  return static_cast<int64_t>(std::numeric_limits<int32_t>::max()) /
-         (127 * 255);
+  return onnxsim::MaxSafeInt32Depth();
 }
 
 // Whether a reduction depth of `k` is safe from int32 accumulator overflow

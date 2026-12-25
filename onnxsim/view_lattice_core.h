@@ -58,10 +58,6 @@ bool SymEq(const SymExpr& a, const SymExpr& b);
 std::optional<std::int64_t> AsInt(const SymExpr& a);
 // a is the integer constant `v`.
 bool IsLiteral(const SymExpr& a, std::int64_t v);
-// a >= 0 provably, assuming every symbol >= 1: every negative term is covered
-// by positive terms whose monomials it divides (H*D - H >= 0, N + S - 2 >= 0,
-// but N - M and N - 1 are undecidable). Sound, not complete.
-bool ProvablyNonNegative(const SymExpr& a);
 // -1 if a <= b is provable, +1 if a >= b is provable, 0 if a == b, nullopt if
 // neither is. (Non-strict on purpose: Reshape grouping only needs "advance the
 // side that cannot be larger", and stays valid when a symbolic dim is 1.)

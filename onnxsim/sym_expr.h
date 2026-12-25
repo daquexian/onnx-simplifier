@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace onnxsim {
@@ -78,43 +79,16 @@ class SymExpr {
     return it == terms_.end() ? 0 : it->second;
   }
 
+  // The operations are the proved ones of nfcxx's lean/Arith where the library
+  // is linked in (proved_arith.h). A coefficient that does not fit 64 bits
+  // throws std::overflow_error.
   SymExpr& operator+=(const SymExpr& o) {
-    for (const auto& [mono, coeff] : o.terms_) {
-      std::int64_t& c = terms_[mono];
-      c += coeff;
-      if (c == 0) terms_.erase(mono);
-    }
+    *this = *this + o;
     return *this;
   }
-
-  friend SymExpr operator+(SymExpr a, const SymExpr& b) {
-    a += b;
-    return a;
-  }
-
-  // a - b, needed by shape arithmetic (Slice's end - start, Sub) and by
-  // TryEqual below. Defined as a + (-1)*b to reuse the existing operators.
-  friend SymExpr operator-(SymExpr a, const SymExpr& b) {
-    a += SymExpr(-1) * b;
-    return a;
-  }
-
-  friend SymExpr operator*(const SymExpr& a, const SymExpr& b) {
-    SymExpr r;
-    for (const auto& [m1, c1] : a.terms_) {
-      for (const auto& [m2, c2] : b.terms_) {
-        Monomial m;
-        m.reserve(m1.size() + m2.size());
-        // Both operands are sorted, so merge keeps the product sorted.
-        std::merge(m1.begin(), m1.end(), m2.begin(), m2.end(),
-                   std::back_inserter(m));
-        std::int64_t& c = r.terms_[m];
-        c += c1 * c2;
-        if (c == 0) r.terms_.erase(m);
-      }
-    }
-    return r;
-  }
+  friend SymExpr operator+(const SymExpr& a, const SymExpr& b);
+  friend SymExpr operator-(const SymExpr& a, const SymExpr& b);
+  friend SymExpr operator*(const SymExpr& a, const SymExpr& b);
 
   SymExpr& operator*=(const SymExpr& o) {
     *this = *this * o;
@@ -130,6 +104,13 @@ class SymExpr {
   std::string str_factored() const;
 
   const std::map<Monomial, std::int64_t>& terms() const { return terms_; }
+
+  // The polynomial with these terms: every key sorted, no zero coefficient.
+  static SymExpr FromTerms(std::map<Monomial, std::int64_t> terms) {
+    SymExpr e;
+    e.terms_ = std::move(terms);
+    return e;
+  }
 
  private:
   // Invariant: no entry has a zero coefficient; every Monomial key is sorted.
@@ -158,6 +139,27 @@ std::optional<SymExpr> TryExactDivide(const SymExpr& num, const SymExpr& den);
 // The unknown case is deliberate: a Where whose condition can't be decided
 // leaves its output unresolved rather than picking a branch that may be wrong.
 std::optional<bool> TryEqual(const SymExpr& a, const SymExpr& b);
+
+// a >= 0 provably, assuming every symbol >= 1: every negative term is covered
+// by positive terms whose monomials it divides (H*D - H >= 0, N + S - 2 >= 0,
+// but N - M and N - 1 are undecidable). Sound, not complete.
+bool ProvablyNonNegative(const SymExpr& a);
+
+// -1 if a <= b is provable, +1 if a >= b is provable, 0 if a == b, nullopt if
+// neither is, every symbol being >= 1.
+std::optional<int> TryCompare(const SymExpr& a, const SymExpr& b);
+
+// The operations in C++, for builds without the proved library, and to compare
+// with it (sym_expr_proved_test.cpp).
+namespace unproved {
+SymExpr Add(const SymExpr& a, const SymExpr& b);
+SymExpr Sub(const SymExpr& a, const SymExpr& b);
+SymExpr Mul(const SymExpr& a, const SymExpr& b);
+std::optional<SymExpr> Divide(const SymExpr& num, const SymExpr& den);
+std::optional<bool> Equal(const SymExpr& a, const SymExpr& b);
+bool NonNegative(const SymExpr& a);
+std::optional<int> Compare(const SymExpr& a, const SymExpr& b);
+}  // namespace unproved
 
 // compute_density = flops / mem_access is the one metric that is a *ratio* of
 // two polynomials rather than a polynomial, so it gets its own small type. When

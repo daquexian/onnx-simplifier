@@ -1,0 +1,107 @@
+"""Machine-checked arithmetic for integer accumulators.
+
+An integer matrix product or convolution sums ``b + sum_k w_k * d_k`` in a
+32-bit word that wraps around. The functions here give the least and greatest
+value of that sum over every activation in a box, and whether the word can
+wrap. They are proved in nfcxx's ``lean/Arith/Accum.lean`` (Lean 4), for sums of
+any length: the range holds every sum and both its ends are reached
+(``range_sound``, ``range_attained``), and "does not wrap" is true exactly when
+the wrapping machine is right for every activation (``noWrap_iff``). The proved
+definitions are what runs, from the library :mod:`onnxsim.proved_grad` uses.
+
+Not covered by the proof: this file, which adds up the positive and the
+negative weights of each channel and hands the two sums over.
+``docs/proved-arith.md`` has the whole picture.
+"""
+
+from typing import List, NamedTuple, Sequence
+
+import numpy as np
+
+from onnxsim.proved_grad import ProvedAutogradUnavailable, _call_library
+
+__all__ = [
+    "PaddedRange",
+    "DynamicRange",
+    "ProvedAutogradUnavailable",
+    "Range",
+    "accumulator_ranges",
+    "dynamic_accumulator_ranges",
+    "max_safe_depth",
+    "padded_accumulator_ranges",
+]
+
+
+class Range(NamedTuple):
+    lo: int
+    hi: int
+    fits_int32: bool  # no activation in the box makes the 32-bit word wrap
+
+
+class PaddedRange(NamedTuple):
+    lo: int
+    hi: int
+    fits_int32: bool
+    lo_attained: bool  # by a window that lies inside the input
+    hi_attained: bool
+
+
+class DynamicRange(NamedTuple):
+    lo: int
+    zero_point_at_lo: int
+    hi: int
+    zero_point_at_hi: int
+    fits_int32: bool
+
+
+def _ask(head: str, lines: Sequence[str] = ()) -> List[List[int]]:
+    request = "\n".join([f"arith {head}", *lines])
+    answer = _call_library(None)(request.encode()).decode().split("\n")
+    if answer[0] != "ok":
+        raise ValueError(f"proved arithmetic: {answer[0]}")
+    return [[int(word) for word in line.split()] for line in answer[1:]]
+
+
+def _channels(weights: np.ndarray, bias: np.ndarray) -> List[str]:
+    """One line for each row of ``weights``: the sum of its positive entries,
+    minus the sum of its negative ones, and its bias."""
+    w = np.asarray(weights, dtype=np.int64)
+    if w.ndim != 2:
+        raise ValueError(f"expected [channels, taps], got {w.shape}")
+    b = np.broadcast_to(np.asarray(bias, dtype=np.int64).reshape(-1), (w.shape[0],))
+    positive = np.maximum(w, 0).sum(axis=1)
+    negative = np.maximum(-w, 0).sum(axis=1)
+    return [f"{p} {n} {c}" for p, n, c in zip(positive, negative, b)]
+
+
+def accumulator_ranges(
+    weights: np.ndarray, d_lo: int, d_hi: int, bias: np.ndarray = np.zeros(1, np.int64)
+) -> List[Range]:
+    """The range of ``bias + sum_k w_k * d_k`` for each row ``w`` of ``weights``
+    (its zero point taken off), over every ``d_k`` in ``[d_lo, d_hi]``."""
+    rows = _ask(f"range {d_lo} {d_hi}", _channels(weights, bias))
+    return [Range(lo, hi, bool(fits)) for lo, hi, fits in rows]
+
+
+def padded_accumulator_ranges(
+    weights: np.ndarray, d_lo: int, d_hi: int, bias: np.ndarray = np.zeros(1, np.int64)
+) -> List[PaddedRange]:
+    """The same where any ``d_k`` may also be 0: the window of a convolution
+    over its padding."""
+    rows = _ask(f"padded {d_lo} {d_hi}", _channels(weights, bias))
+    return [PaddedRange(lo, hi, *map(bool, flags)) for lo, hi, *flags in rows]
+
+
+def dynamic_accumulator_ranges(
+    weights: np.ndarray, zp_lo: int, zp_hi: int, top: int = 255
+) -> List[DynamicRange]:
+    """The range of ``sum_k w_k * (x_k - z)`` over every ``x_k`` in ``[0, top]``
+    and every zero point ``z`` in ``[zp_lo, zp_hi]``, one for the whole sum."""
+    rows = _ask(f"dynamic {top} {zp_lo} {zp_hi}", _channels(weights, np.zeros(1)))
+    return [DynamicRange(*numbers, bool(fits)) for *numbers, fits in rows]
+
+
+def max_safe_depth(max_weight: int, max_activation: int) -> int:
+    """How many products with ``|w| <= max_weight`` and ``|d| <= max_activation``
+    a 32-bit accumulator can sum without ever wrapping. Exact: one more can wrap."""
+    return _ask(f"depth {max_weight} {max_activation}")[0][0]

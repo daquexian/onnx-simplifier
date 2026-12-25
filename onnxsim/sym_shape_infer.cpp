@@ -1,6 +1,7 @@
 #include "sym_shape_infer.h"
 
 #include <set>
+#include <stdexcept>
 #include <string>
 
 #include "shaping_rules.h"
@@ -95,7 +96,12 @@ class ShapeInferer {
 
   std::map<std::string, SymShape> Run() {
     for (const SymNode& node : graph_.node) {
-      auto shape = Infer(node);
+      std::optional<SymShape> shape;
+      try {
+        shape = Infer(node);
+      } catch (const std::overflow_error&) {
+        // A size that does not fit 64 bits: left unknown.
+      }
       if (shape && !node.output.empty() && !node.output[0].empty()) {
         shapes_[node.output[0]] = std::move(*shape);
       }

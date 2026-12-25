@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdio>
 #include <set>
+#include <utility>
+#include <vector>
 
 namespace onnxsim {
 
@@ -160,6 +162,19 @@ SymExpr Max(const SymExpr& a, const SymExpr& b) {
   return a.representative() >= b.representative() ? a : b;
 }
 
+// The sum of `terms`, added pair by pair. A running total would copy itself for
+// every term, which is quadratic when a model has many different sizes.
+SymExpr Sum(std::vector<SymExpr> terms) {
+  if (terms.empty()) return SymExpr(0);
+  for (; terms.size() > 1; terms.resize((terms.size() + 1) / 2)) {
+    for (std::size_t i = 0; i + 1 < terms.size(); i += 2) {
+      terms[i / 2] = terms[i] + terms[i + 1];
+    }
+    if (terms.size() % 2 == 1) terms[terms.size() / 2] = terms.back();
+  }
+  return terms.front();
+}
+
 }  // namespace
 
 SymExpr NodeMacs(const NodeView& node, const ShapeMap& shapes) {
@@ -238,18 +253,21 @@ std::optional<int> ElemSize(int t) {
 }
 
 Metrics ComputeMetrics(const GraphView& graph) {
-  Metrics metrics;  // macs / mem_access default to 0
+  std::vector<SymExpr> macs;
+  std::vector<SymExpr> mem_access;
   for (const NodeView& node : graph.nodes) {
-    metrics.macs = metrics.macs + NodeMacs(node, graph.shapes);
-    metrics.mem_access =
-        metrics.mem_access + NodeMemAccess(node, graph.shapes, graph.dtypes);
+    macs.push_back(NodeMacs(node, graph.shapes));
+    mem_access.push_back(NodeMemAccess(node, graph.shapes, graph.dtypes));
     for (const GraphView& sub : node.subgraphs) {
       const Metrics sub_metrics = ComputeMetrics(sub);
       const SymExpr runs(node.subgraph_runs);
-      metrics.macs = metrics.macs + sub_metrics.macs * runs;
-      metrics.mem_access = metrics.mem_access + sub_metrics.mem_access * runs;
+      macs.push_back(sub_metrics.macs * runs);
+      mem_access.push_back(sub_metrics.mem_access * runs);
     }
   }
+  Metrics metrics;
+  metrics.macs = Sum(std::move(macs));
+  metrics.mem_access = Sum(std::move(mem_access));
   return metrics;
 }
 
@@ -262,8 +280,9 @@ SymExpr PeakMemoryFootprint(const GraphView& graph) {
 
   const std::set<std::string> weights(graph.initializers.begin(),
                                       graph.initializers.end());
-  SymExpr resident(0);
-  for (const std::string& w : weights) resident = resident + nbytes(w);
+  std::vector<SymExpr> weight_bytes;
+  for (const std::string& w : weights) weight_bytes.push_back(nbytes(w));
+  const SymExpr resident = Sum(std::move(weight_bytes));
 
   // Last node index that consumes each tensor; graph outputs are "consumed" at
   // the end so they stay live for the whole pass.

@@ -11118,17 +11118,22 @@ def main():
             sys.exit(1)
         print(f"MLIR written to {mlir_path}")
 
-    if check_ok:
-        print("Finish! Here is the difference:")
-        model_info.print_simplifying_info(model, model_opt)
+    def report() -> None:
+        # The model is saved by now: a cost past 64 bits must not fail the run.
+        try:
+            model_info.print_simplifying_info(model, model_opt)
+        except OverflowError as e:
+            print(f"The difference cannot be computed: {e}")
         if args.graph_diff:
             model_info.print_graph_diff(model, model_opt)
+
+    if check_ok:
+        print("Finish! Here is the difference:")
+        report()
     else:
         print(
             'Check failed. Please be careful to use the simplified model, or try specifying "--skip-fuse-bn" or "--skip-optimization" (run "onnxsim -h" for details).'
         )
         print("Here is the difference after simplification:")
-        model_info.print_simplifying_info(model, model_opt)
-        if args.graph_diff:
-            model_info.print_graph_diff(model, model_opt)
+        report()
         sys.exit(1)

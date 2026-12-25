@@ -10,18 +10,10 @@
 
 #include "dlpack_dtype.h"
 #include "onnx/shape_inference/implementation.h"
+#include "proved_arith.h"
 
 namespace onnxsim {
 namespace {
-
-// INT32_MAX // (127 * 255) -- see precision_estimator.py's docstring, point
-// 1. A literal formula, not a hardcoded constant, so it stays obviously in
-// sync with passes/quantize_matmul_common.h's MaxSafeInt32ReductionDepth(),
-// which onnxsim.quantize_dynamic actually enforces -- exactly the same
-// reasoning the Python module gives for the same choice.
-constexpr int64_t MaxSafeInt32ReductionDepth() {
-  return (std::numeric_limits<int32_t>::max()) / (127 * 255);
-}
 
 // An 8-bit symmetric quantizer has floor(127) positive levels (scale =
 // max|w| / 127); a channel's max(|w|) / median(|w|) ratio past this leaves
@@ -268,7 +260,7 @@ std::optional<WeightPrecisionEstimate> EstimateMatMulGemm(
       finite_ratios.empty()
           ? std::numeric_limits<double>::quiet_NaN()
           : *std::max_element(finite_ratios.begin(), finite_ratios.end());
-  const bool safe = k <= MaxSafeInt32ReductionDepth();
+  const bool safe = k <= MaxSafeInt32Depth();
   const bool float32_exact = k <= MaxExactFloat32ReductionDepth();
   const bool outlier_risk =
       !finite_ratios.empty() && max_ratio > kOutlierRatioThreshold;
@@ -337,7 +329,7 @@ std::optional<WeightPrecisionEstimate> EstimateConv(
       finite_ratios.empty()
           ? std::numeric_limits<double>::quiet_NaN()
           : *std::max_element(finite_ratios.begin(), finite_ratios.end());
-  const bool safe = inner <= MaxSafeInt32ReductionDepth();
+  const bool safe = inner <= MaxSafeInt32Depth();
   const bool float32_exact = inner <= MaxExactFloat32ReductionDepth();
   const bool outlier_risk =
       !finite_ratios.empty() && max_ratio > kOutlierRatioThreshold;

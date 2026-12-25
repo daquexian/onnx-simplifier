@@ -2602,8 +2602,9 @@ static int g_lib_active = 0;
 static char g_lib_panic[256];
 /* Lowered frames live on the C stack (driver.c): the call's thread gets the same 512 MiB, committed as it is used. */
 #define LEANRT_LIB_STACK ((size_t)512 << 20)
-#if defined(LEANRT_THREADS_NONE)
 static jmp_buf g_lib_jmp;
+static int g_lib_here = 0; /* the running call is on its caller's stack: a panic jumps to g_lib_jmp */
+#if defined(LEANRT_THREADS_NONE)
 #elif defined(LEANRT_THREADS_WIN32)
 static DWORD g_lib_thread;
 static SRWLOCK g_lib_lock = SRWLOCK_INIT;
@@ -2621,11 +2622,13 @@ void leanrt_panic(const char *msg) {
 #elif defined(LEANRT_THREADS_WIN32)
   if (g_lib_active && GetCurrentThreadId() == g_lib_thread) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    if (g_lib_here) longjmp(g_lib_jmp, 1);
     _endthreadex(1);
   }
 #else
   if (g_lib_active && pthread_equal(pthread_self(), g_lib_thread)) {
     snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    if (g_lib_here) longjmp(g_lib_jmp, 1);
     pthread_exit(NULL); /* the host survives; what the call had allocated is not freed */
   }
 #endif
@@ -2666,8 +2669,9 @@ static void *lib_run(void *p) {
 }
 #endif
 
-char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
-  LO result = 0;
+/* `here`: run on the caller's stack instead of a thread (always so without threads). */
+static char *lib_call(const char *in, size_t n, size_t *out_len, int here) {
+  static LO result; /* not a local: it would be indeterminate after the longjmp of a panic */
   char *out = NULL;
 #if defined(LEANRT_THREADS_WIN32)
   AcquireSRWLockExclusive(&g_lib_lock);
@@ -2679,15 +2683,26 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
   g_lib_arg_len = in ? n : 0;
   g_lib_panic[0] = '\0';
   g_lib_done = 0;
+  result = 0;
 #if defined(LEANRT_THREADS_NONE)
-  if (setjmp(g_lib_jmp) == 0) {
-    LO args = LEANRT_BOX(0);
-    g_lib_active = 1;
-    leanf_0(&result, &args);
-    g_lib_done = 1;
+  here = 1;
+#endif
+  g_lib_here = here;
+  if (here) {
+#if defined(LEANRT_THREADS_WIN32)
+    g_lib_thread = GetCurrentThreadId();
+#elif defined(LEANRT_THREADS_POSIX)
+    g_lib_thread = pthread_self();
+#endif
+    if (setjmp(g_lib_jmp) == 0) {
+      LO args = LEANRT_BOX(0);
+      g_lib_active = 1;
+      leanf_0(&result, &args);
+      g_lib_done = 1;
+    }
   }
-#elif defined(LEANRT_THREADS_WIN32)
-  {
+#if defined(LEANRT_THREADS_WIN32)
+  else {
     HANDLE th = (HANDLE)_beginthreadex(NULL, (unsigned)LEANRT_LIB_STACK, lib_run, &result,
                                        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th) {
@@ -2697,8 +2712,8 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
       snprintf(g_lib_panic, sizeof g_lib_panic, "could not start the thread of the call");
     }
   }
-#else
-  {
+#elif defined(LEANRT_THREADS_POSIX)
+  else {
     pthread_attr_t attr;
     pthread_t th;
     if (pthread_attr_init(&attr) == 0) {
@@ -2733,6 +2748,10 @@ char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
 #endif
   return out;
 }
+
+char *leanrt_call_string(const char *in, size_t n, size_t *out_len) { return lib_call(in, n, out_len, 0); }
+
+char *leanrt_call_string_here(const char *in, size_t n, size_t *out_len) { return lib_call(in, n, out_len, 1); }
 
 /* Equality through an instance the lowering could not name (argv: the instance, then the two values). A derived
  * DecidableEq is a closure and is called. An instance that was a constant where it was bound -- Nat's, String's,

@@ -8,6 +8,9 @@ integer form, with certificates instead of sampled inputs:
    (`requant-1lsb`, `dynamic-rel-error`, `weight-fidelity`, soundness findings; and the informational
    `requant-bit-exact`, `float-cast-exact`)
 
+The accumulator ranges behind the first answer, and the test for wrap-around itself, are machine-checked code: see
+[proved-arith.md](proved-arith.md).
+
 It understands `MatMulInteger`, `ConvInteger`, `QLinearMatMul`, `QLinearConv`, and onnxsim's own
 `DynamicQuantizeLinear -> MatMulInteger -> Cast -> Mul` chain (what `onnxsim.quantize_dynamic` emits).
 It complements, and does not replace, `onnxsim.precision_estimator` (which assumes the activation uses

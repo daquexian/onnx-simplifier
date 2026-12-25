@@ -188,7 +188,9 @@ bool ValidPerm(const std::vector<std::int64_t>& perm, std::size_t rank) {
 
 // ---- SymExpr helpers -------------------------------------------------------
 
-bool SymEq(const SymExpr& a, const SymExpr& b) { return (a - b).is_zero(); }
+bool SymEq(const SymExpr& a, const SymExpr& b) {
+  return a.terms() == b.terms();
+}
 
 std::optional<std::int64_t> AsInt(const SymExpr& a) {
   if (a.is_symbolic()) return std::nullopt;
@@ -200,42 +202,8 @@ bool IsLiteral(const SymExpr& a, std::int64_t v) {
   return i && *i == v;
 }
 
-bool ProvablyNonNegative(const SymExpr& a) {
-  using Mono = SymExpr::Monomial;
-  std::vector<std::pair<Mono, std::int64_t>> pos, neg;
-  for (const auto& [mono, coeff] : a.terms()) {
-    if (coeff > 0)
-      pos.emplace_back(mono, coeff);
-    else
-      neg.emplace_back(mono, -coeff);
-  }
-  // Most constrained (highest degree) negative terms first. A symbol is >= 1,
-  // so a positive term whose monomial is a multiple of a negative term's is >=
-  // it.
-  std::sort(neg.begin(), neg.end(), [](const auto& x, const auto& y) {
-    return x.first.size() > y.first.size();
-  });
-  for (auto& [nm, need] : neg) {
-    for (auto& [pm, have] : pos) {
-      if (need == 0) break;
-      if (have == 0 ||
-          !std::includes(pm.begin(), pm.end(), nm.begin(), nm.end()))
-        continue;
-      const std::int64_t take = std::min(need, have);
-      need -= take;
-      have -= take;
-    }
-    if (need > 0) return false;
-  }
-  return true;
-}
-
 std::optional<int> Compare(const SymExpr& a, const SymExpr& b) {
-  const SymExpr d = b - a;
-  if (d.is_zero()) return 0;
-  if (ProvablyNonNegative(d)) return -1;
-  if (ProvablyNonNegative(SymExpr(0) - d)) return 1;
-  return std::nullopt;
+  return TryCompare(a, b);
 }
 
 SymExpr Prod(const Shape& s) {

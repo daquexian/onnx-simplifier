@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <stdexcept>
 
 namespace onnxsim {
 namespace {
@@ -127,7 +128,16 @@ class Evaluator {
     return fallback;
   }
 
+  // nullopt also when a value does not fit 64 bits: it stays unresolved.
   std::optional<SymTensor> Eval(const SymNode& node) {
+    try {
+      return EvalOp(node);
+    } catch (const std::overflow_error&) {
+      return std::nullopt;
+    }
+  }
+
+  std::optional<SymTensor> EvalOp(const SymNode& node) {
     const std::string& op = node.op_type;
     if (op == "Constant") return EvalConstant(node);
     if (op == "Identity") return EvalIdentity(node);

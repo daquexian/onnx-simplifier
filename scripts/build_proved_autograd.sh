@@ -41,7 +41,7 @@ case "$target" in
     # with WebAssembly exceptions, and a side module's setjmp has to be the same kind.
     em="-fwasm-exceptions -sSUPPORT_LONGJMP=wasm"
     export CFLAGS="-DLEANRT_NO_THREADS $em ${CFLAGS:-}"
-    export LDFLAGS="-sSIDE_MODULE=2 $em -sEXPORTED_FUNCTIONS=_leanrt_call_string,_leanrt_free_string,_leanrt_last_panic ${LDFLAGS:-}" ;;
+    export LDFLAGS="-sSIDE_MODULE=2 $em -sEXPORTED_FUNCTIONS=_leanrt_call_string,_leanrt_call_string_here,_leanrt_free_string,_leanrt_last_panic ${LDFLAGS:-}" ;;
   *) echo "error: unknown target $target (windows, pyodide, or none for this machine)" >&2; exit 1 ;;
 esac
 out="$root/onnxsim/$name"
@@ -62,12 +62,12 @@ elif [ -f "$src/build.sh" ] && { [ -f "$src/module.c" ] || [ -f "$src/module.s" 
 elif [ -f "$src/scripts/lean-pathb-run.sh" ]; then
   bundle=$(mktemp -d "${TMPDIR:-/tmp}/onnx-autograd-bundle-XXXXXX")
   trap 'rm -rf "$bundle"' EXIT
-  (cd "$src/lean" && lake build LeanPathB Autograd >/dev/null)
+  (cd "$src/lean" && lake build LeanPathB Autograd Arith >/dev/null)
   # Assembly for a Linux library of this machine, as the Linux wheels have it; portable C for everything else.
   kind=-c
   if [ "$target" = native ] && [ "$(uname -s)" = Linux ] && [ "${ONNXSIM_PROVED_AUTOGRAD_C:-0}" != 1 ]; then kind=-s; fi
-  LEANPATHB_SKIP_LAKE=1 bash "$src/scripts/lean-pathb-run.sh" $kind "$bundle" "$src/lean/AutogradMain.lean" \
-    Nfcxx.Autograd.differentiateText
+  LEANPATHB_SKIP_LAKE=1 bash "$src/scripts/lean-pathb-run.sh" $kind "$bundle" "$src/lean/ArithMain.lean" \
+    Nfcxx.provedCall
 else
   echo "error: $src is neither a source bundle nor an nfcxx checkout" >&2
   exit 1
