@@ -1,4 +1,4 @@
-# Proved arithmetic: sizes, accumulators, loops, memory and views
+# Proved arithmetic: sizes, accumulators, loops, memory, views and graphs
 
 Some of onnxsim's arithmetic is machine-checked, and the checked definitions are the code that runs. They are
 written and proved in Lean 4 in nfcxx's `lean/Arith`, compiled to C by nfcxx, and linked in from
@@ -62,24 +62,37 @@ An operator is a number too, and choosing it is not proved. It stands for the op
 the attributes, which inputs are present, the output, and for a random operator which draw of the model it is.
 Constants are compared by a SHA-256 of their bytes. An operator that onnx does not know is taken to be deterministic.
 
-## Constants folded into a layer
+## How far apart two models can be
 
 Fusing a BatchNormalization, `Mul` or `Add` into the Conv before it, or `MatMul` and `Add` into a `Gemm`, computes new
-weights and rounds them. Each output element is `sum_k w_k * x_k + b` over the same inputs in both models, followed by
-`y * s + t` with one `s` and `t` for each channel. `layers_within` computes, in exact arithmetic, the greatest
-difference over all inputs in a box and compares it with a tolerance (`near_correct`). Without a box it asks for equal
-weights, so the answer is for every input. The size of the image does not matter, only the number of weights: about
-4 microseconds each. The theorem holds in every ordered commutative ring that has the integers and a half, such as the
-real numbers.
+weights and rounds them. The outputs then differ a little, and the layers after can make more of it. The rules in
+`Reach.lean` carry two facts from operator to operator, for a tensor and its counterpart in the other model: the range
+of its elements, if known, and the greatest difference. What each rule gives holds for **every input in the range**:
 
-`certify` tries this before Z3 and reports `proved-linear`. Not proved is the Python that reads a layer from the model
-(`_layer`): which weights belong to a channel, that both layers read the same inputs, and `scale / sqrt(var + eps)`,
-which is computed as a 64-bit float and taken from there. The bound is about real numbers, like the rest of `certify`:
-the rounding of the runtime comes on top.
+| Rule | Operators |
+|---|---|
+| `layer_holds`: `sum_k w_k * x_k + b`, then `y * s + t` for each channel, with other constants in the other model | Conv, MatMul, Gemm, BatchNormalization, `Add`, `Sub`, `Mul` with constants |
+| `floorAt_holds`, `ceilAt_holds` | Relu, Clip |
+| `add_holds`, `negate_holds` | Add, Sub, Sum, Neg |
+| `max_holds`, `mean_holds` | MaxPool, AveragePool, their global forms, ReduceMax, ReduceMean |
+| `join_holds`: each element comes from one of the inputs | Concat, Where, padding; and one input alone: Reshape, Transpose, Slice, Gather, ... |
 
-Layers can be stacked: the input of a layer may itself be one that was folded, if it is the same for every input with
-no tolerance, as after `MatMul` and `Add` became a `Gemm`. A range is known for the inputs of the model only, so in the
-middle of a model a fusion whose weights were rounded is not proved this way.
+`certify` tries this before Z3. When the difference of an output is at most `atol` (`within_holds`), the verdict is
+`proved-bound`. When it is more, nothing is decided, and the detail names the bound if no other step proves the output.
+The size of the image does not matter, only the number of weights: about 6 microseconds each. The numbers are exact, or
+rounded to the safe side after 160 binary places. The theorems hold in every ordered commutative ring that has the
+integers and a half, such as the real numbers; the one about means also needs that dividing by a whole number keeps the
+order.
+
+**The bound grows with the depth.** A layer makes a difference greater by up to the sum of its weights' magnitudes. With
+random weights and `x` in `[-1, 1]`, one, two, three and four blocks of Conv, BatchNormalization and Relu (8 channels)
+give 3e-7, 1.5e-5, 4e-4 and 1e-2. So a fusion that rounds is proved to `1e-5` in the first two layers or so. One that
+rounds nothing, as `MatMul` and `Add` into `Gemm`, is proved at any depth and needs no range.
+
+Not proved is the Python that picks the rule for an operator (`_layer`, `_steps`): which weights belong to a channel,
+which elements a window reads, and `scale / sqrt(var + eps)`, which is computed as a 64-bit float and taken from there.
+`tests/test_certify.py` runs random networks with every operator above and compares. The bound is about real numbers,
+like the rest of `certify`: the rounding of the runtime comes on top. `atol="certified"` adds that, and uses this bound.
 
 ## Loops
 
@@ -125,7 +138,7 @@ elements.
   attributes of the operators in a chain (`ported_view_lattice.cpp`).
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
 - That every edit onnxsim makes keeps the computation: `certify` looks at the result, for each model. What is neither
-  structural nor a layer with folded constants goes to its other steps (Z3, zonotopes), which are not machine-checked.
+  structural nor within the bound above goes to its other steps (Z3, zonotopes), which are not machine-checked.
   Nor is the step of `proved-congruence`: from inputs of an operator that are close to outputs that are.
 - The rest of `quant_int_verify`: which input reaches an accumulator; the model of saturating AVX2 kernels; and that the
   runtime sums and rescales the way described here at all. `tests/test_quant_int_verify.py` compares that with

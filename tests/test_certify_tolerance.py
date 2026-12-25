@@ -228,7 +228,7 @@ def test_congruence_is_not_used_to_build_the_real_bound():
     assert real_bound(C.PROVED_STRUCTURAL, atol=1e-5, rtol=1e-4) == 0.0
     assert real_bound(C.PROVED_SMT) == 0.0  # direct comparison of the output pair
     assert real_bound(C.PROVED_REDUCED) == 0.0
-    assert real_bound(C.PROVED_LINEAR) == 0.0
+    assert real_bound(C.PROVED_BOUND, bounds={"y": 0.0}) == 0.0
     zonotope_only = real_bound(C.PROVED_CONGRUENCE)
     assert 0.0 < zonotope_only < np.inf  # the zonotope bound, not the proof's tolerance
     assert (

@@ -276,10 +276,10 @@ and both sessions run the same kernel, an observed difference of exactly 0), inp
 
 | case | default (real, 1e-5) | certified | X | observed executed difference |
 |---|---|---|---|---|
-| Conv+BN+Relu 6x6 | proved-congruence | proved-fp32 | 1.7e-4 | 3.8e-6 |
-| Conv+BN+Relu 8x8 | proved-congruence | proved-fp32 | 1.3e-4 | 3.8e-6 |
-| MatMul/Add/Relu/MatMul/Add 16-8-4 | proved-linear | proved-fp32 | 3.5e-4 | 0 |
-| MatMul/Add 128-64-4 | proved-linear | proved-fp32 | 1.2e-1 | 0 |
+| Conv+BN+Relu 6x6 | proved-bound | proved-fp32 | 1.7e-4 | 3.8e-6 |
+| Conv+BN+Relu 8x8 | proved-bound | proved-fp32 | 1.3e-4 | 3.8e-6 |
+| MatMul/Add/Relu/MatMul/Add 16-8-4 | proved-bound | proved-fp32 | 3.5e-4 | 0 |
+| MatMul/Add 128-64-4 | proved-bound | proved-fp32 | 1.2e-1 | 0 |
 | 2 x Conv+BN+Relu 8x8 | skipped | skipped (X 3.5e-3 .. 9.6e-3 over 5 weight draws) | n/a | 1.5e-5 |
 | 2 x Conv+BN+Relu 16x16 | skipped | skipped | n/a | 1.3e-5 |
 

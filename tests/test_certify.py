@@ -7,6 +7,7 @@ bias, an RGB<->BGR channel swap) are refuted with a counterexample that is then
 replayed on the reference evaluator to confirm it is a genuine difference.
 """
 
+import re
 import time
 
 import numpy as np
@@ -128,8 +129,8 @@ _BOX = {"x": (-1.0, 1.0)}
 
 @pytest.fixture
 def solver_only(monkeypatch):
-    """Without the proved comparison of layers, which would settle these models first."""
-    monkeypatch.setattr(C._Prover, "_same_layer", lambda self, a, b: False)
+    """Without the proved bound on the difference, which would settle these models first."""
+    monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
 
 
 def test_proves_real_simplify_conv_bn_relu():
@@ -138,9 +139,7 @@ def test_proves_real_simplify_conv_bn_relu():
     assert "BatchNormalization" not in {n.op_type for n in sim.graph.node}
     report = C.certify(model, sim, input_ranges=_BOX)
     assert report.ok, str(report)
-    # Relu is peeled by congruence, and Conv/BN is one layer with folded constants.
-    assert report.outputs["y"] == C.PROVED_CONGRUENCE
-    assert any(w.status == C.PROVED_LINEAR for w in report.windows)
+    assert report.outputs["y"] == C.PROVED_BOUND
 
 
 def test_proves_real_simplify_matmul_add_to_gemm():
@@ -490,6 +489,7 @@ def test_shrink_refuses_a_non_spatially_local_op():
     _skipped_with_reason(a, b, "Flatten")
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_shrink_refuses_a_positional_constant():
     rng = np.random.default_rng(16)
     conv = dict(W=_f32(rng, 4, 3, 3, 3), B=_f32(rng, 4))
@@ -567,6 +567,7 @@ def test_moved_activation_elements_need_no_solver_query(monkeypatch):
     assert report.outputs == {"y": C.PROVED_SMT}
 
 
+@pytest.mark.usefixtures("solver_only")
 def test_total_budget_holds_inside_one_window():
     # Every element needs its own query; all of them take far longer than this.
     n = 40_000
@@ -672,22 +673,22 @@ def test_folded_constants_are_proved_for_every_input():
     s = np.array([2, 0.5], np.float32)
     c = dict(W=w, WT=w.T, b=b, s=s, Ws=w * s, bs=b * s, n=-w, nb=-b, W2=w / 2)
     c["wrong"] = w * s[::-1]
-    linear = C.PROVED_LINEAR
+    bound = C.PROVED_BOUND
     add = "m = MatMul(x, W) y = Add(m, b)"
-    assert _layers(add, "y = Gemm(x, W, b)", c) == linear
-    assert _layers(add, "y = Gemm<transB=1>(x, WT, b)", c) == linear
-    assert _layers(add, "y = Gemm<alpha=2.0>(x, W2, b)", c) == linear
+    assert _layers(add, "y = Gemm(x, W, b)", c) == bound
+    assert _layers(add, "y = Gemm<transB=1>(x, WT, b)", c) == bound
+    assert _layers(add, "y = Gemm<alpha=2.0>(x, W2, b)", c) == bound
     # Neg of a constant is not a constant here.
-    assert _layers(add, "m = MatMul(x, W) t = Neg(b) y = Sub(m, t)", c) != linear
+    assert _layers(add, "m = MatMul(x, W) t = Neg(b) y = Sub(m, t)", c) != bound
     mul = "m = Gemm(x, W, b) y = Mul(s, m)"
-    assert _layers(mul, "y = Gemm(x, Ws, bs)", c) == linear
-    assert _layers(mul, "y = Gemm(x, wrong, bs)", c) != linear
-    assert _layers(mul, "y = Gemm(x, Ws, b)", c) != linear
-    assert _layers("m = Gemm(x, W, b) y = Neg(m)", "y = Gemm(x, n, nb)", c) == linear
+    assert _layers(mul, "y = Gemm(x, Ws, bs)", c) == bound
+    assert _layers(mul, "y = Gemm(x, wrong, bs)", c) != bound
+    assert _layers(mul, "y = Gemm(x, Ws, b)", c) != bound
+    assert _layers("m = Gemm(x, W, b) y = Neg(m)", "y = Gemm(x, n, nb)", c) == bound
     # The order of the operators after the layer.
     then = "m = MatMul(x, W) k = Mul(m, s) y = Add(k, b)"
-    assert _layers(then, "y = Gemm(x, Ws, b)", c) == linear
-    assert _layers(then, "y = Gemm(x, Ws, bs)", c) != linear
+    assert _layers(then, "y = Gemm(x, Ws, b)", c) == bound
+    assert _layers(then, "y = Gemm(x, Ws, bs)", c) != bound
 
 
 def test_rounded_constants_need_a_range():
@@ -695,9 +696,9 @@ def test_rounded_constants_need_a_range():
     w, s = _f32(rng, 3, 4), _f32(rng, 4)
     c = dict(W=w, s=s, Ws=w * s)
     pair = ("m = MatMul(x, W) y = Mul(m, s)", "y = MatMul(x, Ws)", c)
-    assert _layers(*pair, ranges=_BOX) == C.PROVED_LINEAR
-    assert _layers(*pair) != C.PROVED_LINEAR
-    assert _layers(*pair, ranges=_BOX, atol=1e-9) != C.PROVED_LINEAR
+    assert _layers(*pair, ranges=_BOX) == C.PROVED_BOUND
+    assert _layers(*pair) != C.PROVED_BOUND
+    assert _layers(*pair, ranges=_BOX, atol=1e-9) != C.PROVED_BOUND
 
 
 def test_constants_that_are_not_per_channel_are_no_layer():
@@ -708,14 +709,14 @@ def test_constants_that_are_not_per_channel_are_no_layer():
         _layers(
             "m = MatMul(x, W) y = Mul(m, row)", "y = MatMul(x, W)", c, shape="[2,2]"
         )
-        != C.PROVED_LINEAR
+        != C.PROVED_BOUND
     )
     k = dict(K=np.ones((2, 2, 1, 1), np.float32), s=np.array([1, 2], np.float32))
     k["Ks"] = k["K"] * k["s"].reshape(2, 1, 1, 1)
     # Along the last axis of a Conv, which is not its channels.
     assert (
         _layers("m = Conv(x, K) y = Mul(m, s)", "y = Conv(x, Ks)", k, shape="[1,2,2,2]")
-        != C.PROVED_LINEAR
+        != C.PROVED_BOUND
     )
 
 
@@ -733,7 +734,7 @@ def test_the_padding_of_a_conv_counts_as_an_input():
             *(p.format(pad) for p in pair), c, ranges=ones, shape="[1,1,4,4]"
         )
 
-    assert status(0) == C.PROVED_LINEAR
+    assert status(0) == C.PROVED_BOUND
     assert not status(1).startswith("proved")
 
 
@@ -744,9 +745,154 @@ def test_stacked_layers_that_are_equal_need_no_solver(monkeypatch):
                 k = MatMul(r, V) y = Add(k, c)"""
     after = "n = Gemm(x, W, b) r = {}(n) y = Gemm(r, V, c)"
     monkeypatch.setattr(C._Prover, "_smt", lambda self, a, b, mk: mk(C.SKIPPED))
-    assert _layers(before, after.format("Relu"), c) == C.PROVED_LINEAR
-    assert _layers(before, after.format("Sigmoid"), c) != C.PROVED_LINEAR
-    # Within the tolerance is not equal: a later layer could make more of it.
+    assert _layers(before, after.format("Relu"), c) == C.PROVED_BOUND
+    assert _layers(before, after.format("Sigmoid"), c) != C.PROVED_BOUND
+    # A small difference is made greater by the layers after it, and that counts.
     c["b2"] = c["b"] + np.float32(2**-20)
     close = after.format("Relu").replace("x, W, b", "x, W, b2")
-    assert _layers(before, close, c) != C.PROVED_LINEAR
+    assert _layers(before, close, c) == C.PROVED_BOUND
+    assert _layers(before, close, c, atol=1e-6) != C.PROVED_BOUND
+
+
+# Operators between two layers; the shape after them is [2,4,6,6] or [2,4,3,3].
+_BETWEEN = [
+    "o = Relu(i)",
+    "o = Clip(i, lo, hi)",
+    "o = Clip(i, , hi)",
+    "o = Neg(i)",
+    "t = Relu(i) o = Add(t, i)",
+    "t = Relu(i) o = Sub(i, t)",
+    "t = Neg(i) u = Relu(i) o = Sum(i, t, u)",
+    "o = Mul(i, grid)",
+    "o = Sub(grid, i)",
+    "o = BatchNormalization(i, s, b, m, v)",
+    "o = MaxPool<kernel_shape=[3,3], pads=[1,1,1,1]>(i)",
+    "o = MaxPool<kernel_shape=[2,2], strides=[2,2]>(i)",
+    "o = AveragePool<kernel_shape=[3,3], pads=[1,1,1,1]>(i)",
+    "o = AveragePool<kernel_shape=[3,3], pads=[1,1,1,1], count_include_pad=1>(i)",
+    "o = AveragePool<kernel_shape=[2,2], strides=[2,2]>(i)",
+    "t = GlobalAveragePool(i) o = Add(i, t)",
+    "t = GlobalMaxPool(i) o = Sub(i, t)",
+    "t = ReduceMean<axes=[2,3]>(i) o = Add(i, t)",
+    "t = ReduceMax<axes=[1]>(i) o = Add(i, t)",
+    "t = Transpose<perm=[0,1,3,2]>(i) o = Add(i, t)",
+    "t = Relu(i) u = Concat<axis=1>(i, t) o = Gather<axis=1>(u, pick)",
+    "t = Concat<axis=2>(i, pair) o = Slice(t, two, eight, two)",
+    "t, o = Split<axis=0>(twice)",
+    "t = Flatten(i) o = Reshape(t, whole)",
+    "t = Neg(i) o = Where(mask, i, t)",
+]
+
+
+def _random_network(rng, names):
+    """One network twice, the constants of the second a little different."""
+    first, second, body, last = {}, {}, [], "x"
+
+    def number(name, value):
+        first[name] = np.asarray(value, np.float32)
+        noise = rng.uniform(-1, 1, first[name].shape).astype(np.float32)
+        second[name] = (first[name] * (1 + 1e-3 * noise)).astype(np.float32)
+
+    size, channels = 6, 3
+    for n, between in enumerate(names):
+        number(f"W{n}", rng.normal(size=(4, channels, 3, 3)) * 0.4)
+        number(f"B{n}", rng.normal(size=4) * 0.3)
+        body.append(f"c{n} = Conv<pads=[1,1,1,1]>({last}, W{n}, B{n})")
+        common = dict(
+            lo=np.float32(-0.4),
+            hi=np.float32(0.5),
+            pick=np.array([6, 1, 4, 3]),
+            two=np.array([2]),
+            eight=np.array([2 + size]),
+            whole=np.array([2, 4, size, size]),
+            mask=rng.random((4, 1, size)) < 0.5,
+        )
+        common["grid"] = rng.normal(size=(4, size, size)).astype(np.float32)
+        common["pair"] = rng.normal(size=(2, 4, size, size)).astype(np.float32)
+        if "twice" in between:
+            between = f"twice = Concat<axis=0>(i, i) {between}"
+        for name, value in common.items():
+            first[f"{name}{n}"] = second[f"{name}{n}"] = np.asarray(value)
+        if "Batch" in between:
+            for name in "sbm":
+                number(f"{name}{n}", rng.normal(size=4) * 0.5)
+            number(f"v{n}", rng.uniform(0.5, 2, 4))
+        words = {"i": f"c{n}", "o": f"o{n}"}
+        words.update({k: f"{k}{n}" for k in (*common, *"sbmvtu", "twice")})
+        text = re.sub(
+            r"(?<![\w<])(\w+)(?=[,)]| =)",
+            lambda m: words.get(m.group(1), m.group(1)),
+            between,
+        )
+        body.append(text)
+        last, channels = f"o{n}", 4
+        size //= 2 if "strides" in between else 1
+    head = f"g (float[2,3,6,6] x) => (float {last})"
+    text = f"{head} {{ {' '.join(body)} }}"
+    return [
+        _model(text, {k: v for k, v in c.items() if re.search(rf"\b{k}\b", text)}, 13)
+        for c in (first, second)
+    ]
+
+
+@pytest.mark.parametrize("n", range(len(_BETWEEN)))
+def test_the_proved_bound_holds_in_executions(n, monkeypatch):
+    rng = np.random.default_rng(n)
+    strided = [k for k, text in enumerate(_BETWEEN) if "strides" in text]
+    others = [k for k in range(len(_BETWEEN)) if k not in strided]
+    second = _BETWEEN[others[int(rng.integers(len(others)))]]
+    a, b = _random_network(rng, [_BETWEEN[n], second])
+    facts = []
+    real = C._Prover.fact
+
+    def fact(self, i, j):
+        facts.append(real(self, i, j))
+        return facts[-1]
+
+    monkeypatch.setattr(C._Prover, "fact", fact)
+    C.certify(a, b, input_ranges={"x": (-0.5, 1.0)}, atol=1e6)
+    assert facts[0] is not None and facts[0].box is not None
+    lo, hi = facts[0].box
+    run = [ReferenceEvaluator(m) for m in (a, b)]
+    greatest = 0.0
+    for k in range(12):
+        x = rng.uniform(-0.5, 1.0, (2, 3, 6, 6))
+        if k % 2:
+            x = np.where(x > 0.25, 1.0, -0.5)
+        y, z = (r.run(None, {"x": x.astype(np.float32)})[0] for r in run)
+        assert y.min() >= lo - 1e-4 and y.max() <= hi + 1e-4
+        greatest = max(greatest, float(np.abs(y.astype(np.float64) - z).max()))
+    assert 0 < greatest <= facts[0].difference + 1e-5
+    # Not a bound that says nothing.
+    assert facts[0].difference < 1
+
+
+def test_operators_that_differ_have_no_bound():
+    def bound(first, second, **consts):
+        k = dict(W=np.ones((1, 1, 1, 1), np.float32), **consts)
+        k["V"] = k["W"] + np.float32(2**-10)
+        a, b = (f"c = Conv(x, {w}) {t}" for w, t in (("W", first), ("V", second)))
+        return _layers(a, b, k, ranges=_BOX, atol=1.0, shape="[1,1,4,4]")
+
+    assert bound("y = Relu(c)", "y = Relu(c)") == C.PROVED_BOUND
+    hard = "y = Clip(c, lo, {})".format
+    limits = dict(lo=np.float32(-1), hi=np.float32(1), more=np.float32(2))
+    assert bound(hard("hi"), hard("hi"), **limits) == C.PROVED_BOUND
+    assert bound(hard("hi"), hard("more"), **limits) != C.PROVED_BOUND
+    pool = "y = MaxPool<kernel_shape=[{0},{0}], strides=[2,2]>(c)".format
+    assert bound(pool(2), pool(2)) == C.PROVED_BOUND
+    assert bound(pool(2), pool(1)) != C.PROVED_BOUND
+    move = "y = Transpose<perm=[0,1,{}]>(c)".format
+    assert bound(move("3,2"), move("3,2")) == C.PROVED_BOUND
+    assert bound(move("3,2"), move("2,3")) != C.PROVED_BOUND
+    # Nothing is known of how much an operator without a rule makes of a difference.
+    assert bound("y = Exp(c)", "y = Exp(c)") != C.PROVED_BOUND
+
+
+def test_a_batch_of_any_size():
+    rng = np.random.default_rng(6)
+    c = dict(W=_f32(rng, 3, 4), s=_f32(rng, 4), V=_f32(rng, 4, 3))
+    c["Ws"] = c["W"] * c["s"]
+    before = "m = MatMul(x, W) n = Mul(m, s) r = Relu(n) y = MatMul(r, V)"
+    after = "n = MatMul(x, Ws) r = Relu(n) y = MatMul(r, V)"
+    assert _layers(before, after, c, ranges=_BOX, shape="[N,3]") == C.PROVED_BOUND
