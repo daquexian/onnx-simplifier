@@ -53,6 +53,10 @@ json`` + ``model-NNNNN-of-MMMMM.safetensors``), reading only the bytes for
 tensors this graph actually declares, not the whole checkpoint into memory
 at once.
 
+A FITQ-quantized checkpoint directory (``fitq_manifest.json`` next to
+``config.json``) is accepted too: see :mod:`onnxsim.fitq`. Its weights are
+decoded to FLOAT32 as they are read.
+
 Scope note on shapes, same as :mod:`onnxsim.gguf_reconstruct`:
 ``batch_size``/``seq_len`` are concrete, caller-chosen static dimensions,
 not dynamic axes, and there is no KV-cache-aware incremental-decode graph
@@ -104,7 +108,7 @@ from __future__ import annotations
 import json
 import os
 import struct
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import onnx
@@ -121,6 +125,9 @@ _SAFETENSORS_DTYPE_TO_ONNX: Dict[str, Tuple[int, np.dtype]] = {
     "I32": (onnx.TensorProto.INT32, np.dtype("<i4")),
     "I16": (onnx.TensorProto.INT16, np.dtype("<i2")),
     "I8": (onnx.TensorProto.INT8, np.dtype("i1")),
+    "U64": (onnx.TensorProto.UINT64, np.dtype("<u8")),
+    "U32": (onnx.TensorProto.UINT32, np.dtype("<u4")),
+    "U16": (onnx.TensorProto.UINT16, np.dtype("<u2")),
     "U8": (onnx.TensorProto.UINT8, np.dtype("u1")),
     "BOOL": (onnx.TensorProto.BOOL, np.dtype("?")),
     # BF16 has no native numpy dtype, and (confirmed real, see this
@@ -134,16 +141,25 @@ _SUPPORTED_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen3"})
 
 
 class _SafetensorsEntry:
-    __slots__ = ("file_path", "dtype", "shape", "start", "end")
+    __slots__ = ("file_path", "dtype", "shape", "start", "end", "decode")
 
     def __init__(
-        self, file_path: str, dtype: str, shape: List[int], start: int, end: int
+        self,
+        file_path: str,
+        dtype: str,
+        shape: List[int],
+        start: int,
+        end: int,
+        decode: Optional[Callable[[], np.ndarray]] = None,
     ):
         self.file_path = file_path
         self.dtype = dtype
         self.shape = shape
         self.start = start
         self.end = end
+        # Set for a FITQ checkpoint's weights: produces the value instead of
+        # reading [start, end) as plain `dtype` data.
+        self.decode = decode
 
 
 def _read_safetensors_header(path: str) -> Dict[str, dict]:
@@ -164,7 +180,16 @@ def _index_safetensors_checkpoint(hf_dir: str) -> Dict[str, _SafetensorsEntry]:
     Data offsets in a safetensors header are relative to the *end of the
     header itself* within that file, so each entry's ``start``/``end`` here
     are already adjusted to be absolute file offsets.
+
+    A FITQ-quantized checkpoint (:mod:`onnxsim.fitq`) is indexed by its
+    weights' original names, with entries that decode when read.
     """
+    # Imported here because onnxsim.fitq builds on this module.
+    from onnxsim.fitq import _FitqCheckpoint, is_fitq_checkpoint
+
+    if is_fitq_checkpoint(hf_dir):
+        return _FitqCheckpoint(hf_dir).entries()
+
     index_path = os.path.join(hf_dir, "model.safetensors.index.json")
     if os.path.exists(index_path):
         with open(index_path) as f:
@@ -212,6 +237,10 @@ def _read_tensor(entry: _SafetensorsEntry, name: str) -> onnx.TensorProto:
     ``declare()`` casts via a normal graph node that real hardware
     compiles fine).
     """
+    if entry.decode is not None and (
+        entry.dtype == "BF16" or entry.dtype in _SAFETENSORS_DTYPE_TO_ONNX
+    ):
+        return onnx.numpy_helper.from_array(entry.decode(), name=name)
     with open(entry.file_path, "rb") as f:
         f.seek(entry.start)
         raw = f.read(entry.end - entry.start)
@@ -223,7 +252,7 @@ def _read_tensor(entry: _SafetensorsEntry, name: str) -> onnx.TensorProto:
         raise UnsupportedArchitectureError(
             f"tensor {name!r} has safetensors dtype {entry.dtype!r}, which "
             "this reconstructor cannot decode (supported: F64/F32/F16/BF16/"
-            "I64/I32/I16/I8/U8/BOOL)"
+            "I64/I32/I16/I8/U64/U32/U16/U8/BOOL)"
         )
     onnx_dtype, np_dtype = _SAFETENSORS_DTYPE_TO_ONNX[entry.dtype]
     arr = np.frombuffer(raw, dtype=np_dtype).reshape(entry.shape)
@@ -279,12 +308,22 @@ def _run_reconstruct_pass(
     pass_name: str,
     config: dict,
     entries: Dict[str, _SafetensorsEntry],
+    rewrite: Optional[Callable[[onnx.ModelProto, List[str]], List[str]]] = None,
     **options: Any,
 ) -> onnx.ModelProto:
     """Run one of the C++ reconstruct passes (onnxsim/ported_reconstruct.cpp)
     on the manifest of `entries`, then hydrate the weights the built graph
     declared (the pass's ``info["weights"]``) from the checkpoint -- reading
-    only those tensors' bytes, as the original pure-Python builders did."""
+    only those tensors' bytes, as the original pure-Python builders did.
+
+    `rewrite` may first change the graph, given the declared weights' names; it
+    returns those that still need hydrating."""
+    head = entries.get("lm_head.weight")
+    if head is not None and head.decode is not None:
+        # FITQ quantizes the output head separately from the embedding even
+        # when the source model ties them (and leaves config.json's
+        # tie_word_embeddings set), so use the head it stored.
+        config = {**config, "tie_word_embeddings": False}
     try:
         result = run_pass(
             pass_name, _weights_manifest(entries), config=json.dumps(config), **options
@@ -296,8 +335,11 @@ def _run_reconstruct_pass(
         raise UnsupportedArchitectureError(str(e)) from None
     model = result.model
     assert model is not None
+    weights = list(result.info["weights"])
+    if rewrite is not None:
+        weights = rewrite(model, weights)
     by_name = {t.name: t for t in model.graph.initializer}
-    for name in result.info["weights"]:
+    for name in weights:
         by_name[name].CopyFrom(_read_tensor(entries[name], name))
     return model
 
@@ -317,7 +359,10 @@ def _reconstruct_llama_family_hf(
 
 
 def reconstruct_hf_graph(
-    hf_dir: str, batch_size: int = 1, seq_len: int = 8
+    hf_dir: str,
+    batch_size: int = 1,
+    seq_len: int = 8,
+    fitq_mode: str = "float",
 ) -> onnx.ModelProto:
     """Build a runnable ONNX graph -- structure *and* weights -- directly
     from a HuggingFace checkpoint directory, for a recognized architecture
@@ -326,18 +371,29 @@ def reconstruct_hf_graph(
 
     :param hf_dir: path to the checkpoint directory (containing
             ``config.json`` and either ``model.safetensors`` or
-            ``model.safetensors.index.json`` + shards)
+            ``model.safetensors.index.json`` + shards); a FITQ 2.0
+            checkpoint directory works as well
     :param batch_size: static batch dimension baked into the returned
             graph's input/output shapes (not a dynamic axis -- see this
             module's docstring's scope note)
     :param seq_len: static sequence-length dimension, likewise baked in
+    :param fitq_mode: how to express a FITQ checkpoint's quantized weights.
+            ``"float"`` decodes them to float32. The other two keep them packed
+            in the model, using the ``ai.onnxsim.fitq`` operators of
+            :mod:`onnxsim.fitq_ops`: ``"a8"`` also quantizes activations to
+            INT8 the way FITQ specifies, and ``"a16"`` leaves them in floating
+            point
     :returns: the constructed, hydrated model (inputs ``input_ids``/
             ``position_ids``, both ``int64[batch_size, seq_len]``; output
             ``logits``, ``float32[batch_size, seq_len, vocab_size]``)
     :raises UnsupportedArchitectureError: if ``model_type`` is not one this
             builder has a template for, a required tensor is missing, or
             the checkpoint is MoE
+    :raises ValueError: if `fitq_mode` is unknown, or keeps weights packed when
+            the checkpoint is not a FITQ one
     """
+    if fitq_mode not in ("float", "a8", "a16"):
+        raise ValueError(f"fitq_mode must be 'float', 'a8' or 'a16', not {fitq_mode!r}")
     config = read_hf_config(hf_dir)
     model_type = config.get("model_type")
     if model_type not in _SUPPORTED_MODEL_TYPES:
@@ -345,11 +401,29 @@ def reconstruct_hf_graph(
             f"model_type={model_type!r} has no graph template here -- "
             f"supported: {sorted(_SUPPORTED_MODEL_TYPES)}"
         )
-    entries = _index_safetensors_checkpoint(hf_dir)
+    rewrite: Optional[Callable[[onnx.ModelProto, List[str]], List[str]]] = None
+    if fitq_mode == "float":
+        entries = _index_safetensors_checkpoint(hf_dir)
+    else:
+        from onnxsim.fitq import _FitqCheckpoint, is_fitq_checkpoint
+        from onnxsim.fitq_ops import use_fitq_ops
+
+        if not is_fitq_checkpoint(hf_dir):
+            raise ValueError(
+                f"fitq_mode={fitq_mode!r} needs a FITQ checkpoint, and {hf_dir!r} "
+                "is not one"
+            )
+        checkpoint = _FitqCheckpoint(hf_dir)
+        entries = checkpoint.entries()
+
+        def rewrite(model: onnx.ModelProto, weights: List[str]) -> List[str]:
+            return use_fitq_ops(model, checkpoint, weights, fitq_mode == "a8")
+
     return _run_reconstruct_pass(
         "reconstruct_hf_llama_family",
         config,
         entries,
+        rewrite,
         batch_size=batch_size,
         seq_len=seq_len,
     )

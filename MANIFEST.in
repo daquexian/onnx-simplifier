@@ -10,6 +10,8 @@ recursive-include third_party/onnx *
 # Vendored DLPack header. onnxsim.h / dlpack_bridge.h include <dlpack/dlpack.h>,
 # so the wheel build compiles onnxsim.cpp against it; it must ship in the sdist.
 recursive-include third_party/dlpack *.h
+# ONNX Runtime's C API header, for onnxsim/fitq_ort_kernels.cpp.
+recursive-include third_party/onnxruntime_c_api *
 # BLAKE3, a git submodule like onnx/onnx-optimizer above (portable-only
 # build). tensor_pool_hash.cpp includes <blake3/c/blake3.h> and
 # CMakeLists.txt compiles third_party/blake3/c/*.c directly into the

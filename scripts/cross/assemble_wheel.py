@@ -97,6 +97,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo-root", required=True, type=Path)
     ap.add_argument("--pyd", required=True, type=Path)
+    ap.add_argument(
+        "--fitq-dll",
+        required=True,
+        type=Path,
+        help="libonnxsim_fitq_ort.dll, loaded by onnxsim.register_fitq_kernels",
+    )
     ap.add_argument("--pyver", required=True, help="e.g. 3.12")
     ap.add_argument("--abi3", default="0")
     ap.add_argument("--outdir", required=True, type=Path)
@@ -129,6 +135,7 @@ def main() -> int:
 
     # the cross-compiled extension (Windows loads it as <name>.pyd)
     shutil.copy2(args.pyd, pkg_dir / "onnxsim_cpp2py_export.pyd")
+    shutil.copy2(args.fitq_dll, pkg_dir / "libonnxsim_fitq_ort.dll")
 
     (dist_info / "METADATA").write_text(METADATA.format(version=version))
     (dist_info / "WHEEL").write_text(WHEEL.format(tag=tag))

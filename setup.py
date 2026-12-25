@@ -62,6 +62,13 @@ VERSION_FILE = os.path.join(TOP_DIR, 'VERSION')
 ONNXSIM_WASM_SIDE_MODULE_RELINK = bool(
     os.getenv('ONNXSIM_WASM_SIDE_MODULE_RELINK') == '1')
 
+# The ONNX Runtime plugin with native FITQ kernels (onnxsim/fitq_ort_kernels.cpp),
+# shipped in the package. There is no onnxruntime package to load it under Pyodide.
+FITQ_ORT_KERNELS = None
+if not (sysconfig.get_platform().startswith('emscripten') or os.environ.get('PYODIDE')):
+    FITQ_ORT_KERNELS = 'libonnxsim_fitq_ort' + {
+        'win32': '.dll', 'darwin': '.dylib'}.get(sys.platform, '.so')
+
 try:
     version = subprocess.check_output(['git', 'describe', '--tags', '--abbrev=0'],
                                       cwd=TOP_DIR).decode('ascii').strip()
@@ -204,6 +211,8 @@ class cmake_build(setuptools.Command):
                     'ON' if ONNX_OPT_USE_SYSTEM_PROTOBUF else 'OFF'),
                 '-DONNXSIM_NON_CORE_FEATURES={}'.format(
                     'ON' if ONNXSIM_NON_CORE_FEATURES else 'OFF'),
+                '-DONNXSIM_FITQ_ORT_KERNELS={}'.format(
+                    'ON' if FITQ_ORT_KERNELS else 'OFF'),
             ]
             if IS_FREE_THREADED:
                 cmake_args.append('-DPython3_FIND_ABI=ANY;ANY;ANY;ANY')
@@ -299,6 +308,8 @@ class cmake_build(setuptools.Command):
             subprocess.check_call(cmake_args)
 
             build_args = [CMAKE, '--build', os.curdir, '--target', 'onnxsim_cpp2py_export']
+            if FITQ_ORT_KERNELS:
+                build_args.append('onnxsim_fitq_ort')
             print(f"Run command {build_args}")
             subprocess.check_call(build_args)
 
@@ -459,6 +470,12 @@ class build_ext(setuptools.command.build_ext.build_ext):
             dst = os.path.join(dst_dir, filename)
             os.makedirs(dst_dir, exist_ok=True)
             self.copy_file(src, dst)
+            if FITQ_ORT_KERNELS:
+                plugin = os.path.join(lib_path, FITQ_ORT_KERNELS)
+                self.copy_file(plugin, dst_dir)
+                if self.inplace or getattr(self, 'editable_mode', False):
+                    # setuptools copies only its own extensions back.
+                    self.copy_file(plugin, SRC_DIR)
 
 
 cmdclass = {

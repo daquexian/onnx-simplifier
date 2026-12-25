@@ -86,6 +86,8 @@ from onnxsim.export_torch import (
     export_torch_model,
 )
 from onnxsim.finetune import apply_pruning_finetune
+from onnxsim.fitq import FitqFormatError, load_fitq_weights
+from onnxsim.fitq_ops import register_fitq_kernels
 from onnxsim.flexround import apply_flexround
 from onnxsim.foem import apply_foem
 from onnxsim.fp6_llm import apply_fp6_llm_quantization, quantize_dequantize_fp6
@@ -839,6 +841,9 @@ __all__ = [
     "read_gguf_metadata",
     "reconstruct_gguf_graph",
     "reconstruct_hf_graph",
+    "load_fitq_weights",
+    "FitqFormatError",
+    "register_fitq_kernels",
     "reconstruct_qwen3_5_vlm",
     "reconstruct_qwen3_5_language_model",
     "reconstruct_qwen3_5_vision_encoder",

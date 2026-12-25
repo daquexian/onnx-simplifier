@@ -318,6 +318,7 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja -Wno-dev -Wdeprecated \
   -DONNX_INSTALL=OFF \
   -DONNXSIM_PYTHON=ON \
   -DONNXSIM_BUILTIN_ORT=OFF \
+  -DONNXSIM_FITQ_ORT_KERNELS=ON \
   -DONNX_USE_LITE_PROTO=ON \
   -DONNX_USE_PROTOBUF_SHARED_LIBS=OFF \
   -DONNX_CUSTOM_PROTOC_EXECUTABLE="${HOST_PROTOC}" \
@@ -325,7 +326,7 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja -Wno-dev -Wdeprecated \
   -Dnanobind_DIR="${NANOBIND_CMAKE_DIR}" \
   "${python_args[@]}"
 
-cmake --build "${BUILD_DIR}" --target onnxsim_cpp2py_export -j "${JOBS}"
+cmake --build "${BUILD_DIR}" --target onnxsim_cpp2py_export onnxsim_fitq_ort -j "${JOBS}"
 
 # Locate the built extension. abi3 modules are named .pyd, but for a
 # version-specific (non-abi3) cross build nanobind derives the suffix from the
@@ -335,6 +336,11 @@ cmake --build "${BUILD_DIR}" --target onnxsim_cpp2py_export -j "${JOBS}"
 PYD="$(find "${BUILD_DIR}" \( -name 'onnxsim_cpp2py_export*.pyd' -o -name 'onnxsim_cpp2py_export*.so' \) -print -quit)"
 [[ -n "${PYD}" ]] || { echo "no extension module produced"; find "${BUILD_DIR}" -name 'onnxsim_cpp2py_export*'; exit 1; }
 echo "built: ${PYD}"
+
+# The ONNX Runtime plugin with native FITQ kernels (onnxsim/fitq_ort_kernels.cpp).
+FITQ_DLL="$(find "${BUILD_DIR}" -name 'libonnxsim_fitq_ort.dll' -print -quit)"
+[[ -n "${FITQ_DLL}" ]] || { echo "no FITQ kernel library produced"; exit 1; }
+echo "built: ${FITQ_DLL}"
 
 # Report which DLLs the module imports (expects pythonXY.dll for the target
 # version, the UCRT api-ms-win-crt-* set, and system DLLs -- no libstdc++/libgcc).
@@ -350,6 +356,7 @@ echo "== [6/6] packing wheel =="
 python3 "${REPO_ROOT}/scripts/cross/assemble_wheel.py" \
   --repo-root "${REPO_ROOT}" \
   --pyd "${PYD}" \
+  --fitq-dll "${FITQ_DLL}" \
   --pyver "${PYVER}" \
   --abi3 "${ABI3}" \
   --outdir "${REPO_ROOT}/wheelhouse"
