@@ -17,6 +17,21 @@ class Graph;
 // place.
 void _InferShapes(onnx::ModelProto& model);
 
+// Forget the declared dims of `g`'s node outputs (graph outputs and
+// value_info) that contradict what inference derives from the graph inputs, so
+// that the next ordinary inference fills them in afresh.
+//
+// Ordinary inference merges into an existing shape and gives up on a node when
+// the two disagree, so a stale declaration (left over from another export
+// resolution, or outdated by overwrite_input_shapes) would otherwise survive,
+// spread to every consumer and be folded into constants by a Shape node.
+// Declarations that merely add information (symbolic dim names, shapes of
+// custom or schemaless ops) are kept. Values inside nested subgraphs are left
+// as declared. Returns whether anything changed.
+bool DropContradictedShapesOnGraph(
+    onnx::Graph& g, const onnx::shape_inference::ModelLocalFunctionsMap&
+                        model_local_functions = {});
+
 // Rewrite every node of `model` whose lone output is provably a fully static
 // shape-derived value into a `Constant` node, so the ordinary constant folder
 // and optimizer can take it from there. Mutates `model` in place; a no-op

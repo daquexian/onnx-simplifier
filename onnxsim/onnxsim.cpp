@@ -609,8 +609,12 @@ static onnx::ModelProto SimplifyImpl(
         // are raw_data-heavy, and measured 98%+ of those hash calls were
         // otherwise recomputing a value already seen earlier in the same
         // run (see onnxsim issue #633).
+        const auto model_local_functions = BuildModelLocalFunctionsMap(model);
+        if (shape_inference) {
+          DropContradictedShapesOnGraph(*g, model_local_functions);
+        }
         OptAndShapeOnGraph(*g, optimize, shape_inference, fixed_point_iters,
-                           BuildModelLocalFunctionsMap(model));
+                           model_local_functions);
         onnx::ModelProto out = onnx::PrepareOutput(model);
         onnx::ExportModelProto(&out, g, /*consume_tensor_data=*/true);
         // OptimizeGraphFixed never sees model-local functions (they live
@@ -716,7 +720,8 @@ static onnx::ModelProto SimplifyImpl(
                      fixed_point_iters, &converged);
     Pipeline =
         Profiled("Pipeline", [PipelineOnGraph, &fold_ir_version,
-                              target_opset_version](onnx::ModelProto& model) {
+                              target_opset_version, shape_inference,
+                              model_local_functions](onnx::ModelProto& model) {
           std::shared_ptr<onnx::Graph> g(onnx::ImportModelProto(model));
           if (g.get() == nullptr) {
             // Same fallback as Optimizer::optimize(): if we can't parse the
@@ -737,6 +742,10 @@ static onnx::ModelProto SimplifyImpl(
                 g, *target_opset_version);
           }
           fold_ir_version = model.ir_version();
+          if (shape_inference) {
+            onnxsim::ProfiledScope stale_scope("DropContradictedShapes");
+            DropContradictedShapesOnGraph(*g, model_local_functions);
+          }
           PipelineOnGraph(*g);
           onnx::ModelProto out = onnx::PrepareOutput(model);
           onnx::ExportModelProto(&out, g, /*consume_tensor_data=*/true);
