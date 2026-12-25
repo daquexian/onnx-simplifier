@@ -2,7 +2,8 @@
 
 The decoder is checked bit for bit against the format's own published
 conformance vectors (tests/data/fitq), which cover every code and storage kind.
-Graph reconstruction is then checked on a FITQ checkpoint made here: any random
+The ai.onnxsim.fitq operators (onnxsim/fitq_ops.py) are checked against that
+decoder and a numpy version of the format's INT8 activation scheme. Graph reconstruction is then checked on a FITQ checkpoint made here: any random
 stream is a valid trellis stream, so no encoder is needed.
 """
 
@@ -14,11 +15,12 @@ import struct
 
 import numpy as np
 import onnx
+import onnx.parser
 import pytest
 from onnx.reference import ReferenceEvaluator
 
 import onnxsim
-from onnxsim import fitq
+from onnxsim import fitq, fitq_ops
 
 _VECTORS = os.path.join(os.path.dirname(__file__), "data", "fitq")
 with open(os.path.join(_VECTORS, "expected.json")) as _f:
@@ -339,3 +341,147 @@ def test_reconstruct_hf_graph(tmp_path, tied):
     (want,) = ReferenceEvaluator(reference).run(None, feeds)
     assert np.isfinite(got).all() and got.std() > 0
     np.testing.assert_array_equal(got, want)
+
+
+def _one_matmul(checkpoint, name, a8):
+    """``y = x @ W.T`` on one weight of a checkpoint, in packed form."""
+    rows, cols = checkpoint.matrix(name).shape
+    model = onnx.parser.parse_model(
+        f"""
+        <ir_version: 8, opset_import: ["" : 17]>
+        g (float[2, 3, {cols}] x) => (float[2, 3, {rows}] y)
+        <float[{rows}, {cols}] w>
+        {{
+            wt = Transpose <perm = [1, 0]> (w)
+            y = MatMul (x, wt)
+        }}
+        """
+    )
+    # The parser cannot give an initializer a name like "model.layers.0.w".
+    for names in (model.graph.node[0].input, model.graph.node[1].input):
+        for i, value in enumerate(names):
+            names[i] = name if value == "w" else value
+    del model.graph.initializer[:]
+    model.graph.initializer.add(
+        name=name, data_type=onnx.TensorProto.FLOAT, dims=[rows, cols]
+    )
+    assert fitq_ops.use_fitq_ops(model, checkpoint, [name], a8) == []
+    onnx.checker.check_model(model)
+    return model
+
+
+def _run_everywhere(model, feeds):
+    yield ReferenceEvaluator(model).run(None, feeds)
+    ort = pytest.importorskip("onnxruntime")
+    session = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    yield session.run(None, feeds)
+
+
+@pytest.mark.parametrize("code", sorted(fitq._CODES))
+def test_trellis_decode_op(code):
+    checkpoint = fitq._FitqCheckpoint(_VECTORS)
+    name = f"model.language_model.layers.0.proj_{code}.weight"
+    model = _one_matmul(checkpoint, name, a8=False)
+    matrix = checkpoint.matrix(name)
+    model.graph.output.append(
+        onnx.helper.make_tensor_value_info(
+            f"{name}.q", onnx.TensorProto.UINT8, matrix.shape
+        )
+    )
+    x = np.random.default_rng(0).standard_normal((2, 3, matrix.shape[1]))
+    x = x.astype(np.float32)
+    want = x @ onnxsim.load_fitq_weights(_VECTORS, [name])[name].T
+    for y, q in _run_everywhere(model, {"x": x}):
+        np.testing.assert_array_equal(q, fitq._decode_codes(matrix))
+        np.testing.assert_allclose(y, want, rtol=1e-5, atol=1e-5)
+
+
+def _a8(x, block):
+    """Section 4 of FORMAT.md, returning the dequantized activations."""
+    blocks = x.astype(np.float32).reshape(-1, block)
+    amax = np.maximum(np.abs(blocks).max(axis=1, keepdims=True), np.float32(1e-8))
+    quantized = np.clip(np.rint(blocks * (np.float32(127) / amax)), -127, 127)
+    return (quantized * (amax / np.float32(127))).reshape(x.shape)
+
+
+@pytest.mark.parametrize("meta_block", [16, 128, None, "absent"])
+@pytest.mark.parametrize("cols, largest", [(256, 256), (192, 64)])
+def test_a8_activations(tmp_path, meta_block, cols, largest):
+    rng = np.random.default_rng(0)
+    rows, rot_in, rot_out = 32, 64, 32
+    signs_in, signs_out = rng.choice([-1.0, 1.0], cols), rng.choice([-1.0, 1.0], rows)
+    writer = _FitqWriter()
+    writer.add("s", {"bits": _pack_signs(signs_in)}, kind="signs", n=cols, shape=[cols])
+    writer.add(
+        "w",
+        {
+            "u8": rng.integers(0, 256, (rows, cols), dtype=np.uint8),
+            "s_row": rng.uniform(0.01, 0.02, rows).astype(np.float32),
+            "out_signs": _pack_signs(signs_out),
+        },
+        kind="plain8",
+        shape=[rows, cols],
+        rot_in=rot_in,
+        rot_out=rot_out,
+        sign_in="s",
+    )
+    path = tmp_path / "ckpt"
+    writer.write(path, {})
+    if meta_block != "absent":
+        _edit_manifest(path, lambda m: m["meta"].update(a8_block_size=meta_block))
+    checkpoint = fitq._FitqCheckpoint(str(path))
+
+    x = rng.standard_normal((2, 3, cols)).astype(np.float32)
+    x[..., :64] *= 20  # makes the block size matter
+    x[0, 0] = 0  # exercises the scale's floor
+    h_in = np.kron(np.eye(cols // rot_in), _hadamard_matrix(rot_in)) * signs_in
+    weight = checkpoint.read("w").astype(np.float64)
+    if meta_block is None:
+        block = cols
+    else:
+        block = min(128 if meta_block == "absent" else meta_block, largest)
+    # W x = (W U^T) (U x), and only the rotated activations U x are quantized.
+    want = _a8(x @ h_in.T, block) @ (weight @ h_in.T).T
+    assert abs(want - x @ weight.T).max() > 1e-3
+    for (y,) in _run_everywhere(_one_matmul(checkpoint, "w", a8=True), {"x": x}):
+        np.testing.assert_allclose(y, want, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("mode", ["a16", "a8"])
+def test_reconstruct_hf_graph_packed(tmp_path, mode):
+    path = str(tmp_path / "fitq")
+    _tiny_llama(tmp_path / "fitq", tied=True)
+    model = onnxsim.reconstruct_hf_graph(path, seq_len=4, fitq_mode=mode)
+    onnx.checker.check_model(model)
+
+    ops = {n.op_type for n in model.graph.node if n.domain == fitq_ops.DOMAIN}
+    assert ops == {f.name for f in model.functions}
+    assert {"GatherRows", "TrellisDecode_fq4", "TrellisDecode_fq0p5"} <= ops
+    assert ("MatMulA8" in ops) == (mode == "a8")
+    assert "MatMulA16" in ops  # the unrotated head
+    # Only the norms are left as float weights.
+    left = {t.name for t in model.graph.initializer} & set(
+        onnxsim.load_fitq_weights(path)
+    )
+    assert left and all("norm" in name for name in left)
+
+    feeds = {
+        "input_ids": np.array([[3, 1, 40, 7]], dtype=np.int64),
+        "position_ids": np.arange(4, dtype=np.int64)[None],
+    }
+    (want,) = ReferenceEvaluator(onnxsim.reconstruct_hf_graph(path, seq_len=4)).run(
+        None, feeds
+    )
+    for (got,) in _run_everywhere(model, feeds):
+        error = abs(got - want).max() / abs(want).max()
+        assert error < 1e-5 if mode == "a16" else 1e-5 < error < 0.05
+
+
+def test_packed_mode_needs_a_fitq_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    with pytest.raises(ValueError, match="FITQ"):
+        onnxsim.reconstruct_hf_graph(str(tmp_path), fitq_mode="a8")
+    with pytest.raises(ValueError, match="fitq_mode"):
+        onnxsim.reconstruct_hf_graph(str(tmp_path), fitq_mode="int8")

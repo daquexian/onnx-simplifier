@@ -308,12 +308,16 @@ def _run_reconstruct_pass(
     pass_name: str,
     config: dict,
     entries: Dict[str, _SafetensorsEntry],
+    rewrite: Optional[Callable[[onnx.ModelProto, List[str]], List[str]]] = None,
     **options: Any,
 ) -> onnx.ModelProto:
     """Run one of the C++ reconstruct passes (onnxsim/ported_reconstruct.cpp)
     on the manifest of `entries`, then hydrate the weights the built graph
     declared (the pass's ``info["weights"]``) from the checkpoint -- reading
-    only those tensors' bytes, as the original pure-Python builders did."""
+    only those tensors' bytes, as the original pure-Python builders did.
+
+    `rewrite` may first change the graph, given the declared weights' names; it
+    returns those that still need hydrating."""
     head = entries.get("lm_head.weight")
     if head is not None and head.decode is not None:
         # FITQ quantizes the output head separately from the embedding even
@@ -331,8 +335,11 @@ def _run_reconstruct_pass(
         raise UnsupportedArchitectureError(str(e)) from None
     model = result.model
     assert model is not None
+    weights = list(result.info["weights"])
+    if rewrite is not None:
+        weights = rewrite(model, weights)
     by_name = {t.name: t for t in model.graph.initializer}
-    for name in result.info["weights"]:
+    for name in weights:
         by_name[name].CopyFrom(_read_tensor(entries[name], name))
     return model
 
@@ -352,7 +359,10 @@ def _reconstruct_llama_family_hf(
 
 
 def reconstruct_hf_graph(
-    hf_dir: str, batch_size: int = 1, seq_len: int = 8
+    hf_dir: str,
+    batch_size: int = 1,
+    seq_len: int = 8,
+    fitq_mode: str = "float",
 ) -> onnx.ModelProto:
     """Build a runnable ONNX graph -- structure *and* weights -- directly
     from a HuggingFace checkpoint directory, for a recognized architecture
@@ -367,13 +377,23 @@ def reconstruct_hf_graph(
             graph's input/output shapes (not a dynamic axis -- see this
             module's docstring's scope note)
     :param seq_len: static sequence-length dimension, likewise baked in
+    :param fitq_mode: how to express a FITQ checkpoint's quantized weights.
+            ``"float"`` decodes them to float32. The other two keep them packed
+            in the model, using the ``ai.onnxsim.fitq`` operators of
+            :mod:`onnxsim.fitq_ops`: ``"a8"`` also quantizes activations to
+            INT8 the way FITQ specifies, and ``"a16"`` leaves them in floating
+            point
     :returns: the constructed, hydrated model (inputs ``input_ids``/
             ``position_ids``, both ``int64[batch_size, seq_len]``; output
             ``logits``, ``float32[batch_size, seq_len, vocab_size]``)
     :raises UnsupportedArchitectureError: if ``model_type`` is not one this
             builder has a template for, a required tensor is missing, or
             the checkpoint is MoE
+    :raises ValueError: if `fitq_mode` is unknown, or keeps weights packed when
+            the checkpoint is not a FITQ one
     """
+    if fitq_mode not in ("float", "a8", "a16"):
+        raise ValueError(f"fitq_mode must be 'float', 'a8' or 'a16', not {fitq_mode!r}")
     config = read_hf_config(hf_dir)
     model_type = config.get("model_type")
     if model_type not in _SUPPORTED_MODEL_TYPES:
@@ -381,11 +401,29 @@ def reconstruct_hf_graph(
             f"model_type={model_type!r} has no graph template here -- "
             f"supported: {sorted(_SUPPORTED_MODEL_TYPES)}"
         )
-    entries = _index_safetensors_checkpoint(hf_dir)
+    rewrite: Optional[Callable[[onnx.ModelProto, List[str]], List[str]]] = None
+    if fitq_mode == "float":
+        entries = _index_safetensors_checkpoint(hf_dir)
+    else:
+        from onnxsim.fitq import _FitqCheckpoint, is_fitq_checkpoint
+        from onnxsim.fitq_ops import use_fitq_ops
+
+        if not is_fitq_checkpoint(hf_dir):
+            raise ValueError(
+                f"fitq_mode={fitq_mode!r} needs a FITQ checkpoint, and {hf_dir!r} "
+                "is not one"
+            )
+        checkpoint = _FitqCheckpoint(hf_dir)
+        entries = checkpoint.entries()
+
+        def rewrite(model: onnx.ModelProto, weights: List[str]) -> List[str]:
+            return use_fitq_ops(model, checkpoint, weights, fitq_mode == "a8")
+
     return _run_reconstruct_pass(
         "reconstruct_hf_llama_family",
         config,
         entries,
+        rewrite,
         batch_size=batch_size,
         seq_len=seq_len,
     )

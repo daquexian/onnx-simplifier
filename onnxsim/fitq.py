@@ -13,11 +13,9 @@ that back into plain float weights:
   reads a FITQ directory exactly like the unquantized one it came from,
   because FITQ keeps the source checkpoint's tensor names.
 
-Weights are *decoded*, not kept packed: ONNX has no operator for a trellis
-code, and the stored matrix is in a Hadamard-rotated basis. The result is a
-float32 model with FITQ's quantization error baked in, not a smaller one. The
-format's dynamic INT8 activation scheme ("A8", FORMAT.md section 4) is a
-serving-time choice and is not modeled either.
+Decoded weights are float32, with FITQ's quantization error baked in but not its
+small size. To keep them packed in the model, and to model the format's dynamic
+INT8 activations, see :mod:`onnxsim.fitq_ops`.
 
 Written from the format specification, FORMAT.md (CC BY 4.0, Copyright 2026
 Morrowmake), whose section numbers the comments below refer to.
@@ -82,6 +80,28 @@ _CODES = {
     "fq5p5": _Code("Q3", 4, 24, 6, 4, 3, 4, 97.5),
     "fq6": _Code("Q4", 4, 32, 8, 4, 3, 4, 120.0),
 }
+
+
+class PackedMatrix(NamedTuple):
+    """A quantized matrix (``packed`` or ``plain8``) or table (``packedrow`` or
+    ``int8row``) as stored. Exactly one of `streams` (trellis words) and `q`
+    (8-bit codes) is set."""
+
+    shape: Tuple[int, int]
+    table: bool
+    code_name: Optional[str]
+    unit: float
+    centre: float
+    row_scale: np.ndarray
+    streams: Optional[np.ndarray]
+    q: Optional[np.ndarray]
+    rot_in: int = 1
+    rot_out: int = 1
+    sign_in_name: Optional[str] = None
+    sign_in: Optional[np.ndarray] = None
+    sign_out: Optional[np.ndarray] = None
+
+
 # FITQ 1.0 names. Their formulas differ from the fq codes of the same rate, and
 # the spec requires a version-2 reader to refuse them outright.
 _LEGACY_CODES = frozenset({"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"})
@@ -413,108 +433,153 @@ class _FitqCheckpoint:
     def read(self, name: str) -> np.ndarray:
         """Decode one weight: float32, except that an ``exact`` tensor keeps
         its own dtype (BF16 becoming float32)."""
-        record = self._tensors[name]
+        matrix = self.matrix(name)
+        if matrix is not None:
+            return _decode_matrix(matrix)
+        self._verify(name)
         try:
-            self._verify(name)
-            if record["kind"] == "exact":
-                return onnx.numpy_helper.to_array(
-                    _read_tensor(self._entry(name, "data"), name)
-                )
-            out = np.empty(record["shape"], dtype=np.float32)
-            row = 0
-            for chunk in self._decode_chunks(name, record):
-                out[row : row + len(chunk)] = chunk
-                row += len(chunk)
-            return out
+            return onnx.numpy_helper.to_array(
+                _read_tensor(self._entry(name, "data"), name)
+            )
         except UnsupportedArchitectureError as e:
             # An 8-bit float `exact` tensor.
             raise FitqFormatError(str(e)) from e
+
+    def matrix(self, name: str) -> Optional[PackedMatrix]:
+        """A weight in its stored form, or None if it is stored unquantized."""
+        record = self._tensors[name]
+        if record["kind"] == "exact":
+            return None
+        try:
+            self._verify(name)
+            return self._matrix(name, record)
         except (KeyError, TypeError) as e:
             raise FitqFormatError(f"malformed record for {name!r}: {e!r}") from e
 
-    def _decode_chunks(self, name: str, record: dict) -> Iterator[np.ndarray]:
+    def a8_block(self, cols: int) -> int:
+        """How many consecutive activations share a scale, for a matrix with
+        `cols` inputs (section 4)."""
+        block = self._meta.get("a8_block_size", 128)
+        if block is None:
+            return cols
+        if type(block) is not int or block < 16 or block & (block - 1):
+            raise FitqFormatError(f"invalid a8_block_size {block!r}")
+        return min(block, cols & -cols)
+
+    def _matrix(self, name: str, record: dict) -> PackedMatrix:
         kind = record["kind"]
         if kind not in ("packed", "plain8", "int8row", "packedrow"):
             raise FitqFormatError(f"{name!r} has unknown storage kind {kind!r}")
+        rows, cols = record["shape"]
+        code_name, unit, centre = None, 1.0, 128.0
         code = None
         if kind in ("packed", "packedrow"):
-            code = _CODES.get(record["code"])
+            code_name, unit = record["code"], record["unit"]
+            code = _CODES.get(code_name)
             if code is None:
-                raise FitqFormatError(f"{name!r} has unknown code {record['code']!r}")
-        rows, cols = record["shape"]
-        rotated = kind in ("packed", "plain8")
-        rot_in, rot_out = (record["rot_in"], record["rot_out"]) if rotated else (1, 1)
+                raise FitqFormatError(f"{name!r} has unknown code {code_name!r}")
+            centre = code.centre
+
+        if kind in ("int8row", "packedrow"):
+            streams = q = None
+            if code is not None:
+                words = sum(_table_row_words(cols, code))
+                streams = self._part(name, "streams", [rows, words])
+            else:
+                q = self._part(name, "u8", [rows, cols])
+            scale = self._part(name, "scale", [rows]).astype(np.float32)
+            return PackedMatrix(
+                (rows, cols), True, code_name, unit, centre, scale, streams, q
+            )
+
+        rot_in, rot_out = record["rot_in"], record["rot_out"]
         for block, dim in ((rot_in, cols), (rot_out, rows)):
             if block < 1 or block & (block - 1) or dim % block:
                 raise FitqFormatError(f"{name!r}: invalid rotation block {block}")
-        if rotated and (rows % 16 or cols % 16):
+        if rows % 16 or cols % 16:
             raise FitqFormatError(f"{name!r}: {rows}x{cols} is not made of 16x16 tiles")
-
-        if rotated:
-            row_scale = self._part(name, "s_row", [rows])
+        streams = q = sign_in = sign_out = None
+        if code is not None:
+            words = sum(_ring_words(256 // code.v, code))
+            streams = self._part(name, "streams", [cols // 16, rows // 16, words])
         else:
-            row_scale = self._part(name, "scale", [rows]).astype(np.float32)
-        sign_in = self._sign_vector(record["sign_in"]) if rot_in > 1 else None
-        if sign_in is not None and len(sign_in) != cols:
-            raise FitqFormatError(f"{name!r}: input signs have the wrong length")
-        sign_out = None
+            q = self._part(name, "u8", [rows, cols])
+        if rot_in > 1:
+            sign_in = self._sign_vector(record["sign_in"])
+            if len(sign_in) != cols:
+                raise FitqFormatError(f"{name!r}: input signs have the wrong length")
         if rot_out > 1:
             sign_out = _signs(self._part(name, "out_signs", [-(-rows // 32)]), rows)
+        return PackedMatrix(
+            (rows, cols),
+            False,
+            code_name,
+            unit,
+            centre,
+            self._part(name, "s_row", [rows]),
+            streams,
+            q,
+            rot_in,
+            rot_out,
+            record["sign_in"],
+            sign_in,
+            sign_out,
+        )
 
-        if kind == "packed":
-            assert code is not None
-            tile_words = sum(_ring_words(256 // code.v, code))
-            data = self._part(name, "streams", [cols // 16, rows // 16, tile_words])
-        elif kind == "packedrow":
-            assert code is not None
-            full_words, tail_words = _table_row_words(cols, code)
-            data = self._part(name, "streams", [rows, full_words + tail_words])
-        else:
-            data = self._part(name, "u8", [rows, cols])
 
-        # Whole tiles and whole output-rotation blocks per chunk.
-        unit_rows = max(16, rot_out) if rotated else 1
-        step = max(1, _CHUNK_WEIGHTS // cols // unit_rows) * unit_rows
-        for lo in range(0, rows, step):
-            hi = min(rows, lo + step)
-            if kind == "packed":
-                assert code is not None
-                tiles = data[:, lo // 16 : hi // 16].transpose(1, 0, 2)
-                q = _decode_rings(tiles.reshape(-1, tile_words), 256, code)
-                q = q.reshape((hi - lo) // 16, cols // 16, 16, 16)
-                q = q.transpose(0, 2, 1, 3).reshape(hi - lo, cols)
-            elif kind == "packedrow":
-                assert code is not None
-                words = data[lo:hi]
-                pieces = []
-                if full_words:
-                    full = words[:, :full_words].reshape(
-                        -1, full_words // (cols // 256)
-                    )
-                    pieces.append(_decode_rings(full, 256, code).reshape(hi - lo, -1))
-                if tail_words:
-                    pieces.append(
-                        _decode_rings(words[:, full_words:], cols % 256, code)
-                    )
-                q = np.concatenate(pieces, axis=1)
-            else:
-                q = data[lo:hi]
-            # Section 2 fixes this order of float32 operations.
-            w = q.astype(np.float32)
-            if code is not None:
-                w = (w - np.float32(code.centre)) * np.float32(record["unit"])
-            else:
-                w -= np.float32(128)
-            w *= row_scale[lo:hi, None]
-            if rot_in > 1 or rot_out > 1:
-                x = w.astype(np.float64)
-                if sign_in is not None:
-                    x = _hadamard(x, rot_in) * sign_in
-                if sign_out is not None:
-                    x = _hadamard(np.ascontiguousarray(x.T), rot_out).T
-                    x = x * sign_out[lo:hi, None]
-                w = x.astype(np.float32)
-            yield w
+def _code_rows(m: PackedMatrix, lo: int, hi: int) -> np.ndarray:
+    """Rows `lo` to `hi` of the uint8 codes. A matrix needs whole tiles."""
+    if m.q is not None:
+        return m.q[lo:hi]
+    assert m.streams is not None and m.code_name is not None
+    code, cols = _CODES[m.code_name], m.shape[1]
+    if not m.table:
+        tiles = m.streams[:, lo // 16 : hi // 16].transpose(1, 0, 2)
+        q = _decode_rings(tiles.reshape(-1, tiles.shape[2]), 256, code)
+        q = q.reshape((hi - lo) // 16, cols // 16, 16, 16)
+        return q.transpose(0, 2, 1, 3).reshape(hi - lo, cols)
+    words = m.streams[lo:hi]
+    full_words, tail_words = _table_row_words(cols, code)
+    pieces = []
+    if full_words:
+        full = words[:, :full_words].reshape(-1, full_words // (cols // 256))
+        pieces.append(_decode_rings(full, 256, code).reshape(hi - lo, -1))
+    if tail_words:
+        pieces.append(_decode_rings(words[:, full_words:], cols % 256, code))
+    return np.concatenate(pieces, axis=1)
+
+
+def _row_chunks(m: PackedMatrix) -> Iterator[Tuple[int, int]]:
+    """Row ranges of whole tiles and whole output-rotation blocks."""
+    rows, cols = m.shape
+    unit_rows = 1 if m.table else max(16, m.rot_out)
+    step = max(1, _CHUNK_WEIGHTS // cols // unit_rows) * unit_rows
+    for lo in range(0, rows, step):
+        yield lo, min(rows, lo + step)
+
+
+def _decode_codes(m: PackedMatrix) -> np.ndarray:
+    return np.concatenate([_code_rows(m, lo, hi) for lo, hi in _row_chunks(m)])
+
+
+def _decode_matrix(m: PackedMatrix) -> np.ndarray:
+    """The float32 matrix in its original, unrotated basis."""
+    out = np.empty(m.shape, dtype=np.float32)
+    for lo, hi in _row_chunks(m):
+        # Section 2 fixes this order of float32 operations.
+        w = _code_rows(m, lo, hi).astype(np.float32) - np.float32(m.centre)
+        w *= np.float32(m.unit)
+        w *= m.row_scale[lo:hi, None]
+        if m.sign_in is not None or m.sign_out is not None:
+            x = w.astype(np.float64)
+            if m.sign_in is not None:
+                x = _hadamard(x, m.rot_in) * m.sign_in
+            if m.sign_out is not None:
+                x = _hadamard(np.ascontiguousarray(x.T), m.rot_out).T
+                x = x * m.sign_out[lo:hi, None]
+            w = x.astype(np.float32)
+        out[lo:hi] = w
+    return out
 
 
 def load_fitq_weights(

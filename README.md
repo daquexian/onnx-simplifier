@@ -1493,9 +1493,30 @@ weights = onnxsim.load_fitq_weights(
 )
 ```
 
-Weights are decoded to float32, so the ONNX model reproduces FITQ's
-quantization error but not its small size. Writing FITQ checkpoints and FITQ's
-dynamic INT8 activations are not supported.
+By default the weights are decoded to float32, so the ONNX model has FITQ's
+quantization error but not its small size. `fitq_mode` keeps them packed instead:
+
+```python
+model = onnxsim.reconstruct_hf_graph(
+    "Qwen3-0.6B-FITQ-3.5bpw", seq_len=128, fitq_mode="a8"
+)
+```
+
+| `fitq_mode` | Weights in the model | Activations |
+|---|---|---|
+| `"float"` (default) | float32 | float32 |
+| `"a16"` | packed | float32 |
+| `"a8"` | packed | FITQ's dynamic INT8, one scale per block (128 values unless the checkpoint says otherwise) |
+
+The packed modes use operators in the `ai.onnxsim.fitq` domain
+(`TrellisDecode_<code>`, `Hadamard_<block>`, `MatMulA8`, ...; see
+`onnxsim/fitq_ops.py`). Each one is a function stored in the model and written in
+standard ONNX operators, so any runtime can execute it, and one with a native
+FITQ kernel can match it by name. Without native kernels, a runtime decodes the
+weights when it loads the model: in ONNX Runtime 1.29 a 4096x4096 `fq4` matrix (8
+MB in the file) took about a second and 1.5 GB of temporary memory. Embedding
+tables are always stored as 8-bit codes. Writing FITQ checkpoints is not
+supported.
 
 ## Diffusion model export
 
