@@ -40,6 +40,7 @@ option(ONNXSIM_WASM_NODE "For node (enable NODERAWFS etc.)" OFF)
 option(ONNXSIM_C_API "Build the C ABI shared library used by the Rust wrapper and other FFI consumers" OFF)
 option(ONNXSIM_COVERAGE "Instrument onnxsim's own C++ targets for gcov/llvm-cov coverage" OFF)
 option(ONNXSIM_TESTS "Build the dependency-free C++ unit tests (e.g. sym_expr)" OFF)
+option(ONNXSIM_FITQ_ORT_KERNELS "Build the ONNX Runtime custom-op library with native kernels for the ai.onnxsim.fitq operators (needs only a vendored header, not ONNX Runtime)" OFF)
 option(ONNXSIM_REMOTE_TRANSPORT "Build the dependency-free remote tensor transport and reference worker" OFF)
 option(ONNXSIM_REMOTE_DORA "Build the optional DORA C node adapter" OFF)
 option(ONNXSIM_BUILTIN_REMOTE_EXECUTOR "Bundle the native remote ModelExecutor (requires ONNXSIM_REMOTE_TRANSPORT)" OFF)
@@ -635,6 +636,19 @@ if (ONNXSIM_PYTHON)
   if (APPLE)
     target_link_options(onnxsim_cpp2py_export PRIVATE
       "-Wl,-exported_symbol,_PyInit_onnxsim_cpp2py_export")
+  endif()
+endif()
+
+if (ONNXSIM_FITQ_ORT_KERNELS)
+  # A plugin that ONNX Runtime loads by path (onnxsim/fitq_ort_kernels.cpp), so
+  # it is independent of the onnxsim library and of any ONNX Runtime build.
+  add_library(onnxsim_fitq_ort MODULE onnxsim/fitq_ort_kernels.cpp)
+  target_include_directories(onnxsim_fitq_ort PRIVATE
+    onnxsim third_party/onnxruntime_c_api)
+  # The same file name on every platform but for the extension.
+  set_target_properties(onnxsim_fitq_ort PROPERTIES PREFIX "lib")
+  if (APPLE)
+    set_target_properties(onnxsim_fitq_ort PROPERTIES SUFFIX ".dylib")
   endif()
 endif()
 

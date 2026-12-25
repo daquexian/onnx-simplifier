@@ -485,3 +485,63 @@ def test_packed_mode_needs_a_fitq_checkpoint(tmp_path):
         onnxsim.reconstruct_hf_graph(str(tmp_path), fitq_mode="a8")
     with pytest.raises(ValueError, match="fitq_mode"):
         onnxsim.reconstruct_hf_graph(str(tmp_path), fitq_mode="int8")
+
+
+def _native_session(model):
+    ort = pytest.importorskip("onnxruntime", minversion="1.16")
+    options = ort.SessionOptions()
+    onnxsim.register_fitq_kernels(options)
+    return ort.InferenceSession(
+        model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+    )
+
+
+def _decode_model(code, shape):
+    dims = ",".join(map(str, shape))
+    return onnx.parser.parse_model(
+        f"""
+        <ir_version: 8, opset_import: ["" : 17, "ai.onnxsim.fitq" : 1]>
+        g (uint32[{dims}] s) => (uint8[N, K] q)
+        {{ q = ai.onnxsim.fitq.TrellisDecode_{code} (s) }}
+        """
+    )
+
+
+@pytest.mark.parametrize("code", sorted(fitq._CODES))
+def test_native_trellis_decode(code):
+    # No function body in this model, so only the native kernel can run it.
+    words = sum(fitq._ring_words(256 // fitq._CODES[code].v, fitq._CODES[code]))
+    shape = (5, 3, words)
+    session = _native_session(_decode_model(code, shape))
+    streams = np.random.default_rng(0).integers(0, 2**32, shape, dtype=np.uint32)
+    (q,) = session.run(None, {"s": streams})
+    matrix = fitq.PackedMatrix(
+        (48, 80), False, code, 1.0, 0.0, np.ones(48), streams, None
+    )
+    np.testing.assert_array_equal(q, fitq._decode_codes(matrix))
+
+
+def test_native_trellis_decode_rejects_other_shapes():
+    session = _native_session(_decode_model("fq4", (1, 1, 31)))
+    with pytest.raises(Exception, match="words per tile"):
+        session.run(None, {"s": np.zeros((1, 1, 31), dtype=np.uint32)})
+
+
+def test_native_kernels_do_not_change_a_model(tmp_path):
+    ort = pytest.importorskip("onnxruntime", minversion="1.16")
+    _tiny_llama(tmp_path / "fitq", tied=False)
+    model = onnxsim.reconstruct_hf_graph(
+        str(tmp_path / "fitq"), seq_len=4, fitq_mode="a8"
+    )
+    feeds = {
+        "input_ids": np.array([[3, 1, 40, 7]], dtype=np.int64),
+        "position_ids": np.arange(4, dtype=np.int64)[None],
+    }
+    plain = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    (want,) = plain.run(None, feeds)
+    # Twice, because the library's operators are shared by all sessions.
+    for _ in range(2):
+        (got,) = _native_session(model).run(None, feeds)
+        np.testing.assert_array_equal(got, want)

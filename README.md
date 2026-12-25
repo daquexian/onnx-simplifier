@@ -1512,11 +1512,23 @@ The packed modes use operators in the `ai.onnxsim.fitq` domain
 (`TrellisDecode_<code>`, `Hadamard_<block>`, `MatMulA8`, ...; see
 `onnxsim/fitq_ops.py`). Each one is a function stored in the model and written in
 standard ONNX operators, so any runtime can execute it, and one with a native
-FITQ kernel can match it by name. Without native kernels, a runtime decodes the
-weights when it loads the model: in ONNX Runtime 1.29 a 4096x4096 `fq4` matrix (8
-MB in the file) took about a second and 1.5 GB of temporary memory. Embedding
-tables are always stored as 8-bit codes. Writing FITQ checkpoints is not
-supported.
+FITQ kernel can match it by name. onnxsim ships such kernels for decoding the
+weights on CPU in ONNX Runtime 1.16 or later; register them before creating the
+session:
+
+```python
+import onnxruntime
+
+options = onnxruntime.SessionOptions()
+onnxsim.register_fitq_kernels(options)
+session = onnxruntime.InferenceSession("model.onnx", options)
+```
+
+ONNX Runtime decodes the weights to 8 bits each when it loads the model. With the
+kernels that is quick; without them the result is the same, but a 4096x4096 `fq4`
+matrix (8 MB in the file) takes about a second and 1.5 GB of temporary memory.
+Embedding tables are always stored as 8-bit codes. Writing FITQ checkpoints is
+not supported.
 
 ## Diffusion model export
 

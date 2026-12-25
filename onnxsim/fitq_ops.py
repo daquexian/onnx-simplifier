@@ -25,9 +25,11 @@ the body. The operators are:
 A rotated FITQ matrix ``W = S_out H_out W~ H_in S_in`` therefore becomes
 ``x * s_in -> Hadamard -> MatMulA8 -> Hadamard -> * s_out``.
 
-The model file holds the packed weights, but a runtime without native kernels
-decodes them when it folds constants at load time, so there they take 8 bits per
-weight in memory (32 under ``MatMulA16``).
+The model file holds the packed weights. ONNX Runtime decodes them when it folds
+constants at load time, so there they take 8 bits per weight in memory (32 under
+``MatMulA16``). Running the function body to do that is slow and takes many times
+the matrix's size in temporary memory; :func:`register_fitq_kernels` gives ONNX
+Runtime native ``TrellisDecode_<code>`` kernels to use instead.
 
 Checked against FITQ's published 256x512 forward references for all 15 codes
 (``vectors_v2/e2e_256x512`` in its repository), which are too big to keep here.
@@ -36,6 +38,8 @@ Checked against FITQ's published 256x512 forward references for all 15 codes
 from __future__ import annotations
 
 import math
+import os
+import sys
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
@@ -67,6 +71,9 @@ def _const(name: str, dtype: str, values: np.ndarray) -> str:
     return f"{name} = Constant <value = {dtype}[{dims}] {{{items}}}> ()\n"
 
 
+# The bodies below must not end in a Reshape to a computed shape. If the model
+# continues with another Reshape, onnxruntime's ReshapeFusion (seen in 1.29) can
+# fail to load it: "Attempting to get index by a name which does not exist".
 def _function(signature: str, body: str) -> onnx.FunctionProto:
     return onnx.parser.parse_function(f"{_HEADER}\n{signature}\n{{\n{body}}}")
 
@@ -237,8 +244,8 @@ def _hadamard(block: int) -> onnx.FunctionProto:
         "blocks = Reshape (x, grid)\n"
         "half = MatMul (blocks, right)\n"
         "full = MatMul (left, half)\n"
-        "scaled = Div (full, norm)\n"
-        "y = Reshape (scaled, shape)\n"
+        "unscaled = Reshape (full, shape)\n"
+        "y = Div (unscaled, norm)\n"
     )
     return _function(f"Hadamard_{block} (x) => (y)", body)
 
@@ -288,12 +295,11 @@ def _matmul_a8() -> onnx.FunctionProto:
         centred = Sub (dots_f, offset)
         per_block = Mul (centred, scale)
         total = ReduceSum <keepdims = 0> (per_block, axis0)
-        row_scale = Mul (s_row, unit)
-        y_flat = Mul (total, row_scale)
-
         batch = Shape <start = 0, end = -1> (x)
         y_shape = Concat <axis = 0> (batch, rows)
-        y = Reshape (y_flat, y_shape)
+        unscaled = Reshape (total, y_shape)
+        row_scale = Mul (s_row, unit)
+        y = Mul (unscaled, row_scale)
         """,
     )
 
@@ -485,3 +491,21 @@ def use_fitq_ops(
     on the named float initializers by this domain's operators on the
     checkpoint's stored form. Returns the weights still used as floats."""
     return _Rewriter(model, checkpoint, a8).run(weights)
+
+
+def register_fitq_kernels(session_options: Any) -> None:
+    """Let ONNX Runtime sessions decode packed FITQ weights with onnxsim's
+    native CPU kernels, which makes loading such a model much faster and
+    lighter. The results are the same with or without them.
+
+    :param session_options: the ``onnxruntime.SessionOptions`` to create the
+            session with. Needs onnxruntime 1.16 or later
+    :raises RuntimeError: if this build of onnxsim does not include the kernels
+    """
+    suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+    library = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), f"libonnxsim_fitq_ort{suffix}"
+    )
+    if not os.path.exists(library):
+        raise RuntimeError(f"this onnxsim build has no FITQ kernels ({library})")
+    session_options.register_custom_ops_library(library)
