@@ -151,11 +151,11 @@ That is tighter than the naive `255 * sum|w|`.
 
 **Requantization is checked for all accumulators at once.** The runtime computes
 `saturate(rne(fl32(acc) * m32) + zy)`; the ideal specification computes `saturate(rne(acc * m) + zy)` in exact
-arithmetic. The two real numbers differ by at most a relative `eps` (the cast, the multiply, and the multiplier's
-own rounding), so their roundings can differ only if a half-way tie `t = k + 1/2` lies between them, i.e. only if
-`|acc*m - t| <= eps*|t| / (1 - eps)`. There are at most `qmax - qmin` ties, so the candidate accumulators are
-a finite, small set; `requant_differences` enumerates each window and evaluates both pipelines exactly. The test
-suite checks the enumerated set against exhaustive evaluation of every accumulator in a 120,000-wide range.
+arithmetic. `requant_differences` finds every accumulator where the two differ, with
+[machine-checked code](proved-arith.md#rescaling-an-accumulator) that does not try them one by one: the output only
+ever grows (or only falls) with the accumulator, so between two outputs there is one place where each side steps, and
+the accumulators in between are those that differ. The test suite compares the set with every accumulator in a
+120,000-wide range.
 This is the decomposition that scales: a per-output dot product plus one function checked once over its
 whole input range, instead of a proof per layer size.
 

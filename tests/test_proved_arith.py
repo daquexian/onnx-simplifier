@@ -227,3 +227,17 @@ def test_product_relative_error_is_three_roundings():
     u = Fraction(1, 2**24)
     assert proved_arith.product_relative_error(2**24) == (1 + u) ** 2 - 1
     assert proved_arith.product_relative_error(2**24 + 1) == (1 + u) ** 3 - 1
+
+
+def test_same_computation():
+    from onnxsim.proved_arith import same_computation
+
+    classes = ["0", "1 0", "2 1 1"]  # x, f(x), g(f(x), f(x))
+    first = ["0 0", "1 1 0", "1 1 0", "2 2 1 2"]
+    second = ["0 0", "0 = 0", "1 1 1", "2 2 2 2"]
+    assert same_computation(classes, first, second)
+    assert not same_computation(classes, first, ["0 0", "1 1 0", "2 2 1 0"])
+    assert not same_computation(classes, first, ["0 0", "1 2 0"])
+    assert not same_computation(classes, first, ["0 0", "1 1 1"])  # uses itself
+    with pytest.raises(ValueError, match="not a graph"):
+        same_computation(classes, first, ["0"])

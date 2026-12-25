@@ -50,6 +50,18 @@ The rounding of a float is part of the proof, not assumed: the result has 24 bit
 of two that are equally near it is the even one (`fl_float`, `fl_nearest`, `fl_even`). Exponents have no limits in the
 model, so a multiplier outside 2^-64 to 2^64 is refused; within, no product leaves the normal floats.
 
+## Two graphs that compute the same
+
+`onnxsim.certify` starts by numbering the tensors of both models, so that equal numbers mean "computed the same way".
+Everything it reports as `proved-structural` rests on that. The numbering itself is found by Python. `same_computation`
+then checks it, and `same_value` says what that gives: two tensors of one number are equal, for every input and
+whatever the operators do. That covers what a simplifier does to a graph without computing anything: merging equal nodes
+and initializers, removing unused nodes and `Identity`, reordering and renaming.
+
+An operator is a number too, and choosing it is not proved. It stands for the operator, the version of its definition,
+the attributes, which inputs are present, the output, and for a random operator which draw of the model it is.
+Constants are compared by a SHA-256 of their bytes. An operator that onnx does not know is taken to be deterministic.
+
 ## Loops
 
 `LoopTrips` (`onnxsim/counted_loop.h`) tells how many passes a `Loop` makes, for the pass that unrolls loops and for the
@@ -93,6 +105,8 @@ elements.
   `model_info.py`); the lifetimes of tensors and which operators may work in place (`memory_planning.cpp`); the
   attributes of the operators in a chain (`ported_view_lattice.cpp`).
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
+- That every edit onnxsim makes keeps the computation: `certify` looks at the result, for each model. What is not
+  structural goes to its other steps (Z3, zonotopes), which are not machine-checked.
 - The rest of `quant_int_verify`: which input reaches an accumulator; the model of saturating AVX2 kernels; and that the
   runtime sums and rescales the way described here at all. `tests/test_quant_int_verify.py` compares that with
   onnxruntime.

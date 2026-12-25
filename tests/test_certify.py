@@ -571,3 +571,78 @@ def test_total_budget_holds_inside_one_window():
     assert time.monotonic() - start < 10
     assert report.outputs == {"y": C.SKIPPED}
     assert "budget exhausted" in report.windows[0].detail
+
+
+_TEXT = """<ir_version: 8, opset_import: ["" : {opset}{more}]>
+g ({type}[2,3] x) => (float[2,3] y) {{ {body} }} {functions}"""
+
+
+def _text(body, opset=17, type="float", functions="", more=""):
+    return parser.parse_model(
+        _TEXT.format(body=body, opset=opset, type=type, functions=functions, more=more)
+    )
+
+
+def _structural(a, b):
+    return C.certify(a, b).outputs == {"y": "proved-structural"}
+
+
+def test_operators_of_other_definitions_are_not_the_same():
+    # Softmax normalizes over all axes from ``axis`` on up to opset 12.
+    soft = "y = Softmax<axis=0>(x)"
+    assert _structural(_text(soft, 11), _text(soft, 11))
+    assert _structural(_text(soft, 13), _text(soft, 17))
+    assert not C.certify(_text(soft, 11), _text(soft, 13)).ok
+
+
+def test_local_functions_are_compared_by_what_they_do():
+    def model(op):
+        body = f'<domain: "l", opset_import: ["" : 17]> f (a) => (b) {{ b = {op}(a) }}'
+        return _text("y = l.f(x)", functions=body, more=', "l" : 1')
+
+    assert _structural(model("Relu"), model("Relu"))
+    assert _structural(model("Relu"), _text("y = Relu(x)"))
+    assert not C.certify(model("Relu"), model("Neg")).ok
+
+
+def test_random_draws_are_not_merged():
+    draw = "a = RandomNormalLike(x) "
+    two = _text(draw + "b = RandomNormalLike(x) y = Sub(a, b)")
+    assert _structural(two, two)
+    assert not C.certify(two, _text(draw + "y = Sub(a, a)")).ok
+    # Without training_mode, Dropout draws nothing.
+    drop = "a = Dropout(x) "
+    twice = _text(drop + "b = Dropout(x) y = Sub(a, b)")
+    assert _structural(twice, _text(drop + "y = Sub(a, a)"))
+
+
+def test_other_input_types_raise():
+    cast = "y = Cast<to=1>(x)"
+    with pytest.raises(ValueError, match="other types"):
+        C.certify(_text(cast), _text(cast, type="int32"))
+
+
+def test_edits_that_keep_the_computation_are_structural():
+    before = _text(
+        "a = Relu(x) b = Relu(x) c = Identity(b) d = Neg(x) e = Exp(d) y = Add(a, c)"
+    )
+    assert _structural(before, _text("r = Relu(x) y = Add(r, r)"))
+
+
+def test_a_wrong_numbering_is_found(monkeypatch):
+    before, after = _text("y = Relu(x)"), _text("y = Neg(x)")
+    monkeypatch.setattr(C._Numbering, "_definition", lambda self, node: ("", "same", 1))
+    # An operator number that says too little is beyond the check ...
+    assert _structural(before, after)
+    monkeypatch.undo()
+    # ... but a tensor that gets the id of another one is not.
+    monkeypatch.setattr(C._Space, "intern", _first_id_always(C._Space.intern))
+    with pytest.raises(RuntimeError, match="wrongly"):
+        C.certify(before, after)
+
+
+def _first_id_always(intern):
+    def wrong(self, op, args, make):
+        return min(intern(self, op, args, make), 1)
+
+    return wrong

@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -544,8 +543,12 @@ FoldResult ReadFold(const std::string& answer, const SymbolNumbers& symbols) {
     res.outcome = Outcome::kIrreducible;
   } else if (name.compare(0, 9, "transpose") == 0) {
     res.outcome = Outcome::kTranspose;
-    std::istringstream axes(name.substr(9));
-    for (std::int64_t axis; axes >> axis;) res.perm.push_back(axis);
+    // Not `stream >> axis`: that read nothing in the Windows wheel.
+    for (std::size_t at = 9; at < name.size();) {
+      const std::size_t stop = std::min(name.find(' ', at + 1), name.size());
+      res.perm.push_back(std::stoll(name.substr(at + 1, stop - at - 1)));
+      at = stop;
+    }
   } else {
     throw std::runtime_error("unexpected view chain: " + answer);
   }
@@ -558,6 +561,9 @@ FoldResult ReadFold(const std::string& answer, const SymbolNumbers& symbols) {
     if (stop == std::string::npos) break;
     at = stop + 1;
   }
+  if (res.outcome == Outcome::kTranspose &&
+      res.perm.size() != res.out_shape.size())
+    throw std::runtime_error("unexpected view chain: " + answer);
   return res;
 }
 

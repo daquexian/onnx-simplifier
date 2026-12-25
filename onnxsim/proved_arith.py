@@ -13,6 +13,9 @@ definitions are what runs, from the library :mod:`onnxsim.proved_grad` uses.
 float multiply rescales to another output than exact arithmetic
 (``lean/Arith/Requant.lean``, ``differ_iff`` and ``within_one_iff``).
 
+:func:`same_computation` checks a numbering of the values of two graphs
+(``lean/Arith/Graph.lean``, ``same_value``).
+
 Not covered by the proof: this file, which adds up the positive and the
 negative weights of each channel and hands the two sums over.
 ``docs/proved-arith.md`` has the whole picture.
@@ -37,6 +40,7 @@ __all__ = [
     "padded_accumulator_ranges",
     "product_relative_error",
     "requant_comparison",
+    "same_computation",
 ]
 
 
@@ -163,3 +167,23 @@ def product_relative_error(max_accumulator: int) -> Fraction:
     ``acc * s``, for every ``s`` and every ``|acc| <= max_accumulator``."""
     numerator, denominator = _ask(f"product {max_accumulator}")[0]
     return Fraction(numerator, denominator)
+
+
+def same_computation(
+    classes: Sequence[str], first: Sequence[str], second: Sequence[str]
+) -> bool:
+    """Whether every value of two graphs is what its class says. If so, values
+    of one class are equal, whatever the operators compute.
+
+    An operator is a number, and equal numbers mean the same function. A class
+    is ``OP CLASS...``, the operator and the classes of its arguments. A value is
+    ``CLASS OP VALUE...``, or ``CLASS = VALUE`` for a copy. Classes, and the
+    values of each graph, are numbered from 0 in the order given.
+    """
+    request = "\n".join(
+        [f"arith graph {len(classes)} {len(first)}", *classes, *first, *second]
+    )
+    answer = _call_library(None)(request.encode()).decode().split("\n")
+    if answer[0] != "ok":
+        raise ValueError(answer[0])
+    return answer[1] == "true"

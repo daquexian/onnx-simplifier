@@ -7,9 +7,12 @@ works in four layers, cheapest first:
 
 1. **Structural hashing.** Every tensor of both models gets a canonical id built
    from its op, attributes and input ids (initializers by exact bytes, graph
-   inputs by name; a constant that is only transposed or reshaped is a constant).
-   Two tensors with the same id are computed identically, so
+   inputs by name; a constant that is only transposed or reshaped is a constant, and
+   an ``Identity`` has the id of its input). Machine-checked code confirms that two
+   tensors with the same id are computed identically (``docs/proved-arith.md``), so
    everything onnxsim left alone is proved equal for free, whatever its size.
+   A local function is expanded first. The k-th random draw of one model is matched
+   with the k-th of the other: such a proof says the outputs have the same distribution.
 2. **Congruence peeling.** If two differing tensors come from the same op with
    the same attributes, it is enough to prove their inputs pairwise equal. This
    keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
@@ -114,6 +117,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import onnx
 from onnx import numpy_helper
+
+from onnxsim import proved_arith
 
 # Statuses a window can end in. Everything but "proved-*" means certification
 # of that output did not succeed.
@@ -254,26 +259,19 @@ class _Def:
 
 class _Space:
     def __init__(self):
-        self.key_to_id: Dict[tuple, int] = {}
+        self.op_number: Dict[tuple, int] = {}
+        self.key_to_id: Dict[Tuple[int, Tuple[int, ...]], int] = {}
+        self.graphs: List[List[str]] = []
         self.defs: List[_Def] = []
         self.shape: Dict[int, Optional[Tuple[int, ...]]] = {}
         self.dtype: Dict[int, Optional[int]] = {}
 
-    def intern(self, key: tuple, make) -> int:
+    def intern(self, op: int, args: Tuple[int, ...], make) -> int:
+        key = (op, args)
         if key not in self.key_to_id:
             self.key_to_id[key] = len(self.defs)
             self.defs.append(make())
         return self.key_to_id[key]
-
-    def const(self, arr: np.ndarray) -> int:
-        arr = np.ascontiguousarray(arr)
-        key = (
-            "const",
-            arr.dtype.str,
-            arr.shape,
-            hashlib.sha1(arr.tobytes()).hexdigest(),
-        )
-        return self.intern(key, lambda: _Def("const", value=arr))
 
 
 def _attr_key(node: onnx.NodeProto) -> Tuple:
@@ -342,8 +340,6 @@ def _moved_constant(
     data = values[0]
     assert data is not None
     attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-    if node.op_type == "Identity":
-        return data
     if node.op_type == "Transpose":
         return np.transpose(data, attrs.get("perm"))
     if node.op_type == "Reshape" and len(values) == 2 and not attrs.get("allowzero"):
@@ -358,14 +354,135 @@ def _moved_constant(
     return None
 
 
+def _inlined(model: onnx.ModelProto) -> onnx.ModelProto:
+    """``model`` with its local functions expanded, as far as onnx can."""
+    if not model.functions:
+        return model
+    try:
+        from onnx import inliner
+
+        return inliner.inline_local_functions(model)
+    except Exception:  # onnx before 1.15, or an invalid function: see _Numbering
+        return model
+
+
+def _nodes_inside(node: onnx.NodeProto) -> List[onnx.NodeProto]:
+    """``node`` and every node of its If/Loop/Scan bodies."""
+    out = [node]
+    for g in _subgraphs(node):
+        for inner in g.node:
+            out.extend(_nodes_inside(inner))
+    return out
+
+
+class _Numbering:
+    """The values of one model, numbered in the order they are computed.
+
+    An operator number stands for everything the result of a node depends on besides its inputs:
+    the operator, the version of its definition, the attributes, which inputs are present, which
+    output it is, and for a random node which draw of the model it is.
+    """
+
+    def __init__(self, space: _Space, model: onnx.ModelProto):
+        self.space = space
+        self.steps: List[str] = []  # see proved_arith.same_computation
+        self.position: Dict[str, int] = {}
+        self.tid: Dict[str, int] = {}
+        self.opsets = {
+            "" if o.domain == "ai.onnx" else o.domain: o.version
+            for o in model.opset_import
+        }
+        self.functions = {(f.domain, f.name) for f in model.functions}
+        self.draws: Dict[tuple, int] = {}
+
+    def add(self, name: str, op: tuple, args: List[str], make) -> int:
+        number = self.space.op_number.setdefault(op, len(self.space.op_number))
+        i = self.space.intern(number, tuple(self.tid[a] for a in args), make)
+        self._define(name, i, [str(number), *(str(self.position[a]) for a in args)])
+        return i
+
+    def constant(self, name: str, arr: np.ndarray) -> int:
+        # onnxsim stores a moved weight as a new one, so a constant is its value, wherever it is from.
+        arr = np.ascontiguousarray(arr)
+        op = (
+            "const",
+            arr.dtype.str,
+            arr.shape,
+            hashlib.sha256(arr.tobytes()).hexdigest(),
+        )
+        return self.add(name, op, [], lambda: _Def("const", value=arr))
+
+    def copy(self, name: str, source: str) -> int:
+        self._define(name, self.tid[source], ["=", str(self.position[source])])
+        return self.tid[source]
+
+    def _define(self, name: str, i: int, step: List[str]) -> None:
+        self.steps.append(" ".join([str(i), *step]))
+        self.position[name] = len(self.steps) - 1
+        self.tid[name] = i
+
+    def _definition(self, node: onnx.NodeProto) -> tuple:
+        """What the name of an operator means here."""
+        domain = "" if node.domain == "ai.onnx" else node.domain
+        if (node.domain, node.op_type) in self.functions:
+            # A function that could not be expanded is not compared with anything.
+            return (domain, node.op_type, "function", id(self))
+        version = self.opsets.get(domain, 1)
+        try:
+            version = onnx.defs.get_schema(node.op_type, version, domain).since_version
+        except Exception:  # not an operator onnx knows: any version may differ
+            pass
+        return (domain, node.op_type, version)
+
+    def _is_random(self, node: onnx.NodeProto) -> bool:
+        if node.op_type != "Dropout":
+            return node.op_type in _NONDETERMINISTIC
+        # Without a training_mode input it passes its input through.
+        return self.opsets.get("", 1) < 7 or (
+            len(node.input) > 2 and node.input[2] != ""
+        )
+
+    def operator(self, node: onnx.NodeProto) -> Tuple[tuple, List[str]]:
+        """The operator number's content, and the inputs including what a body reads."""
+        inside = _nodes_inside(node)
+        # The attributes only hold the names of what an If/Loop/Scan body reads from this graph.
+        captured = sorted(set().union(*(_captured(b) for b in _subgraphs(node))))
+        known = [name for name in captured if name in self.tid]
+        op: tuple = (
+            tuple(self._definition(n) for n in inside),
+            _attr_key(node),
+            tuple(bool(x) for x in node.input),
+            tuple((name, name in self.tid) for name in captured),
+        )
+        if any(self._is_random(n) for n in inside):
+            # The k-th such draw of one model stands for the k-th of the other, and no two draws
+            # of one model are the same.
+            self.draws[op] = self.draws.get(op, 0) + 1
+            op += (self.draws[op],)
+        return op, [x for x in node.input if x] + known
+
+
+def _input_type(vi: onnx.ValueInfoProto) -> Any:
+    if vi.type.HasField("tensor_type"):
+        return vi.type.tensor_type.elem_type
+    return vi.type.SerializeToString(deterministic=True)
+
+
+def _input_types(graph: onnx.GraphProto) -> Dict[str, Any]:
+    inits = {t.name for t in graph.initializer}
+    return {i.name: _input_type(i) for i in graph.input if i.name not in inits}
+
+
 def _index(
     space: _Space, model: onnx.ModelProto, with_shapes: bool = True
 ) -> Dict[str, int]:
-    """Map each tensor name of ``model`` to its id in ``space``."""
+    """Map each tensor name of ``model`` to its id in ``space``. ``space.graphs`` keeps what
+    :func:`_check_numbering` needs."""
     g = model.graph
     shapes = _shapes(model) if with_shapes else {}
-    tid: Dict[str, int] = {}
     inits = {t.name for t in g.initializer}
+    numbering = _Numbering(space, model)
+    tid = numbering.tid
 
     def note(name, i):
         s = shapes.get(name)
@@ -374,54 +491,53 @@ def _index(
             space.dtype.setdefault(i, s[1])
 
     for t in g.initializer:
-        tid[t.name] = space.const(numpy_helper.to_array(t))
-        note(t.name, tid[t.name])
+        note(t.name, numbering.constant(t.name, numpy_helper.to_array(t)))
     for vi in g.input:
         if vi.name in inits:
             continue
-        i = space.intern(("input", vi.name), lambda vi=vi: _Def("input", name=vi.name))
-        tid[vi.name] = i
-        note(vi.name, i)
+        make = lambda vi=vi: _Def("input", name=vi.name)  # noqa: E731
+        op = ("input", vi.name, _input_type(vi))
+        note(vi.name, numbering.add(vi.name, op, [], make))
     for node in g.node:
-        attrs = _attr_key(node)
-        # The attributes only hold the names of what an If/Loop/Scan body reads
-        # from this graph.
-        captured = set().union(*(_captured(b) for b in _subgraphs(node)))
-        attrs += tuple((name, tid.get(name, -1)) for name in sorted(captured))
+        standard = node.domain in ("", "ai.onnx")
+        if standard and node.op_type == "Constant":
+            v = next((a for a in node.attribute if a.name == "value"), None)
+            if v is not None:
+                out = node.output[0]
+                note(out, numbering.constant(out, numpy_helper.to_array(v.t)))
+                continue
+        if standard and node.op_type == "Identity":
+            note(node.output[0], numbering.copy(node.output[0], node.input[0]))
+            continue
+        ins = tuple(tid[x] if x else -1 for x in node.input)
+        moved = _moved_constant(node, ins, space)
+        if moved is not None:
+            note(node.output[0], numbering.constant(node.output[0], moved))
+            continue
+        op, args = numbering.operator(node)
+        attrs = (op, tuple(tid[x] for x in args[sum(1 for x in node.input if x) :]))
         for o_idx, out in enumerate(node.output):
             if not out:
                 continue
-            if node.op_type == "Constant" and not node.domain:
-                v = next((a for a in node.attribute if a.name == "value"), None)
-                if v is not None:
-                    tid[out] = space.const(numpy_helper.to_array(v.t))
-                    note(out, tid[out])
-                    continue
-            ins = tuple(tid[x] if x else -1 for x in node.input)
-            # onnxsim stores a moved weight as a new one. Moving it here too makes
-            # both sides the same constant, with nothing left to prove about it.
-            moved = _moved_constant(node, ins, space)
-            if moved is not None:
-                tid[out] = space.const(moved)
-                note(out, tid[out])
-                continue
-            key = (
-                "op",
-                node.domain,
-                node.op_type,
-                attrs,
-                ins,
-                o_idx,
-            )
-            i = space.intern(
-                key,
-                lambda node=node, ins=ins, o=o_idx: _Def(
+            i = numbering.add(
+                out,
+                ("op", op, o_idx),
+                args,
+                lambda node=node, ins=ins, o=o_idx, attrs=attrs: _Def(
                     "op", node.op_type, node.domain, attrs, ins, o, node=node
                 ),
             )
-            tid[out] = i
             note(out, i)
+    space.graphs.append(numbering.steps)
     return tid
+
+
+def _check_numbering(space: _Space) -> None:
+    """Has machine-checked code confirm that tensors of one id are computed the same way."""
+    first, second = space.graphs
+    classes = [" ".join(map(str, (op, *args))) for op, args in space.key_to_id]
+    if not proved_arith.same_computation(classes, first, second):
+        raise RuntimeError("certify numbered the tensors of the two models wrongly")
 
 
 # --------------------------------------------------------------------------
@@ -1599,13 +1715,15 @@ def certify(
         if total_timeout_ms is None
         else time.monotonic() + total_timeout_ms / 1000.0
     )
-    ta, tb = _index(space, orig, False), _index(space, simplified, False)
-    in_a = {i.name for i in orig.graph.input} - {t.name for t in orig.graph.initializer}
-    in_b = {i.name for i in simplified.graph.input} - {
-        t.name for t in simplified.graph.initializer
-    }
-    if in_a != in_b:
+    orig, simplified = _inlined(orig), _inlined(simplified)
+    in_a, in_b = _input_types(orig.graph), _input_types(simplified.graph)
+    if set(in_a) != set(in_b):
         raise ValueError(f"graph inputs differ: {sorted(in_a)} vs {sorted(in_b)}")
+    other = sorted(name for name in in_a if in_a[name] != in_b[name])
+    if other:
+        raise ValueError(f"graph inputs have other types: {other}")
+    ta, tb = _index(space, orig, False), _index(space, simplified, False)
+    _check_numbering(space)
     out_a = [o.name for o in orig.graph.output]
     out_b = [o.name for o in simplified.graph.output]
     if out_a != out_b:

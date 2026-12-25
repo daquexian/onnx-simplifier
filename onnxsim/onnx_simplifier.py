@@ -8696,6 +8696,8 @@ def _certify_verdict(orig, simplified, kwargs):
         ValueError
     ) as e:  # e.g. inputs/outputs changed on purpose (unused_output, ...)
         return "not-run", str(e)
+    except _certify.proved_arith.ProvedAutogradUnavailable as e:
+        return "not-run", str(e)
     except Exception as e:
         return "error", f"{type(e).__name__}: {e}"
     if report.ok:
