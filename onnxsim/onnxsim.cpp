@@ -249,9 +249,9 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
       shape_inference ? GraphFnChanged([&any_changed, &model_local_functions](
                                            onnx::Graph& graph) {
         onnxsim::ProfiledScope scope("InferShapes");
-        const bool c =
-            onnx::InferShapesOnGraph(graph, onnx::ShapeInferenceOptions(),
-                                     nullptr, model_local_functions);
+        bool c = onnx::InferShapesOnGraph(graph, onnx::ShapeInferenceOptions(),
+                                          nullptr, model_local_functions);
+        c |= RefineReshapeShapesOnGraph(graph);
         any_changed |= c;
         return c;
       })

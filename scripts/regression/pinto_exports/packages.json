@@ -1,0 +1,213 @@
+{
+  "035_BodyPix": {
+    "python": "3.8",
+    "packages_as_of": "2024-01-22",
+    "torch": "2.1.2",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "035_BodyPix/post_process_gen_tools/01_make_mask.py",
+      "035_BodyPix/post_process_gen_tools/02_make_colored_mask.py",
+      "035_BodyPix/post_process_gen_tools/04_make_pose_keypoints.py"
+    ]
+  },
+  "095_centerface": {
+    "python": "3.8",
+    "packages_as_of": "2022-08-26",
+    "torch": "1.12.0",
+    "torch_from": "recorded in the shipped models",
+    "scripts": [
+      "095_centerface/postprocess_gen_tools/make_boxes_scores.py",
+      "095_centerface/postprocess_gen_tools/make_decode.py",
+      "095_centerface/postprocess_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "095_centerface/postprocess_gen_tools/make_nms_outputs_merge.py"
+    ]
+  },
+  "096_RetinaFace": {
+    "python": "3.8",
+    "packages_as_of": "2024-01-09",
+    "torch": "2.1.2",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "096_RetinaFace/post_process_gen_tools/make_boxes_scores.py",
+      "096_RetinaFace/post_process_gen_tools/make_cxcywh_y1x1y2x2.py",
+      "096_RetinaFace/post_process_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "096_RetinaFace/post_process_gen_tools/make_nms_outputs_merge.py",
+      "096_RetinaFace/post_process_gen_tools/make_post_process.py"
+    ]
+  },
+  "115_MoveNet": {
+    "python": "3.8",
+    "packages_as_of": "2022-09-16",
+    "torch": "1.12.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "115_MoveNet/PINTO_Special/make_post-process.py",
+      "115_MoveNet/PINTO_Special/make_workaround_cast.py"
+    ]
+  },
+  "307_YOLOv7": {
+    "python": "3.8",
+    "packages_as_of": "2023-10-04",
+    "torch": "2.1.0",
+    "torch_from": "recorded in the shipped models",
+    "scripts": [
+      "307_YOLOv7/post_process_gen_tools/make_boxes_scores.py",
+      "307_YOLOv7/post_process_gen_tools/make_cxcywh_x1y1x2y2.py",
+      "307_YOLOv7/post_process_gen_tools/make_cxcywh_y1x1y2x2.py",
+      "307_YOLOv7/post_process_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "307_YOLOv7/post_process_gen_tools/make_nms_outputs_merge.py"
+    ]
+  },
+  "308_FastestDet": {
+    "python": "3.8",
+    "packages_as_of": "2022-07-16",
+    "torch": "1.12.0",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "308_FastestDet/make_boxes_scores.py",
+      "308_FastestDet/make_cxcywh_y1x1y2x2.py",
+      "308_FastestDet/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "308_FastestDet/make_nms_outputs_merge.py"
+    ]
+  },
+  "326_YOLOPv2": {
+    "python": "3.8",
+    "packages_as_of": "2022-09-05",
+    "torch": "1.12.0",
+    "torch_from": "recorded in the shipped models",
+    "scripts": [
+      "326_YOLOPv2/post_process_gen_tools/make_boxes_scores.py",
+      "326_YOLOPv2/post_process_gen_tools/make_cxcywh_x1y1x2y2.py",
+      "326_YOLOPv2/post_process_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "326_YOLOPv2/post_process_gen_tools/make_nms_outputs_merge.py"
+    ]
+  },
+  "334_DAMO-YOLO": {
+    "python": "3.8",
+    "packages_as_of": "2022-12-07",
+    "torch": "1.13.0",
+    "torch_from": "recorded in the shipped models",
+    "scripts": [
+      "334_DAMO-YOLO/PINTO_special/make_gather.py",
+      "334_DAMO-YOLO/PINTO_special/make_xyxy2yxyx.py"
+    ]
+  },
+  "337_FreeYOLO": {
+    "python": "3.8",
+    "packages_as_of": "2022-12-14",
+    "torch": "1.13.0",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "337_FreeYOLO/PINTO_special/make_yolo_postprocess.py"
+    ]
+  },
+  "340_Dense-Head-Pose-Estimation": {
+    "python": "3.8",
+    "packages_as_of": "2022-12-31",
+    "torch": "1.13.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "340_Dense-Head-Pose-Estimation/PINTO_special/make_decode_parts.py"
+    ]
+  },
+  "342_ALIKE": {
+    "python": "3.8",
+    "packages_as_of": "2023-01-09",
+    "torch": "1.13.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "342_ALIKE/PINTO_special/make_mnn_matcher.py"
+    ]
+  },
+  "350_P-STMO": {
+    "python": "3.8",
+    "packages_as_of": "2023-02-05",
+    "torch": "1.13.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "350_P-STMO/make_noflip_flip_merge.py"
+    ]
+  },
+  "383_DirectMHP": {
+    "python": "3.8",
+    "packages_as_of": "2023-06-05",
+    "torch": "2.0.0",
+    "torch_from": "recorded in the shipped models",
+    "scripts": [
+      "383_DirectMHP/post_process_gen_tools/make_boxes_scores.py",
+      "383_DirectMHP/post_process_gen_tools/make_cxcywh_y1x1y2x2.py",
+      "383_DirectMHP/post_process_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "383_DirectMHP/post_process_gen_tools/make_nms_outputs_merge.py"
+    ]
+  },
+  "393_RTMPose_WholeBody": {
+    "python": "3.8",
+    "packages_as_of": "2023-07-23",
+    "torch": "2.0.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "393_RTMPose_WholeBody/PINTO_special/make_get_simcc_maximum.py"
+    ]
+  },
+  "399_RetinaFace_MobileNetv2": {
+    "python": "3.8",
+    "packages_as_of": "2023-08-06",
+    "torch": "2.0.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "399_RetinaFace_MobileNetv2/PINTO_special/post_process_gen_tools/make_post_process.py"
+    ]
+  },
+  "420_Gold-YOLO-Hand": {
+    "python": "3.8",
+    "packages_as_of": "2023-10-20",
+    "torch": "2.1.0",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "420_Gold-YOLO-Hand/post_process_gen_tools/make_boxes_scores.py"
+    ]
+  },
+  "426_YOLOX-Body-Head-Hand": {
+    "python": "3.8",
+    "packages_as_of": "2023-12-03",
+    "torch": "2.1.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "426_YOLOX-Body-Head-Hand/post_process_gen_tools/make_boxes_scores.py",
+      "426_YOLOX-Body-Head-Hand/post_process_gen_tools/make_grids.py",
+      "426_YOLOX-Body-Head-Hand/post_process_gen_tools/make_nms_outputs_merge.py"
+    ]
+  },
+  "449_YOLOX-WholeBody12": {
+    "python": "3.8",
+    "packages_as_of": "2024-06-23",
+    "torch": "2.3.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "449_YOLOX-WholeBody12/post_process_gen_tools/make_grids.py"
+    ]
+  },
+  "450_YOLOv9-Wholebody-with-Wheelchair": {
+    "python": "3.8",
+    "packages_as_of": "2024-06-27",
+    "torch": "2.3.1",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_boxes_scores.py",
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_cxcywh_y1x1y2x2.py",
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_final_batch_nums_final_class_nums_final_box_nums.py",
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_grids.py",
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_nms_outputs_merge.py",
+      "450_YOLOv9-Wholebody-with-Wheelchair/yolov9/post_process_gen_tools/make_prep.py"
+    ]
+  },
+  "454_YOLOv9-Wholebody13": {
+    "python": "3.8",
+    "packages_as_of": "2024-07-24",
+    "torch": "2.4.0",
+    "torch_from": "release current on the scripts' date",
+    "scripts": [
+      "454_YOLOv9-Wholebody13/yolov9/post_process_gen_tools/make_boxes_scores.py"
+    ]
+  }
+}

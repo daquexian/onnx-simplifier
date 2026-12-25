@@ -18,6 +18,7 @@
 #include "onnx/common/ir_pb_converter.h"
 #include "onnx/defs/schema.h"
 #include "onnx/shape_inference/implementation.h"
+#include "onnxoptimizer/passes/pass_util.h"
 #include "sym_shape_infer.h"
 #include "sym_value_eval.h"
 
@@ -115,6 +116,80 @@ bool DropContradictedShapesOnGraph(
       }
     }
     d.value->setSizes(std::move(d.sizes));
+  }
+  return changed;
+}
+
+bool RefineReshapeShapesOnGraph(onnx::Graph& g) {
+  static const onnx::Symbol kReshapeOp("Reshape");
+  static const onnx::Symbol kConcatOp("Concat");
+  const auto is_onnx_op = [](const onnx::Node* node, onnx::Symbol kind) {
+    return node->kind() == kind &&
+           (!node->has_domain() || node->domain().empty() ||
+            node->domain() == "ai.onnx");
+  };
+  // The int64 vector `v` holds, with nullopt for each element that is not
+  // constant, or nullopt if not even its length is known.
+  using Elements = std::vector<std::optional<int64_t>>;
+  const auto elements_of = [](const onnx::Value* v) -> std::optional<Elements> {
+    std::vector<int64_t> constant;
+    if (onnx::optimization::GetValueFromInput(v, constant)) {
+      return Elements(constant.begin(), constant.end());
+    }
+    if (v->has_sizes() && v->sizes().size() == 1 && v->sizes()[0].is_int &&
+        v->sizes()[0].dim >= 0) {
+      return Elements(static_cast<size_t>(v->sizes()[0].dim));
+    }
+    return std::nullopt;
+  };
+
+  bool changed = false;
+  for (onnx::Node* node : g.nodes()) {
+    if (!is_onnx_op(node, kReshapeOp) || node->inputs().size() != 2) {
+      continue;
+    }
+    std::optional<Elements> target;
+    const onnx::Node* producer = node->input(1)->node();
+    if (is_onnx_op(producer, kConcatOp)) {
+      target.emplace();
+      for (const onnx::Value* part : producer->inputs()) {
+        const auto elements = elements_of(part);
+        if (!elements) {
+          target.reset();
+          break;
+        }
+        target->insert(target->end(), elements->begin(), elements->end());
+      }
+    } else {
+      target = elements_of(node->input(1));
+    }
+    if (!target) {
+      continue;
+    }
+
+    onnx::Value* output = node->output();
+    std::vector<onnx::Dimension> sizes;
+    bool refined = false;
+    if (output->has_sizes()) {
+      sizes = output->sizes();
+      if (sizes.size() != target->size()) {
+        continue;
+      }
+    } else {
+      sizes.resize(target->size());
+      refined = true;
+    }
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      // 0 and -1 stand for something else than themselves.
+      if (!sizes[i].is_int && (*target)[i].value_or(0) > 0) {
+        sizes[i] = onnx::Dimension(*(*target)[i]);
+        refined = true;
+      }
+    }
+    if (refined) {
+      output->setSizes(std::move(sizes));
+      changed = true;
+    }
   }
   return changed;
 }
