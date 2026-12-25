@@ -20,7 +20,7 @@ inference, the folding of reshape and transpose chains, model metrics and memory
 The last three may answer "unknown". That they answer whenever an answer exists is not claimed.
 
 A coefficient that does not fit 64 bits used to wrap around. Now `+`, `-` and `*` throw `std::overflow_error`, shape
-inference leaves the size unknown, and the questions answer "unknown".
+inference leaves the size unknown. The questions are answered on integers of any size.
 
 ## Integer accumulators
 
@@ -34,6 +34,21 @@ An integer matrix product or convolution sums `b + Σ w_k·d_k` in a 32-bit word
 - `dynamic_accumulator_ranges`: the same for a zero point chosen at run time.
 - `max_safe_depth`, and `MaxSafeInt32Depth()` in C++: the longest sum that cannot wrap whatever the weights are. For
   int8 weights within ±127 and uint8 activations it is 66311, the limit the dynamic quantization passes apply.
+
+## Rescaling an accumulator
+
+A `QLinearMatMul` or `QLinearConv` turns its accumulator into the output type with 32-bit floats:
+`clamp(rint(fl(fl(acc) * m32)) + zero_point)`. What is meant is the same with the exact multiplier `sa * sb / sy` and no
+rounding on the way. `requant_comparison` finds **every** accumulator of a range where the two outputs differ
+(`differ_iff`), and says whether any output is off by more than one step (`within_one_iff`). Both answers are exact.
+`quant_int_verify` reports them as `requant-bit-exact` and `requant-1lsb`.
+
+`product_relative_error` bounds the error of `Cast<float>(acc) * (Xs * Ws)`, the last step of a dynamically quantized
+layer (`product_error`).
+
+The rounding of a float is part of the proof, not assumed: the result has 24 bits, no number of 24 bits is nearer, and
+of two that are equally near it is the even one (`fl_float`, `fl_nearest`, `fl_even`). Exponents have no limits in the
+model, so a multiplier outside 2^-64 to 2^64 is refused; within, no product leaves the normal floats.
 
 ## Loops
 
@@ -78,8 +93,9 @@ elements.
   `model_info.py`); the lifetimes of tensors and which operators may work in place (`memory_planning.cpp`); the
   attributes of the operators in a chain (`ported_view_lattice.cpp`).
 - Two plain numbers, and `x + 0` or `x * 1`, are computed in C++ without a call, with a check for overflow.
-- The rest of `quant_int_verify`: the rescaling of an accumulator to its output type, which is floating point; the model
-  of saturating AVX2 kernels; and that the runtime computes the integer sum at all.
+- The rest of `quant_int_verify`: which input reaches an accumulator; the model of saturating AVX2 kernels; and that the
+  runtime sums and rescales the way described here at all. `tests/test_quant_int_verify.py` compares that with
+  onnxruntime.
 - The answers to short requests are kept and given again (`proved_arith.cpp`); that lookup is C++.
 - nfcxx's compiler. Its output is compared with Lean's own compiler on fixed requests
   (nfcxx's `tests/lean-pathb/arith/run.sh`).
@@ -90,6 +106,7 @@ MSVC builds have no proved library. There the C++ in the `unproved` namespaces r
 to the proved code on 20,000 random pairs of polynomials and `proved_graph_test` on 40,000 loops, 4,000 memory plans and
 20,000 chains (it also runs the loops and looks for tensors that overlap). `onnxsim.proved_arith` raises
 `ProvedAutogradUnavailable`. One difference is allowed: after a Reshape that has to copy, the C++ gives up on more than
-`max_elements` elements at every later step, the proved code only at the copy.
+`max_elements` elements at every later step, the proved code only at the copy. And a question about symbolic sizes stays
+"unknown" there when it needs more than 64 bits.
 
 The pure-Python `fold_view_chains_py` is not proved. It is the reference the tests compare with.

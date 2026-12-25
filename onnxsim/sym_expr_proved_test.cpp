@@ -100,7 +100,10 @@ int main() {
   Check(Overflows([&] { return big + SymExpr(1); }), "max + 1 fits?");
   Check(Overflows([&] { return big * SymExpr(-3); }), "max * -3 fits?");
   Check((big * n - big * n).is_zero(), "max*N - max*N");
-  Check(!onnxsim::TryCompare(SymExpr(-2) * n, big * n), "order past 64 bits");
+  // The difference has a coefficient beyond 64 bits; the library has integers
+  // of any size, so it can tell.
+  const auto below = onnxsim::TryCompare(SymExpr(-2) * n, big * n);
+  Check(below && *below < 0, "order past 64 bits");
   Check((n + n).str() == "2*N", "a call after a refused one");
   std::puts("the proved arithmetic agrees with the C++ on 20000 pairs");
 }

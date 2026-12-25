@@ -1,4 +1,4 @@
-"""Machine-checked arithmetic for integer accumulators.
+"""Machine-checked arithmetic for integer accumulators and their rescaling.
 
 An integer matrix product or convolution sums ``b + sum_k w_k * d_k`` in a
 32-bit word that wraps around. The functions here give the least and greatest
@@ -9,12 +9,17 @@ any length: the range holds every sum and both its ends are reached
 the wrapping machine is right for every activation (``noWrap_iff``). The proved
 definitions are what runs, from the library :mod:`onnxsim.proved_grad` uses.
 
+:func:`requant_comparison` finds every accumulator that a runtime's 32-bit
+float multiply rescales to another output than exact arithmetic
+(``lean/Arith/Requant.lean``, ``differ_iff`` and ``within_one_iff``).
+
 Not covered by the proof: this file, which adds up the positive and the
 negative weights of each channel and hands the two sums over.
 ``docs/proved-arith.md`` has the whole picture.
 """
 
-from typing import List, NamedTuple, Sequence
+from fractions import Fraction
+from typing import List, NamedTuple, Sequence, Tuple
 
 import numpy as np
 
@@ -25,10 +30,13 @@ __all__ = [
     "DynamicRange",
     "ProvedAutogradUnavailable",
     "Range",
+    "RequantComparison",
     "accumulator_ranges",
     "dynamic_accumulator_ranges",
     "max_safe_depth",
     "padded_accumulator_ranges",
+    "product_relative_error",
+    "requant_comparison",
 ]
 
 
@@ -52,6 +60,15 @@ class DynamicRange(NamedTuple):
     hi: int
     zero_point_at_hi: int
     fits_int32: bool
+
+
+class RequantComparison(NamedTuple):
+    within_one: bool  # no accumulator gives an output that is off by more than one
+    differ: List[Tuple[int, int]]  # disjoint, ascending, both ends included
+
+    def total(self) -> int:
+        """How many accumulators give another output than the ideal one."""
+        return sum(hi - lo + 1 for lo, hi in self.differ)
 
 
 def _ask(head: str, lines: Sequence[str] = ()) -> List[List[int]]:
@@ -98,10 +115,51 @@ def dynamic_accumulator_ranges(
     """The range of ``sum_k w_k * (x_k - z)`` over every ``x_k`` in ``[0, top]``
     and every zero point ``z`` in ``[zp_lo, zp_hi]``, one for the whole sum."""
     rows = _ask(f"dynamic {top} {zp_lo} {zp_hi}", _channels(weights, np.zeros(1)))
-    return [DynamicRange(*numbers, bool(fits)) for *numbers, fits in rows]
+    return [
+        DynamicRange(lo, z_lo, hi, z_hi, bool(fits))
+        for lo, z_lo, hi, z_hi, fits in rows
+    ]
 
 
 def max_safe_depth(max_weight: int, max_activation: int) -> int:
     """How many products with ``|w| <= max_weight`` and ``|d| <= max_activation``
     a 32-bit accumulator can sum without ever wrapping. Exact: one more can wrap."""
     return _ask(f"depth {max_weight} {max_activation}")[0][0]
+
+
+def requant_comparison(
+    channels: Sequence[Tuple[Fraction, Fraction, int, int]],
+    zero_point: int,
+    qmin: int,
+    qmax: int,
+) -> List[RequantComparison]:
+    """Where ``clamp(rint(fl(fl(acc) * m32)) + zero_point)``, with ``fl`` the
+    rounding to a 32-bit float, is not ``clamp(rint(acc * m) + zero_point)``.
+    ``rint`` rounds half to even.
+
+    A channel is ``(m, m32, lo, hi)``: the exact multiplier, the float one, and
+    the range of its accumulators, which are 32-bit integers. ``m32`` must be
+    between 2**-64 and 2**64; no product then leaves the range of normal floats.
+    Raises ``ValueError`` otherwise.
+    """
+    lines = [
+        f"{m32.numerator} {m32.denominator} {m.numerator} {m.denominator} {lo} {hi}"
+        for m, m32, lo, hi in channels
+    ]
+    answers = []
+    for within_one, *ends in _ask(f"requant {qmin} {qmax} {zero_point}", lines):
+        gaps: List[Tuple[int, int]] = []
+        for lo, hi in sorted(zip(ends[::2], ends[1::2])):
+            if gaps and lo <= gaps[-1][1]:
+                gaps[-1] = (gaps[-1][0], max(hi, gaps[-1][1]))
+            else:
+                gaps.append((lo, hi))
+        answers.append(RequantComparison(bool(within_one), gaps))
+    return answers
+
+
+def product_relative_error(max_accumulator: int) -> Fraction:
+    """A bound for the relative error of ``fl(fl(acc) * fl(s))`` against
+    ``acc * s``, for every ``s`` and every ``|acc| <= max_accumulator``."""
+    numerator, denominator = _ask(f"product {max_accumulator}")[0]
+    return Fraction(numerator, denominator)

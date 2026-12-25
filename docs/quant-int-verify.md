@@ -116,7 +116,7 @@ weight-fidelity soundness proved
 | kind | severity | claim |
 |---|---|---|
 | `no-wrap` | soundness | for every input the layer can receive, the int32 accumulator stays inside `[-2**31, 2**31-1]` |
-| `requant-1lsb` | soundness | (`QLinear*`) wherever the integer output differs from the ideal real-arithmetic requantization, it differs by exactly one step, never more |
+| `requant-1lsb` | soundness | (`QLinear*`) wherever the integer output differs from the ideal real-arithmetic requantization, it differs by exactly one step, never more ([machine-checked](proved-arith.md#rescaling-an-accumulator)) |
 | `dynamic-rel-error` | soundness | (dynamic chain) `Cast<float>(acc) * (Xs * Ws)` is within a stated relative error of the exact `acc * Xs * Ws`, for every operand value |
 | `weight-fidelity` | soundness | (needs `reference_model`) every integer weight is the round-to-nearest quantization of a reference weight |
 | `requant-bit-exact` | informational | the fp32 requantization equals the ideal one for every reachable accumulator, or else a reachable *tie hazard* is listed |

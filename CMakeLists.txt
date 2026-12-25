@@ -288,8 +288,12 @@ if (ONNXSIM_PROVED_AUTOGRAD)
   set(ONNXSIM_PROVED_MODULE "${CMAKE_CURRENT_BINARY_DIR}/proved_autograd/module.c")
   if (EXISTS "${ONNXSIM_PROVED_DIR}/module.c")
     set(ONNXSIM_PROVED_MODULE "${ONNXSIM_PROVED_DIR}/module.c")
-  elseif (NOT EXISTS "${ONNXSIM_PROVED_MODULE}"
-          OR "${ONNXSIM_PROVED_DIR}/module.c.xz" IS_NEWER_THAN "${ONNXSIM_PROVED_MODULE}")
+  else()
+    # Configure again, and unpack again, when a new module is checked in.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ONNXSIM_PROVED_DIR}/module.c.xz")
+  endif()
+  if (NOT EXISTS "${ONNXSIM_PROVED_DIR}/module.c" AND (NOT EXISTS "${ONNXSIM_PROVED_MODULE}"
+          OR "${ONNXSIM_PROVED_DIR}/module.c.xz" IS_NEWER_THAN "${ONNXSIM_PROVED_MODULE}"))
     # The module is checked in compressed (it is 60 MB of generated C).
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/proved_autograd")
     find_program(ONNXSIM_XZ xz)
@@ -332,6 +336,13 @@ if (ONNXSIM_PROVED_AUTOGRAD)
     PROPERTIES COMPILE_DEFINITIONS "${ONNXSIM_PROVED_DEFS}"
                INCLUDE_DIRECTORIES "${ONNXSIM_PROVED_RUNTIME}"
                SKIP_UNITY_BUILD_INCLUSION ON)
+  if (EMSCRIPTEN AND ONNXSIM_PYTHON)
+    # Pyodide's main module is built with WebAssembly exceptions, and has none
+    # of the functions the other kind of setjmp calls (scripts/build_proved_autograd.sh
+    # builds the library by itself the same way).
+    set_source_files_properties("${ONNXSIM_PROVED_RUNTIME}/leanrt.c" PROPERTIES
+                                COMPILE_OPTIONS "-fwasm-exceptions;-sSUPPORT_LONGJMP=wasm")
+  endif()
   # One function per Lean definition, 60 MB of them: -O1 is what the bundle's
   # own build.sh uses, and more only costs build time.
   set_source_files_properties("${ONNXSIM_PROVED_MODULE}" PROPERTIES

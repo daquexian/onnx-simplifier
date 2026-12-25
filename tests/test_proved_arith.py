@@ -7,6 +7,7 @@ that the right numbers go in and come back in the right places.
 import itertools
 import subprocess
 import sys
+from fractions import Fraction
 
 import numpy as np
 import onnx
@@ -82,9 +83,6 @@ def test_what_is_refused():
         proved_arith.accumulator_ranges(w, 3, 2)
     with pytest.raises(ValueError, match="channels"):
         proved_arith.accumulator_ranges(w[0], 0, 1)
-    # beyond 64 bits the library ends the call; it does not wrap
-    with pytest.raises(RuntimeError, match="64 bits"):
-        proved_arith.accumulator_ranges(w * 2**61, 0, 2**20)
     assert proved_arith.accumulator_ranges(w, 0, 1)[0] == (0, 2, True)
 
 
@@ -170,3 +168,62 @@ def test_a_tensor_read_only_inside_a_branch_stays_alive():
     assert model_info._names_read(nodes["y"]) == {"c", "a", "d"}
     info = model_info.ModelInfo(model)
     assert info._peak_memory_footprint(model.graph) == info.memory_footprint
+
+
+def test_numbers_beyond_64_bits_are_exact():
+    w = np.full((1, 2), 2**61, np.int64)
+    assert proved_arith.accumulator_ranges(w, -3, 2**20)[0] == (
+        -3 * 2**62,
+        2**82,
+        False,
+    )
+
+
+def test_requant_comparison_against_every_accumulator():
+    rng = np.random.default_rng(11)
+    off_by_two = 0
+    for trial in range(12):
+        qmin, qmax = [(0, 255), (-128, 127), (-32768, 32767)][trial % 3]
+        zy = int(rng.integers(qmin, qmax + 1))
+        channels, floats = [], []
+        for _ in range(3):
+            sa, sb, sy = (np.float32(2.0 ** rng.uniform(-6, 1)) for _ in range(3))
+            if rng.random() < 0.5:  # exact ties
+                sa, sb, sy = np.float32(0.25), np.float32(0.5), np.float32(1)
+            m = Fraction(float(sa)) * Fraction(float(sb)) / Fraction(float(sy))
+            m32 = np.float32(np.float32(sa * sb) / sy)
+            if rng.random() < 0.3:  # a wrong multiplier: outputs that are far off
+                m32 = np.float32(m32 * 1.1)
+            lo = int(rng.integers(-(2**31), 2**31 - 20000))
+            if rng.random() < 0.8:
+                lo = int(rng.integers(-15000, 0))
+            channels.append((m, Fraction(float(m32)), lo, lo + 15000))
+            floats.append(m32)
+        answers = proved_arith.requant_comparison(channels, zy, qmin, qmax)
+        for (m, _, lo, hi), m32, answer in zip(channels, floats, answers):
+            acc = np.arange(lo, hi + 1, dtype=np.int64)
+            got = np.rint(acc.astype(np.float32) * m32).astype(np.int64) + zy
+            # round half to even in exact integers
+            n, d = acc.astype(object) * m.numerator, m.denominator
+            q, r2 = n // d, 2 * (n % d)
+            want = (q + ((r2 > d) | ((r2 == d) & (q % 2 == 1)))).astype(np.int64) + zy
+            got, want = np.clip(got, qmin, qmax), np.clip(want, qmin, qmax)
+            listed = [a for lo, hi in answer.differ for a in range(lo, hi + 1)]
+            assert listed == acc[got != want].tolist()
+            assert answer.total() == len(listed)
+            assert answer.within_one == bool(np.abs(got - want).max() <= 1)
+            off_by_two += not answer.within_one
+    assert off_by_two > 0
+
+
+def test_requant_comparison_refuses_multipliers_outside_the_model():
+    one = Fraction(1)
+    for m32 in (Fraction(0), Fraction(1, 2**65), Fraction(2**65)):
+        with pytest.raises(ValueError):
+            proved_arith.requant_comparison([(one, m32, 0, 1)], 0, 0, 255)
+
+
+def test_product_relative_error_is_three_roundings():
+    u = Fraction(1, 2**24)
+    assert proved_arith.product_relative_error(2**24) == (1 + u) ** 2 - 1
+    assert proved_arith.product_relative_error(2**24 + 1) == (1 + u) ** 3 - 1

@@ -32,15 +32,10 @@ std::string Call(const std::string& request) {
       request.size() <= kSmall
           ? leanrt_call_string_here(request.data(), request.size(), &length)
           : leanrt_call_string(request.data(), request.size(), &length);
-  // The library computes with 64-bit integers and ends the call at the first
-  // result that needs more; nothing else ends one.
-  if (raw == nullptr) {
-    const std::string why = leanrt_last_panic();
-    throw std::overflow_error(
-        why.find("64 bits") != std::string::npos
-            ? "symbolic arithmetic: a number does not fit 64 bits"
-            : "symbolic arithmetic: " + why);
-  }
+  // The library's integers have any size. Only a lack of memory ends a call.
+  if (raw == nullptr)
+    throw std::runtime_error(std::string("proved arithmetic: ") +
+                             leanrt_last_panic());
   std::string answer(raw, length);
   leanrt_free_string(raw);
   if (answer.compare(0, 3, "ok\n") == 0) return answer.substr(3);
