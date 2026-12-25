@@ -1572,6 +1572,154 @@ ConstantNodePartitionGraph GetConstantNodesOnGraph(
   return partition;
 }
 
+// Moves constants that would bloat the model from `partition.const_nodes` to
+// its deferred outputs: they stay in the graph as the nodes that compute them,
+// and nodes that reduce them to something small can still fold.
+//
+// Exporters spell `x[:, :, i, :, i:] = y` as a ScatterND whose indices are
+// built with Expand and Concat from a few hundred bytes. Folding stores every
+// index table, and a cost volume has one or more per disparity: this took
+// SRHNet from 160 MB to 1.2 GB and W-Stereo-Disp past protobuf's 2 GB limit.
+//
+// A constant counts as growth if it is both big and much bigger than what it is
+// computed from. A few of those (masks, position grids) are worth storing for
+// the simpler graph, so they are only deferred if they are over the caller's
+// own threshold, or add up to more than kGrowthBudget.
+void DeferGrowthOnGraph(onnx::Graph& g,
+                        const std::vector<onnx::Node*>& node_ptrs,
+                        size_t threshold,
+                        ConstantNodePartitionGraph& partition) {
+  constexpr size_t kGrowthBudget = size_t(100) << 20;
+  constexpr size_t kGrowthFactor = 10;
+  // Below this, one constant is simpler than the nodes that compute it.
+  const size_t min_bytes = std::min(size_t(1) << 20, threshold);
+  // The same for what only the deferred nodes read, such as an Expand under a
+  // Concat. Shape computations stay below it and are folded.
+  constexpr size_t kMinIntermediateBytes = 4096;
+
+  const std::unordered_set<onnx::Node*> const_nodes(
+      partition.const_nodes.begin(), partition.const_nodes.end());
+  const auto is_deferred = [&partition](onnx::Node* node) {
+    return std::any_of(
+        node->outputs().begin(), node->outputs().end(),
+        [&partition](onnx::Value* v) {
+          return partition.deferred_outputs.count(v->uniqueName()) > 0;
+        });
+  };
+
+  // Bytes stored in the model that each computed constant derives from. Shared
+  // sources count more than once, which only makes growth harder to claim.
+  std::unordered_map<onnx::Node*, size_t> source_bytes;
+  const auto grows = [&source_bytes](onnx::Node* node, size_t min) {
+    const size_t bytes = EstimateOutputBytesOnGraph(node);
+    return bytes > min && bytes / kGrowthFactor > source_bytes.at(node);
+  };
+  std::vector<onnx::Node*> stored;
+  size_t stored_bytes = 0;
+  size_t largest = 0;
+  for (onnx::Node* node : node_ptrs) {
+    const bool folds = const_nodes.count(node) > 0;
+    if (!folds && !is_deferred(node)) continue;
+    size_t sources = 0;
+    for (onnx::Value* input : node->inputs()) {
+      const auto it = source_bytes.find(input->node());
+      if (it != source_bytes.end()) {
+        sources += it->second;
+      } else if (input->node()->kind() == onnx::kConstant) {
+        sources += EstimateOutputBytesOnGraph(input->node());
+      } else if (const onnx::Tensor* t =
+                     g.getInitializer(input->uniqueName())) {
+        size_t bytes = size_of_dtype(
+            static_cast<onnx::TensorProto::DataType>(t->elem_type()));
+        for (int64_t d : t->sizes()) bytes *= static_cast<size_t>(d);
+        sources += bytes;
+      }
+    }
+    source_bytes[node] = sources;
+    // What only other constants read is dropped once they are folded.
+    if (!folds || node->outputs().size() != 1 || HasSubgraphAttr(node) ||
+        node->kind() == onnx::kConstant || !grows(node, min_bytes)) {
+      continue;
+    }
+    const auto uses = node->output()->uses();
+    if (std::any_of(uses.begin(), uses.end(), [&](const onnx::Use& use) {
+          return const_nodes.count(use.user) == 0 && !is_deferred(use.user);
+        })) {
+      const size_t bytes = EstimateOutputBytesOnGraph(node);
+      stored.push_back(node);
+      stored_bytes += bytes;
+      largest = std::max(largest, bytes);
+    }
+  }
+  if (stored_bytes <= kGrowthBudget && largest <= threshold) return;
+
+  std::unordered_set<onnx::Node*> deferred;
+  for (onnx::Node* node : stored) {
+    if (stored_bytes > kGrowthBudget ||
+        EstimateOutputBytesOnGraph(node) > threshold) {
+      deferred.insert(node);
+    }
+  }
+  // Backwards, so that every reader is decided before what it reads.
+  for (auto it = partition.const_nodes.rbegin();
+       it != partition.const_nodes.rend(); ++it) {
+    onnx::Node* node = *it;
+    if (deferred.count(node) > 0 || node->outputs().size() != 1 ||
+        HasSubgraphAttr(node) || node->kind() == onnx::kConstant ||
+        !grows(node, kMinIntermediateBytes)) {
+      continue;
+    }
+    const auto uses = node->output()->uses();
+    if (std::any_of(uses.begin(), uses.end(), [&](const onnx::Use& use) {
+          return deferred.count(use.user) > 0;
+        })) {
+      deferred.insert(node);
+    }
+  }
+  for (onnx::Node* node : deferred) {
+    partition.deferred_outputs.insert(node->output()->uniqueName());
+  }
+  partition.const_nodes.erase(
+      std::remove_if(
+          partition.const_nodes.begin(), partition.const_nodes.end(),
+          [&deferred](onnx::Node* node) { return deferred.count(node) > 0; }),
+      partition.const_nodes.end());
+}
+
+// Puts off folding what is computed from a deferred node and has no static
+// shape yet, so that DeferGrowthOnGraph gets to see its size: the shape an
+// Expand reads is often a constant folded in this same round, and shape
+// inference runs before the next one. Only while something else folds, or there
+// is no next round.
+void PostponeUnknownSizesOnGraph(ConstantNodePartitionGraph& partition) {
+  std::unordered_set<std::string> postponed;
+  std::vector<onnx::Node*> rest;
+  for (onnx::Node* node : partition.const_nodes) {
+    const bool unknown = std::any_of(
+        node->outputs().begin(), node->outputs().end(), [](onnx::Value* out) {
+          return !out->has_sizes() ||
+                 std::any_of(
+                     out->sizes().begin(), out->sizes().end(),
+                     [](const onnx::Dimension& d) { return !d.is_int; });
+        });
+    const bool reads_deferred = std::any_of(
+        node->inputs().begin(), node->inputs().end(), [&](onnx::Value* v) {
+          return partition.deferred_outputs.count(v->uniqueName()) > 0 ||
+                 postponed.count(v->uniqueName()) > 0;
+        });
+    if (unknown && reads_deferred && !HasSubgraphAttr(node)) {
+      for (onnx::Value* out : node->outputs()) {
+        postponed.insert(out->uniqueName());
+      }
+    } else {
+      rest.push_back(node);
+    }
+  }
+  if (rest.empty()) return;
+  partition.const_nodes = std::move(rest);
+  partition.deferred_outputs.insert(postponed.begin(), postponed.end());
+}
+
 // Graph-native counterpart of RunOps: builds the throwaway sub-model from
 // Graph Node/Value/Tensor objects. Each constant feed is encoded into its
 // own owned TensorProto (encodeTensor copies its bytes once) and handed to
@@ -2001,6 +2149,8 @@ bool _FoldConstantOnGraph(const ModelExecutor& executor, onnx::Graph& g,
   {
     onnxsim::ProfiledScope analysis_scope("GetConstantNodes");
     partition = GetConstantNodesOnGraph(g, node_ptrs);
+    DeferGrowthOnGraph(g, node_ptrs, config.tensor_size_threshold, partition);
+    PostponeUnknownSizesOnGraph(partition);
   }
   const auto& const_nodes = partition.const_nodes;
   if (const_nodes.empty()) {
