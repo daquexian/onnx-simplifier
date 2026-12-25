@@ -24,6 +24,8 @@ on:
       - "scripts/test_rust_package_standalone.sh"
       - "scripts/convertmodel/test/model.onnx"
       - "tests/data/fitq_converter/**"
+      - "tests/_gguf_file.py"
+      - "tests/test_c_api_runtime_ort.py"
       - ".github/workflows/rust.yml"
   pull_request:
     paths: *rust-paths
@@ -153,6 +155,44 @@ jobs:
             --workdir "${RUNNER_TEMP}/rust-standalone-native" \
             --lib-dir auto \
             --model scripts/convertmodel/test/model.onnx
+
+  # The C library with ONNXSIM_RUNTIME_ORT, which needs no ONNX Runtime to build
+  # and opens the pip package's when it runs.
+  runtime-ort:
+    name: C library, ONNX Runtime loaded at run time
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "on"
+      ACTIONS_CACHE_SERVICE_V2: "on"
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          cmake -B build -G Ninja \
+            -DONNXSIM_C_API=ON \
+            -DONNXSIM_RUNTIME_ORT=ON \
+            -DONNXSIM_PYTHON=OFF \
+            -DONNXSIM_NON_CORE_FEATURES=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          cmake --build build --target onnxsim_c
+      - name: Test
+        env:
+          ONNXSIM_C_LIBRARY: ${{ github.workspace }}/build/libonnxsim_c.so
+        run: |
+          pip install pytest numpy onnx onnxruntime
+          pytest -v tests/test_c_api_runtime_ort.py
 
   # Publish onnxsim-sys and onnxsim to crates.io once a GitHub release is
   # published, gated on the lint, package and build jobs passing first. See

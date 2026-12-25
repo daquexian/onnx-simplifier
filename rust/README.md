@@ -177,6 +177,22 @@ three modes:
    ONNXSIM_PREBUILT_ORT=1 ONNXSIM_ORT_HOME=/path/to/onnxruntime-linux-x64-1.32.0 cargo build
    ```
 
+   **No ONNX Runtime at build time.** With `ONNXSIM_RUNTIME_ORT=1` nothing of
+   ONNX Runtime is built, downloaded or linked. The library opens the ONNX Runtime
+   shared library (1.16 or later) of the machine it runs on when it first needs to
+   fold constants:
+
+   ```sh
+   ONNXSIM_RUNTIME_ORT=1 cargo build
+   # at run time; without it, libonnxruntime.so.1 on the loader's search path:
+   export ONNXSIM_ORT_LIBRARY=/path/to/libonnxruntime.so
+   ```
+
+   The one in the `onnxruntime` pip package
+   (`onnxruntime/capi/libonnxruntime.so.*`) works. If none can be loaded,
+   simplifying returns an error that says so. Calls that pass an executor or turn
+   constant folding off never load it.
+
 2. **Pre-built library.** If you already have `onnxsim_c` (and its dependencies)
    built, point the build script at the directory (or directories, `:`-separated)
    holding the shared libraries:
@@ -195,7 +211,8 @@ three modes:
    Add `-DONNXSIM_PREBUILT_ORT=ON` to link an official ONNX Runtime release
    (downloaded and cached under the build tree) instead of compiling it from
    source. `-DONNXSIM_ORT_VERSION=<ver>` pins the release and
-   `-DONNXSIM_ORT_HOME=<dir>` reuses an already-extracted one.
+   `-DONNXSIM_ORT_HOME=<dir>` reuses an already-extracted one. Or add
+   `-DONNXSIM_RUNTIME_ORT=ON` to load it at run time instead, as above.
 
 3. **Skip building** (for `cargo check` / docs.rs). Set `ONNXSIM_NO_BUILD=1`
    (docs.rs sets `DOCS_RS` automatically). The crate type-checks but cannot be
@@ -217,6 +234,7 @@ covers exactly that situation.
 | `ONNXSIM_SOURCE_DIR`      | Override the onnxsim C++ source path (default `../..`).  |
 | `ONNXSIM_SKIP_ORT_DOWNLOAD` | Forbid the automatic ONNX Runtime source download.    |
 | `ONNXSIM_PREBUILT_ORT`    | Link a prebuilt ONNX Runtime release instead of building it. |
+| `ONNXSIM_RUNTIME_ORT`     | Load ONNX Runtime at run time; nothing to build or link. |
 | `ONNXSIM_ORT_VERSION`     | Prebuilt release version to fetch (default `1.32.0`).    |
 | `ONNXSIM_ORT_HOME`        | Use an already-extracted prebuilt release (no download). |
 | `ONNXSIM_ORT_URL`         | Override the prebuilt release download URL.              |

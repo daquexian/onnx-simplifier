@@ -31,6 +31,9 @@ int main(int argc, char** argv) {
   onnx::ModelProto model;
   onnx::LoadProtoFromPath(input_model_filename, model);
 
+#ifdef ONNXSIM_RUNTIME_ORT
+  if (!no_sim) EnsureBuiltinModelExecutor();
+#endif
   onnx::ModelProto simplified = Simplify(
 #ifdef ONNXSIM_WASM_HOOKABLE_EXECUTOR
       *GetJsModelExecutor(), model,
