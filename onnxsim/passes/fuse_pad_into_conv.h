@@ -16,6 +16,7 @@
 // the pass handles the case when Pad is zero-padding the input
 // (i.e. mode=constant and Constant_value=0)
 
+#include <algorithm>
 #include <numeric>
 
 #include "onnx/defs/tensor_util.h"
@@ -41,8 +42,12 @@ struct FusePadIntoConv final : public PredicateBasedPass {
                     NodeDestroyType& destroy_current) override {
     destroy_current = NodeDestroyType::DestroyZero;
 
-    // check if Pad is only used by Conv
-    if (n->inputs()[0]->uses().size() > 1) {
+    // Only worth it if the Pad goes away, so every use must be the data input
+    // of a Conv; each of them takes the padding over on its own visit.
+    const auto pad_uses = n->input(0)->uses();
+    if (std::any_of(pad_uses.begin(), pad_uses.end(), [](const Use& use) {
+          return !CheckKind(use.user, kConv) || use.offset != 0;
+        })) {
       return false;
     }
 
@@ -148,7 +153,9 @@ struct FusePadIntoConv final : public PredicateBasedPass {
 
     conv->is_(kpads, std::move(conv_pads));
     conv->replaceInput(0, pad->inputs()[0]);
-    pad->destroy();
+    if (pad->output()->uses().empty()) {
+      pad->destroy();
+    }
 
     return true;
   }

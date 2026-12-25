@@ -32,6 +32,13 @@ bool DropContradictedShapesOnGraph(
     onnx::Graph& g, const onnx::shape_inference::ModelLocalFunctionsMap&
                         model_local_functions = {});
 
+// Give the output of every Reshape in `g` whose target is only partly constant,
+// such as Concat([1], h, w, [16]), the rank and the static dims that the target
+// does tell. ONNX's own inference gives such a Reshape no shape at all, which
+// then hides the static dims from everything downstream. Returns whether
+// anything changed.
+bool RefineReshapeShapesOnGraph(onnx::Graph& g);
+
 // Rewrite every node of `model` whose lone output is provably a fully static
 // shape-derived value into a `Constant` node, so the ordinary constant folder
 // and optimizer can take it from there. Mutates `model` in place; a no-op

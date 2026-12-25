@@ -24,8 +24,9 @@
 // standalone Mul -- most commonly the multiplicative half of a BatchNorm
 // written as ``Conv -> Mul -> Add``. Once the Mul is folded in, the following
 // bias Add is picked up by fuse_add_bias_into_conv, collapsing the whole affine
-// tail into the Conv. Only Conv (not ConvTranspose) is handled, because its
-// weight layout puts the output channel on axis 0.
+// tail into the Conv. A ConvTranspose works the same way, except that its
+// weight has the output channel on axis 1, divided by the group count; only
+// group 1 is handled for it.
 
 #include <numeric>
 #include <vector>
@@ -52,8 +53,8 @@ struct FuseMulIntoConv final : public PredicateBasedPass {
   static int ConvOperandIndex(Node* mul) {
     for (int i = 0; i < 2; ++i) {
       Value* v = mul->inputs()[i];
-      if (v->node()->kind() == kConv && v->uses().size() == 1 &&
-          IsConstantTensor(v->node(), 1)) {
+      if ((v->node()->kind() == kConv || v->node()->kind() == kConvTranspose) &&
+          v->uses().size() == 1 && IsConstantTensor(v->node(), 1)) {
         return i;
       }
     }
@@ -94,13 +95,20 @@ struct FuseMulIntoConv final : public PredicateBasedPass {
       return false;
     }
 
-    // Conv weight is [C_out, C_in / groups, k...]; the output channel is axis
-    // 0.
+    // Conv weight is [C_out, C_in / groups, k...], and ConvTranspose weight is
+    // [C_in, C_out / groups, k...].
+    const bool is_transpose = conv->kind() == kConvTranspose;
+    if (is_transpose &&
+        GetValueFromAttrWithDefault(conv, Symbol("group"),
+                                    static_cast<int64_t>(1)) != 1) {
+      return false;
+    }
     const auto& w_sizes = weight_t->sizes();
     if (w_sizes.size() < 2) {
       return false;
     }
-    const int64_t C = w_sizes[0];
+    const int64_t channel_axis = is_transpose ? 1 : 0;
+    const int64_t C = w_sizes[channel_axis];
     const int64_t w_rank = static_cast<int64_t>(w_sizes.size());
 
     // Validate that `scale` scales the Conv output per output channel: a scalar
@@ -180,11 +188,11 @@ struct FuseMulIntoConv final : public PredicateBasedPass {
         scale_1d = reshape->output();
       }
       bias_scale = scale_1d;
-      // Broadcast [C] -> [C, 1, ..., 1] so it multiplies the weight per
-      // channel.
+      // Broadcast [C] -> [C, 1, ..., 1], with as many ones as the weight has
+      // axes after the channel's, so it multiplies the weight per channel.
       weight_scale = scale_1d;
-      if (w_rank > 1) {
-        std::vector<int64_t> axes(w_rank - 1);
+      if (w_rank - 1 > channel_axis) {
+        std::vector<int64_t> axes(w_rank - 1 - channel_axis);
         std::iota(axes.begin(), axes.end(), 1);
         Node* unsqueeze = graph.create(kUnsqueeze, 1);
         unsqueeze->addInput(scale_1d);

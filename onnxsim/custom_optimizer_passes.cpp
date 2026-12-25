@@ -29,6 +29,7 @@
 #include "passes/eliminate_loop_with_const_trip_count.h"
 #include "passes/eliminate_nop_dropout.h"
 #include "passes/eliminate_nop_reduce.h"
+#include "passes/eliminate_nop_slice.h"
 #include "passes/eliminate_nop_softmax.h"
 #include "passes/eliminate_optional_get_element.h"
 #include "passes/eliminate_optional_has_element.h"
@@ -39,12 +40,15 @@
 #include "passes/eliminate_sequence_length_construct.h"
 #include "passes/eliminate_shape_op.h"
 #include "passes/eliminate_slice_after_shape.h"
+#include "passes/eliminate_unit_transpose_before_reshape.h"
+#include "passes/eliminate_where_shape_is_minus_one.h"
 #include "passes/explicit_auto_pad.h"
 #include "passes/explicit_conv_padding.h"
 #include "passes/extract_constant_to_initializer.h"
 #include "passes/float16_to_float32.h"
 #include "passes/fp6_llm.h"
 #include "passes/fuse_add_bias_into_conv.h"
+#include "passes/fuse_add_into_conv_bias.h"
 #include "passes/fuse_attention.h"
 #include "passes/fuse_bn_into_conv.h"
 #include "passes/fuse_consecutive_mul.h"
@@ -53,6 +57,7 @@
 #include "passes/fuse_consecutive_unsqueezes.h"
 #include "passes/fuse_gelu.h"
 #include "passes/fuse_gqa.h"
+#include "passes/fuse_input_shape_into_reshape.h"
 #include "passes/fuse_layer_norm.h"
 #include "passes/fuse_lp_normalization.h"
 #include "passes/fuse_matmul_add_bias_into_gemm.h"
@@ -222,6 +227,11 @@ void RegisterCustomOptimizerPasses() {
     RegisterOrReplace<p::FuseConsecutiveReshapes>(registry);
     RegisterOrReplace<p::FuseGelu>(registry);
     RegisterOrReplace<p::FuseGQA>(registry);
+    RegisterOrReplace<p::EliminateNopSlice>(registry);
+    RegisterOrReplace<p::EliminateUnitTransposeBeforeReshape>(registry);
+    RegisterOrReplace<p::EliminateWhereShapeIsMinusOne>(registry);
+    RegisterOrReplace<p::FuseAddIntoConvBias>(registry);
+    RegisterOrReplace<p::FuseInputShapeIntoReshape>(registry);
     RegisterOrReplace<p::FuseLayerNorm>(registry);
     RegisterOrReplace<p::FuseMatMulAddBiasIntoGemmBatched>(registry);
     RegisterOrReplace<p::FuseMatMulIntoConv>(registry);
