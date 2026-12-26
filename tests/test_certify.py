@@ -951,7 +951,7 @@ def test_folds_are_rounded_at_any_depth(blocks, ranges):
     assert "BatchNormalization" not in {n.op_type for n in simplified.graph.node}
     report = C.certify(model, simplified, input_ranges=ranges, **_FAST)
     if ranges and blocks == 1:
-        assert report.outputs == {"y": C.PROVED_CONGRUENCE} and not report.rounding
+        assert report.outputs == {"y": C.PROVED_BOUND} and not report.rounding
         return
     assert report.outputs == {"y": C.ROUNDED}
     assert not report.ok  # it does not bound the difference of the outputs
@@ -1008,3 +1008,96 @@ def test_rounding_keeps_to_the_time_limit():
     report = C.certify(model, simplified, total_timeout_ms=0, **_FAST)
     assert time.monotonic() - start < 5
     assert report.outputs == {"y": C.SKIPPED} and not report.rounding
+
+
+# -- operators that make a small difference greater --------------------------
+
+
+def _off_by(tail, delta, consts=None, output="float[1,4]"):
+    """Two biases, and one that should be their sum but is off by ``delta``; then ``tail``."""
+    rng = np.random.default_rng(0)
+    b, d = _f32(rng, 4), _f32(rng, 4)
+    consts = dict(W=_f32(rng, 3, 4), **(consts or {}))
+    head = f"m (float[1,3] x) => ({output} y) {{ c = MatMul(x, W)"
+    two = _model(f"{head} e = Add(c, B) d = Add(e, D) {tail} }}", dict(consts, B=b, D=d))
+    one = _model(f"{head} d = Add(c, B) {tail} }}", dict(consts, B=b + d + np.float32(delta)))
+    return two, one
+
+
+_GROWING = {
+    "MatMul": "r = Relu(d) y = MatMul(r, V)",
+    "Mul": "y = Mul(d, S)",
+    "Div": "o = Constant<value_float=1.0>() y = Div(o, d)",
+    "Exp": "y = Exp(d)",
+    "Pow": "p = Constant<value_float=3.0>() y = Pow(d, p)",
+    "Floor": "y = Floor(d)",
+    "Add": "y = Add(d, d)",
+    "ReduceSum": "y = ReduceSum<keepdims=1>(d)",
+    "Mean": "y = GlobalAveragePool(d)",
+}
+
+
+@pytest.mark.parametrize("name", _GROWING)
+def test_close_inputs_do_not_prove_close_outputs(name, monkeypatch):
+    # The two models are 8e-6 apart before the operator, which is within the tolerance of 1e-5.
+    consts = {"V": np.eye(4, dtype=np.float32) * 1e4, "S": np.float32([1e4])}
+    a, b = _off_by(_GROWING[name], 8e-6, consts)
+    for bounds in (True, False):
+        if not bounds:  # leave the tolerance to Z3
+            monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
+        report = C.certify(a, b, input_ranges=_BOX, timeout_ms=5000)
+        assert C.PROVED_CONGRUENCE not in report.outputs.values(), str(report)
+        if name in ("MatMul", "Mul", "Div", "Floor"):
+            assert not report.ok, str(report)
+
+
+@pytest.mark.parametrize(
+    "tail, status",
+    [
+        ("y = Relu(d)", C.PROVED_CONGRUENCE),
+        ("y = Clip(d, L, H)", C.PROVED_CONGRUENCE),
+        ("t = Transpose(d) y = Transpose(t)", C.PROVED_CONGRUENCE),
+        ("y = Max(d, c)", C.PROVED_CONGRUENCE),
+        ("t = Relu(d) y = Concat<axis=0>(t, c)", C.PROVED_CONGRUENCE),
+        ("q = Greater(c, d) y = Where(q, d, c)", C.SKIPPED),  # q can differ
+        ("q = Greater(c, L) y = Where(q, d, c)", C.PROVED_CONGRUENCE),
+        ("i = ArgMax(d) y = Cast<to=1>(i)", C.SKIPPED),
+    ],
+)
+def test_operators_that_keep_inputs_close(tail, status, monkeypatch):
+    monkeypatch.setattr(C._Prover, "fact", lambda self, a, b: None)
+    consts = {"L": np.float32(-0.5), "H": np.float32(0.5)}
+    a, b = _off_by(tail, 8e-6, consts)
+    assert C.certify(a, b, input_ranges=_BOX).outputs == {"y": status}
+    # A relative tolerance above 1 is not kept: 0 and -1 are then close to each other.
+    report = C.certify(a, b, input_ranges=_BOX, rtol=1.5)
+    assert C.PROVED_CONGRUENCE not in report.outputs.values()
+
+
+def test_equal_inputs_prove_any_operator():
+    a, b = _off_by("p = Exp(d) y = Div(p, d)", 0.0)
+    c = _f32(np.random.default_rng(1), 4)
+    # B + D without rounding, so that the inputs of Exp and Div are equal
+    for model, value in ((a, {"B": c, "D": c}), (b, {"B": c + c})):
+        for tensor in model.graph.initializer:
+            if tensor.name in value:
+                tensor.CopyFrom(numpy_helper.from_array(value[tensor.name], tensor.name))
+    report = C.certify(a, b)  # no range: there is no tolerance that would be enough
+    assert report.outputs == {"y": C.PROVED_BOUND}
+    assert "at most 0" in report.windows[0].detail
+
+
+@pytest.mark.parametrize("name", sorted(C._GENTLE))
+def test_functions_that_never_make_a_difference_greater(name):
+    lo, hi = C._GENTLE[name]
+    a, b = _off_by(f"y = {name}(d)", 8e-6)
+    assert C.certify(a, b, input_ranges=_BOX).outputs == {"y": C.PROVED_BOUND}
+    # What is assumed of the function, on numbers near and far.
+    model = _model(f"m (double[N,4] x) => (double[N,4] y) {{ y = {name}(x) }}")
+    run = ReferenceEvaluator(model)
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((20000, 4)) * rng.choice([0.1, 1, 10], (20000, 1))
+    step = rng.uniform(-1, 1, x.shape) * rng.choice([1e-3, 1, 5], (20000, 1))
+    y, z = (run.run(None, {"x": v})[0] for v in (x, x + step))
+    assert np.all((lo <= y) & (y <= hi))
+    assert np.all(np.abs(y - z).max(1) <= np.abs(step).max(1) + 1e-12)

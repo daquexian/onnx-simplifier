@@ -45,6 +45,7 @@ __all__ = [
     "padded_accumulator_ranges",
     "product_relative_error",
     "reach",
+    "reach_gentle",
     "reach_layer",
     "requant_comparison",
     "same_computation",
@@ -276,6 +277,12 @@ def reach_layer(fact: Fact, first: Layer, second: Layer) -> Optional[Fact]:
     one about their inputs. In exact arithmetic over the numbers given, which
     must be finite."""
     return _reach("layer", [fact.text, *_layer_lines(first, second)])
+
+
+def reach_gentle(fact: Fact, lo: float, hi: float) -> Optional[Fact]:
+    """The fact about the output of a function with outputs between ``lo`` and
+    ``hi`` that never makes a difference greater, which is taken as given."""
+    return _reach("gentle " + " ".join(_dyads(np.array([lo, hi]))), [fact.text])
 
 
 def _layer_lines(first: Layer, second: Layer) -> List[str]:

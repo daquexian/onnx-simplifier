@@ -14,8 +14,11 @@ works in four layers, cheapest first:
    A local function is expanded first. The k-th random draw of one model is matched
    with the k-th of the other: such a proof says the outputs have the same distribution.
 2. **Congruence peeling.** If two differing tensors come from the same op with
-   the same attributes, it is enough to prove their inputs pairwise equal. This
-   keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
+   the same attributes, and their inputs are pairwise equal, so are they. Inputs that are only
+   equal within the tolerance are enough for an op that picks or moves elements or takes the
+   greatest or least of some (``Relu``, ``Clip``, ``MaxPool``, ``Concat``, ...): machine-checked
+   for ``rtol <= 1``. Any other op can make the difference greater, and then this step proves
+   nothing. It keeps nonlinear ops that onnxsim did not touch (``Relu`` after a fused
    ``Conv``) out of the solver.
    **Bounded difference.** Before that, machine-checked rules (``docs/proved-arith.md``) carry
    the range of each tensor and the greatest difference between the models from operator to
@@ -95,12 +98,8 @@ works in four layers, cheapest first:
    the library-function error model and execution-as-written), and ``fp_error`` is loose on
    deep networks: read ``X`` as a safe upper bound, not an estimate.
 
-   Why congruence is excluded from ``t``: congruence peeling proves that two *inputs* of the
-   same op are within the tolerance and concludes the outputs are too, which is exact for
-   ``tolerance == 0`` and for 1-Lipschitz ops but not for an op with gain above 1 (a
-   ``MatMul`` by large weights turns an input gap of ``atol`` into a larger output gap). The
-   default real-arithmetic mode keeps that behaviour unchanged; the certified mode does not
-   build a guarantee on it.
+   A congruence proof is not used for ``t``: what it says about the outputs is relative to
+   ``rtol * |simplified|``, for which there is no bound here.
 
 What a proof means, so it is not over-read:
 
@@ -174,6 +173,8 @@ class Window:
     status: str
     detail: str = ""
     counterexample: Optional[Dict[str, np.ndarray]] = None
+    # Proved equal, and not only within the tolerance.
+    exact: bool = dataclasses.field(default=False, repr=False, compare=False)
     # Sub-obligations a congruence proof rests on (not part of repr/eq).
     children: List["Window"] = dataclasses.field(
         default_factory=list, repr=False, compare=False
@@ -925,6 +926,18 @@ _CHOOSE = {
 }  # weights in one call
 
 
+# Functions that never make a difference greater, and the range of their outputs. This is
+# known, not machine-checked.
+_GENTLE = {
+    "Sigmoid": (0.0, 1.0),
+    "Softmax": (0.0, 1.0),
+    "Tanh": (-1.0, 1.0),
+    "Softsign": (-1.0, 1.0),
+    "Sin": (-1.0, 1.0),
+    "Cos": (-1.0, 1.0),
+}
+
+
 @dataclasses.dataclass
 class _Layer:
     """``sum_k w[c, k] * x_k + bias[c]`` for each element of output channel ``c``, and then
@@ -1007,6 +1020,33 @@ _Step = Tuple[
 ]
 
 
+def _keeps_close(d: "_Def") -> set:
+    """The inputs of an operator that may be equal within the tolerance only, for its output to
+    be so too: each element of the output is one of theirs, or the greatest or least of some
+    (``Close.lean`` in nfcxx). For any other operator the inputs must be equal."""
+    if d.domain not in ("", "ai.onnx"):
+        return set()
+    if d.name in _CHOOSE:
+        return {0}
+    if d.out_index != 0:  # the indices of a MaxPool
+        return set()
+    if d.name in (
+        "Relu",
+        "Clip",
+        "Neg",
+        "MaxPool",
+        "GlobalMaxPool",
+        "ReduceMax",
+        "ReduceMin",
+    ):
+        return {0}
+    if d.name in ("Concat", "Max", "Min"):
+        return set(range(len(d.inputs)))
+    if d.name == "Where":
+        return {1, 2}
+    return set()
+
+
 def _steps(space: _Space, d: "_Def") -> Optional[_Step]:
     """An operator whose inputs may differ between the models; those not listed may not."""
     attrs, ins = _node_attrs(d), d.inputs
@@ -1042,6 +1082,9 @@ def _steps(space: _Space, d: "_Def") -> Optional[_Step]:
         return None if lo is None or hi is None else limits(lo, hi)
     if d.name == "Neg":
         return [0], lambda facts: proved_arith.reach("negate", facts[0])
+    if d.name in _GENTLE:
+        ends = _GENTLE[d.name]
+        return [0], lambda facts: proved_arith.reach_gentle(facts[0], *ends)
     if d.name in ("Add", "Sum"):
         return list(range(len(ins))), lambda facts: proved_arith.reach("add", *facts)
     if d.name == "Sub":
@@ -1559,10 +1602,14 @@ class _Prover:
             return Window(self.label(a), self.label(b), status, detail, cex)
 
         if a == b:
-            return mk(PROVED_STRUCTURAL)
+            w = mk(PROVED_STRUCTURAL)
+            w.exact = True
+            return w
         fact = self.fact(a, b)
         if fact is not None and proved_arith.within(fact, self.atol):
-            return mk(PROVED_BOUND, f"differs by at most {fact.difference:.3g}")
+            w = mk(PROVED_BOUND, f"differs by at most {fact.difference:.3g}")
+            w.exact = fact.equal
+            return w
         da, db = self.space.defs[a], self.space.defs[b]
         if (
             da.kind == db.kind == "op"
@@ -1571,17 +1618,21 @@ class _Prover:
             and da.name not in _NONDETERMINISTIC
             and len(da.inputs) == len(db.inputs)
         ):
-            subs = [
-                self.prove(x, y)
-                for x, y in zip(da.inputs, db.inputs)
+            present = [
+                k
+                for k, (x, y) in enumerate(zip(da.inputs, db.inputs))
                 if x >= 0 and y >= 0
             ]
+            subs = [self.prove(da.inputs[k], db.inputs[k]) for k in present]
             if all(s.status.startswith("proved") for s in subs) and all(
                 (x < 0) == (y < 0) for x, y in zip(da.inputs, db.inputs)
             ):
-                w = mk(PROVED_CONGRUENCE, f"same {da.name}, inputs proved equal")
-                w.children = subs
-                return w
+                near = {k for k, s in zip(present, subs) if not s.exact}
+                if not near or (self.rtol <= 1 and near <= _keeps_close(da)):
+                    equal = "equal" if not near else "equal within the tolerance"
+                    w = mk(PROVED_CONGRUENCE, f"same {da.name}, inputs proved {equal}")
+                    w.children, w.exact = subs, not near
+                    return w
             if not any(x.status == REFUTED for x in subs):
                 # Nothing refuted, nothing proved: the whole-window encoding
                 # contains the failed sub-window, so retrying it only repeats it.
