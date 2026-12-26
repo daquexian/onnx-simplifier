@@ -1019,8 +1019,12 @@ def _off_by(tail, delta, consts=None, output="float[1,4]"):
     b, d = _f32(rng, 4), _f32(rng, 4)
     consts = dict(W=_f32(rng, 3, 4), **(consts or {}))
     head = f"m (float[1,3] x) => ({output} y) {{ c = MatMul(x, W)"
-    two = _model(f"{head} e = Add(c, B) d = Add(e, D) {tail} }}", dict(consts, B=b, D=d))
-    one = _model(f"{head} d = Add(c, B) {tail} }}", dict(consts, B=b + d + np.float32(delta)))
+    two = _model(
+        f"{head} e = Add(c, B) d = Add(e, D) {tail} }}", dict(consts, B=b, D=d)
+    )
+    one = _model(
+        f"{head} d = Add(c, B) {tail} }}", dict(consts, B=b + d + np.float32(delta))
+    )
     return two, one
 
 
@@ -1081,7 +1085,9 @@ def test_equal_inputs_prove_any_operator():
     for model, value in ((a, {"B": c, "D": c}), (b, {"B": c + c})):
         for tensor in model.graph.initializer:
             if tensor.name in value:
-                tensor.CopyFrom(numpy_helper.from_array(value[tensor.name], tensor.name))
+                tensor.CopyFrom(
+                    numpy_helper.from_array(value[tensor.name], tensor.name)
+                )
     report = C.certify(a, b)  # no range: there is no tolerance that would be enough
     assert report.outputs == {"y": C.PROVED_BOUND}
     assert "at most 0" in report.windows[0].detail
