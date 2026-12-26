@@ -29,6 +29,7 @@ using onnxsim::shaping::NormalizeAxis;
 using onnxsim::shaping::Pool;
 using onnxsim::shaping::Reduce;
 using onnxsim::shaping::Reshape;
+using onnxsim::shaping::ReshapeTo;
 using onnxsim::shaping::Shape;
 using onnxsim::shaping::Slice;
 using onnxsim::shaping::Squeeze;
@@ -84,8 +85,9 @@ int main() {
     // Differing symbolic dims cannot be decided: a fresh symbol, not batch.
     const SymExpr unk = BroadcastDim(batch, seq, f);
     assert(IsFresh(unk) && unk.str() != "batch" && unk.str() != "seq");
-    // A symbol against a different concrete size is also undecided.
-    assert(IsFresh(BroadcastDim(batch, SymExpr(512), f)));
+    // A symbol against a concrete size can only be that size or 1.
+    assert(BroadcastDim(batch, SymExpr(512), f).str() == "512");
+    assert(BroadcastDim(SymExpr(512), batch, f).str() == "512");
   }
   {
     FreshDims f;
@@ -104,8 +106,8 @@ int main() {
   }
   {
     FreshDims f;
-    // batch vs 512 is undecided: the output dim becomes a fresh unk_ symbol.
-    const Shape out = Broadcast({Dims({batch}), Dims({SymExpr(512)})}, f);
+    // batch vs seq is undecided: the output dim becomes a fresh unk_ symbol.
+    const Shape out = Broadcast({Dims({batch}), Dims({seq})}, f);
     assert(out.size() == 1 && IsFresh(out[0]));
     // No inputs: an empty shape.
     assert(Broadcast({}, f).empty());
@@ -159,6 +161,13 @@ int main() {
     // A 0 with no matching input dim (input rank 2, position 2) is fresh.
     assert(Str(Reshape(Dims({SymExpr(2), SymExpr(3)}), {0, 0, 0}, f)) ==
            "[2, 3, unk_0]");
+  }
+  {
+    FreshDims f;
+    // A target that is only partly known: the symbol is a size, -1 is resolved.
+    assert(Str(ReshapeTo(Dims({batch, seq, SymExpr(8)}),
+                         Dims({seq, batch, SymExpr(2), SymExpr(-1)}), f)) ==
+           "[seq, batch, 2, 4]");
   }
 
   // --- Flatten / Squeeze / Unsqueeze --------------------------------------
@@ -238,6 +247,11 @@ int main() {
     assert(Str(*Slice(Dims({batch, SymExpr(8)}), {0}, {4},
                       std::vector<std::int64_t>{1}, std::nullopt, f)) ==
            "[batch, 4]");
+    // All of a symbolic dimension.
+    assert(Str(*Slice(Dims({batch}), {0}, {INT64_MAX}, std::nullopt,
+                      std::nullopt, f)) == "[batch]");
+    assert(IsFresh((*Slice(Dims({batch}), {1}, {INT64_MAX}, std::nullopt,
+                           std::nullopt, f))[0]));
   }
   {
     FreshDims f;
@@ -329,14 +343,35 @@ int main() {
                      f)) == "[1, 1, 4, 4]");
   }
   {
+    // Symbolic spatial lengths and stride 1: exact unless the output is
+    // smaller.
+    FreshDims f;
+    WindowAttrs a;
+    a.pads = {1, 0, 1, 0};
+    const Shape out =
+        *Conv(Dims({SymExpr(1), SymExpr(1), batch, seq}),
+              Dims({SymExpr(1), SymExpr(1), SymExpr(3), SymExpr(3)}), a, f);
+    assert(out[2].str() == "batch" && IsFresh(out[3]));
+  }
+  {
     // Symbolic spatial length: a strided window is not a polynomial -> fresh.
     FreshDims f;
     WindowAttrs a;
+    a.strides = {2};
     a.pads = {1, 1};
     const Shape out = *Conv(Dims({batch, SymExpr(3), seq}),
                             Dims({SymExpr(64), SymExpr(3), SymExpr(3)}), a, f);
     assert(out.size() == 3 && out[0].str() == "batch" && out[1].str() == "64" &&
            IsFresh(out[2]));
+    // The same window over the same length gives the same length, another
+    // window or another length does not.
+    const Shape kernel = Dims({SymExpr(8), SymExpr(3), SymExpr(3)});
+    const Shape same = Dims({batch, SymExpr(3), seq});
+    assert((*Conv(same, kernel, a, f))[2].str() == out[2].str());
+    assert((*Conv(Dims({seq, SymExpr(3), batch}), kernel, a, f))[2].str() !=
+           out[2].str());
+    a.strides = {3};
+    assert((*Conv(same, kernel, a, f))[2].str() != out[2].str());
   }
   {
     // A symbolic kernel cannot be read as an integer: no shape.

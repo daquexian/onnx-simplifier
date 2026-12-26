@@ -39,6 +39,23 @@ bool DropContradictedShapesOnGraph(
 // anything changed.
 bool RefineReshapeShapesOnGraph(onnx::Graph& g);
 
+// Whether `g` has a Resize or Upsample with constant scales, which is what
+// SettleResizeSizesOnGraph is about.
+bool HasConstantResizeScales(const onnx::Graph& g);
+
+// Make the output size of every Resize and Upsample in `g` with constant scales
+// unambiguous. The size is floor(size * scale), which onnxruntime computes in
+// float32 and ONNX's own inference, also the one onnxruntime runs when it loads
+// a model, in float64. A scale such as float32(35 / 18) gives 35 in the first
+// and 34 in the second. An exporter that leaves the scale to be computed at
+// runtime hides that, but once it is folded, the model no longer loads. The
+// size of the first is kept: the scales are replaced by the sizes where that is
+// the same computation, otherwise, for an interpolation, the scale is raised to
+// the next float32.
+// Needs up to date shapes, and forgets those that follow from a size it
+// corrects. Returns whether anything changed.
+bool SettleResizeSizesOnGraph(onnx::Graph& g);
+
 // Rewrite every node of `model` whose lone output is provably a fully static
 // shape-derived value into a `Constant` node, so the ordinary constant folder
 // and optimizer can take it from there. Mutates `model` in place; a no-op

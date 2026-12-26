@@ -257,6 +257,9 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
         bool c = onnx::InferShapesOnGraph(graph, onnx::ShapeInferenceOptions(),
                                           nullptr, model_local_functions);
         c |= RefineReshapeShapesOnGraph(graph);
+        if (config.initializers_as_constants) {
+          c |= SettleResizeSizesOnGraph(graph);
+        }
         any_changed |= c;
         return c;
       })
@@ -596,6 +599,17 @@ static onnx::ModelProto SimplifyMainGraph(
     if (shape_inference) {
       onnxsim::ProfiledScope stale_scope("DropContradictedShapes");
       DropContradictedShapesOnGraph(*g, model_local_functions);
+      if (config.initializers_as_constants && HasConstantResizeScales(*g)) {
+        // Before anything is folded that depends on such a size.
+        try {
+          do {
+            onnx::InferShapesOnGraph(*g, onnx::ShapeInferenceOptions(), nullptr,
+                                     model_local_functions);
+          } while (SettleResizeSizesOnGraph(*g));
+        } catch (const std::exception&) {
+          // The inference below reports it.
+        }
+      }
     }
     if (constant_folding) {
       // Shape inference stops at a Reshape to another tensor's Shape, which is

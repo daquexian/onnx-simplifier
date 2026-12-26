@@ -123,3 +123,112 @@ def test_integer_division_truncates(numerator):
         """
     )
     _simplify(model, {"x": np.zeros((1, 3), np.float32)})
+
+
+def _ops(model):
+    return [n.op_type for n in model.graph.node if n.op_type != "Constant"]
+
+
+def test_equal_windows_over_equal_sizes_give_equal_sizes():
+    # Two streams downsampled alike. The second is flattened and shaped back with
+    # the size of the first, so its number of channels, here -1, is only known if
+    # both are seen to have the same height and width.
+    model = _model(
+        """
+        g (float[1, 3, H, W] a, float[1, 3, H, W] b) => (float[A, B, C] y)
+        <int64 axis1 = {1}, int64 two = {2}, int64 three = {3},
+         int64[1] front = {0}, int64[1] one = {1}, int64[1] rest = {-1},
+         int64[3] flat = {0, 0, -1}>
+        {
+            pa = MaxPool<kernel_shape = [3, 3], strides = [2, 2]>(a)
+            pb = MaxPool<kernel_shape = [3, 3], strides = [2, 2]>(b)
+            size = Shape(pa)
+            h0 = Gather(size, two)
+            h = Unsqueeze(h0, front)
+            w0 = Gather(size, three)
+            w = Unsqueeze(w0, front)
+            back = Concat<axis = 0>(one, h, w, rest)
+            fb = Reshape(pb, flat)
+            tb = Transpose<perm = [0, 2, 1]>(fb)
+            rb = Reshape(tb, back)
+            nb = Transpose<perm = [0, 3, 1, 2]>(rb)
+            smooth = AveragePool<kernel_shape = [3, 3], pads = [1, 1, 1, 1]>(nb)
+            sum = Add(pa, smooth)
+            sizes = Shape(smooth)
+            channels0 = Gather(sizes, axis1)
+            channels = Unsqueeze(channels0, front)
+            target = Concat<axis = 0>(one, channels, rest)
+            y = Reshape(sum, target)
+        }
+        """
+    )
+    rng = np.random.default_rng(0)
+    for h, w in ((9, 12), (16, 7)):
+        feeds = {k: rng.random((1, 3, h, w), np.float32) for k in "ab"}
+        simplified = _simplify(model, feeds)
+    # What is left computes the target of the first Reshape back.
+    assert _ops(simplified).count("Shape") == 1
+
+
+def test_expand_to_the_shape_it_has():
+    # x.expand(*y.shape) as PyTorch exports it, on an index grid.
+    model = _model(
+        """
+        g (float[N, M] x) => (int64[A, B] y)
+        <int64[2] ones = {1, 1}, int64[2] keep = {-1, -1}, int64 zero = {0},
+         int64 one = {1}, int64[2] column = {-1, 1}>
+        {
+            s = Shape(x)
+            blank = ConstantOfShape(s)
+            bs = Shape(blank)
+            n = Gather(bs, zero)
+            m = Gather(bs, one)
+            rows0 = Range(zero, n, one)
+            rows = Reshape(rows0, column)
+            cols = Range(zero, m, one)
+            grid = Add(rows, cols)
+            gs = Shape(grid)
+            unset = Equal(gs, keep)
+            target = Where(unset, ones, gs)
+            y = Expand(grid, target)
+        }
+        """
+    )
+    for shape in ((2, 3), (1, 4), (0, 3)):
+        simplified = _simplify(model, {"x": np.zeros(shape, np.float32)})
+    assert not {"Expand", "Where", "Equal"} & set(_ops(simplified))
+
+
+def test_size_is_not_assumed_to_be_nonzero():
+    model = _model(
+        """
+        g (float[N] x) => (int64[1] y)
+        <int64[1] zero = {0}, int64[1] empty = {5}, int64[1] some = {7}>
+        {
+            s = Shape(x)
+            c = Equal(s, zero)
+            y = Where(c, empty, some)
+        }
+        """
+    )
+    for n in (0, 1, 2):
+        _simplify(model, {"x": np.zeros(n, np.float32)})
+
+
+def test_range_to_a_size_that_may_be_negative():
+    # No elements for N < 2, rather than N - 2.
+    model = _model(
+        """
+        g (float[N] x) => (int64[1] y, int64[A] z)
+        <int64 zero = {0}, int64 one = {1}, int64 two = {2}>
+        {
+            s = Shape(x)
+            n = Squeeze(s)
+            less = Sub(n, two)
+            z = Range(zero, less, one)
+            y = Shape(z)
+        }
+        """
+    )
+    for n in (0, 2, 5):
+        _simplify(model, {"x": np.zeros(n, np.float32)})

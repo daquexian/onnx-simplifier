@@ -8,6 +8,7 @@ models many times larger, or too large for protobuf.
 from collections import Counter
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 from onnx import parser
 
@@ -168,3 +169,35 @@ def test_index_tables_are_not_stored_with_a_custom_rewriter():
     plain, _ = onnxsim.simplify(model, tensor_size_threshold="1MB")
     assert calls and max(calls) < 20_000
     assert _ops(simplified) == _ops(plain)
+
+
+def test_gathered_position_bias_is_not_stored():
+    # Attention with relative positions reads a small learned table with a large
+    # index. The result is 8 times the index, per block (ZoeDepth: 24 blocks,
+    # 1.4 GB to 2.3 GB).
+    n = 256
+    rng = np.random.default_rng(0)
+    model = _model(
+        f"""
+        g (float[1, 16, {n}, {n}] x) => (float[1, 16, {n}, {n}] y)
+        <int64[3] square = {{{n}, {n}, 16}}, int64[1] front = {{0}}>
+        {{
+            rows = Gather<axis = 0>(table, index)
+            bias = Reshape(rows, square)
+            heads = Transpose<perm = [2, 0, 1]>(bias)
+            batched = Unsqueeze(heads, front)
+            y = Add(x, batched)
+        }}
+        """
+    )
+    model.graph.initializer.extend(
+        [
+            onnx.numpy_helper.from_array(
+                rng.random((961, 16)).astype(np.float32), "table"
+            ),
+            onnx.numpy_helper.from_array(rng.integers(0, 961, n * n), "index"),
+        ]
+    )
+    small, _ = onnxsim.simplify(model, tensor_size_threshold="1MB")
+    assert small.ByteSize() < model.ByteSize() * 1.1
+    _same_outputs(model, small, {"x": np.zeros((1, 16, n, n), np.float32)})

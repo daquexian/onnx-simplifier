@@ -21,15 +21,17 @@
 //     rank, axis out of range, mismatched operands). It never returns a guessed
 //     shape.
 //   * A dimension that a rule cannot compute exactly is a fresh symbol from
-//     FreshDims ("unk_0", "unk_1", ...). Fresh symbols are never merged with
-//     another dimension, so a result is only ever less resolved, never wrongly
-//     equated.
+//     FreshDims ("unk_0", "unk_1", ...). A fresh symbol is only used again for
+//     the same computation on the same size, so a result is only ever less
+//     resolved, never wrongly equated.
 //
 // These rules deliberately do not validate operands the way onnx.checker does.
 // Each function's comment says where it is lenient on invalid input.
 
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "sym_expr.h"
@@ -39,14 +41,19 @@ namespace onnxsim::shaping {
 // A tensor shape: one SymExpr per dimension.
 using Shape = std::vector<SymExpr>;
 
-// Source of fresh, never-merged symbols. Each call returns "unk_<n>" with n
-// counting up from 0. The sequence is deterministic: no RNG, no global state.
+// Source of fresh symbols. Each call returns "unk_<n>" with n counting up from
+// 0. The sequence is deterministic: no RNG, no global state.
 class FreshDims {
  public:
   SymExpr operator()();
 
+  // The symbol for the size `computation` describes: a new one for each
+  // different description, and the same one again for the same description.
+  SymExpr For(const std::string& computation);
+
  private:
   std::int64_t next_ = 0;
+  std::map<std::string, SymExpr> known_;
 };
 
 // ONNX negative-axis rule: a negative axis `a` denotes `a + rank`. Values out
@@ -60,7 +67,9 @@ std::optional<std::int64_t> Concrete(const SymExpr& dim);
 
 // Numpy/ONNX multidirectional broadcasting of one pair of dimensions:
 //   1 broadcasts to the other dimension; equal dimensions stay as they are;
-//   a symbolic dimension against a different dimension gives a fresh symbol.
+//   a symbolic dimension against a constant other than 1 gives the constant, as
+//   it can only be that or 1; two different symbolic dimensions give a fresh
+//   symbol.
 // Lenient: two different concrete dimensions, neither 1 (invalid ONNX), return
 // `a` without an error.
 SymExpr BroadcastDim(const SymExpr& a, const SymExpr& b, FreshDims& fresh);
@@ -91,6 +100,11 @@ Shape Expand(const Shape& input, const std::vector<std::int64_t>& target,
 // denominator includes that zero).
 Shape Reshape(const std::optional<Shape>& input,
               const std::vector<std::int64_t>& target, FreshDims& fresh);
+
+// The same for a target that is only partly known. Its symbolic elements must
+// be sizes, i.e. neither the -1 nor the 0 that stand for something else.
+Shape ReshapeTo(const std::optional<Shape>& input, const Shape& target,
+                FreshDims& fresh);
 
 // ONNX Flatten: [prod(dims[:axis]), prod(dims[axis:])]. `axis` is normalized
 // against the input rank, and must end up in [0, rank] (nullopt otherwise).
@@ -140,7 +154,9 @@ std::optional<Shape> Gather(const Shape& data, const Shape& indices,
 //     is clamped as Python slicing clamps it. Positive steps clamp to [0, len].
 //     Negative steps clamp the start to [0, len-1] and the end to [-1, len-1].
 //     The output length is ceil((end - start) / step), or 0.
-//   * A symbolic dimension, or a step of 0, gives a fresh symbol.
+//   * A symbolic dimension stays as it is if all of it is taken: from 0 to an
+//     end that no size reaches (INT32_MAX and up), in steps of 1. Otherwise it
+//     gives a fresh symbol, as does a step of 0.
 // nullopt if starts and ends differ in length, or if axes is shorter than
 // starts. The second case is an out-of-bounds read in the earlier code, which
 // now returns nullopt instead.
@@ -200,7 +216,8 @@ struct WindowAttrs {
 //   effective = d * (k - 1) + 1
 //   floor mode: out = floor((in + p_begin + p_end - effective) / s) + 1
 //   ceil mode:  out = ceil ((in + p_begin + p_end - effective) / s) + 1
-// A symbolic `in`, or a negative numerator, gives a fresh symbol. The strided
+// A symbolic `in` stays exact if the stride is 1 and the output is not smaller.
+// Otherwise it gives a fresh symbol, as does a negative numerator: the strided
 // window over a symbolic length is not a polynomial.
 std::optional<Shape> Conv(const Shape& x, const Shape& w,
                           const WindowAttrs& attrs, FreshDims& fresh);

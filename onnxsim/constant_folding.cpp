@@ -1606,7 +1606,7 @@ void DeferGrowthOnGraph(onnx::Graph& g,
                         size_t threshold,
                         ConstantNodePartitionGraph& partition) {
   constexpr size_t kGrowthBudget = size_t(100) << 20;
-  constexpr size_t kGrowthFactor = 10;
+  constexpr size_t kGrowthFactor = 4;
   // Below this, one constant is simpler than the nodes that compute it.
   const size_t min_bytes = std::min(size_t(1) << 20, threshold);
   // The same for what only the deferred nodes read, such as an Expand under a

@@ -1,5 +1,6 @@
 #include "sym_expr.h"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <sstream>
@@ -297,6 +298,11 @@ std::optional<bool> TryEqual(const SymExpr& a, const SymExpr& b) {
     if (*answer == "none") return std::nullopt;
     return *answer == "true";
   });
+}
+
+bool NonNegativeForAnySize(const SymExpr& a) {
+  return std::all_of(a.terms().begin(), a.terms().end(),
+                     [](const auto& term) { return term.second >= 0; });
 }
 
 bool ProvablyNonNegative(const SymExpr& a) {
