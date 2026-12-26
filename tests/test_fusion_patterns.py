@@ -1137,6 +1137,69 @@ def test_fuse_consecutive_reshapes_declines_ambiguous_zero_copy():
     assert ops["Reshape"] == 2
 
 
+def _heads(last, opset=16):
+    # [N, 8, H, W] -> [N, 2, 4, H, W] -> [N, 2, 4, last], as exported by einops.
+    return _model(
+        f"""
+        g (float[N,8,H,W] X, int64[1] given) => (float[N,2,4,L] Y)
+        <int64[1] two = {{2}}, int64[1] four = {{4}}, int64[1] zero = {{0}},
+         int64 i2 = {{2}}, int64 i3 = {{3}}, int64[1] i0 = {{0}}>
+        {{
+          s = Shape(X)
+          n = Gather(s, i0)
+          h0 = Gather(s, i2)
+          w0 = Gather(s, i3)
+          h = Unsqueeze(h0, zero)
+          w = Unsqueeze(w0, zero)
+          s1 = Concat<axis = 0>(n, two, four, h, w)
+          y = Reshape(X, s1)
+          {last}
+          s2 = Concat<axis = 0>(n, two, four, last)
+          Y = Reshape(y, s2)
+        }}
+        """,
+        opset=opset,
+    )
+
+
+_PRODUCT = "hw = Mul(h0, w0) last = Unsqueeze(hw, zero)"
+
+
+def test_fuse_consecutive_reshapes_with_runtime_sizes():
+    # H * W stands where X has W. A 0 there would copy another size after the
+    # fusion, so the fused node takes zeros literally.
+    model = _heads(_PRODUCT)
+    sim_model, check_ok = onnxsim.simplify(model)
+    assert check_ok
+    (reshape,) = [n for n in sim_model.graph.node if n.op_type == "Reshape"]
+    assert [(a.name, a.i) for a in reshape.attribute] == [("allowzero", 1)]
+    before, after = ReferenceEvaluator(model), ReferenceEvaluator(sim_model)
+    # An empty batch gives the same shape too. The original fails on an empty
+    # image.
+    for shape in [(3, 8, 2, 5), (1, 8, 7, 1), (0, 8, 2, 5)]:
+        x = np.random.rand(*shape).astype(np.float32)
+        feeds = {"X": x, "given": np.array([shape[2] * shape[3]])}
+        (a,), (b,) = before.run(None, feeds), after.run(None, feeds)
+        assert a.shape == (shape[0], 2, 4, shape[2] * shape[3])
+        assert a.shape == b.shape
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "last, opset",
+    [
+        (_PRODUCT, 13),  # Reshape has no allowzero yet.
+        ("last = Identity(given)", 16),  # May be a 0 that means "copy".
+        ("hw = Sub(h0, w0) last = Unsqueeze(hw, zero)", 16),
+        ("hw = Div(h0, w0) last = Unsqueeze(hw, zero)", 16),
+    ],
+)
+def test_fuse_consecutive_reshapes_declines_other_runtime_values(last, opset):
+    sim_model, _ = onnxsim.simplify(_heads(last, opset))
+    ops = collections.Counter(n.op_type for n in sim_model.graph.node)
+    assert ops["Reshape"] == 2
+
+
 def test_fuse_reshape_family_flatten_then_reshape():
     # Flatten and Reshape both just rearrange a tensor's shape, so a Flatten
     # immediately followed by a Reshape collapses into one Reshape
