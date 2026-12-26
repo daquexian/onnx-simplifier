@@ -51,6 +51,12 @@ class UnsupportedArchitectureError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The largest rotary dimension (at most the per-head width) a checkpoint may
+// declare; real ones are in the hundreds. The builders allocate that many RoPE
+// frequencies before they get to the weights that would contradict a corrupt
+// value.
+inline constexpr int64_t kMaxRopeDim = int64_t{1} << 16;
+
 // Llama-family decoder (model_type "llama", "mistral", "qwen2", "qwen3"):
 // RMSNorm, RoPE, grouped-query attention, SwiGLU FFN, plus Qwen3's per-head
 // QK-RMSNorm. Inputs input_ids / position_ids int64[batch_size, seq_len],

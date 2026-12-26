@@ -183,7 +183,11 @@ class CApiModelExecutor : public ModelExecutor {
   std::vector<DLManagedTensorPtr> Run(
       const onnx::ModelProto& model,
       const std::vector<const DLManagedTensor*>& inputs) const override {
-    const std::string model_str = model.SerializeAsString();
+    std::string model_str;
+    if (!model.SerializeToString(&model_str)) {
+      throw std::runtime_error(
+          "failed to serialize the model for the custom executor");
+    }
     DLManagedTensor** out_outputs = nullptr;
     size_t num_outputs = 0;
     const int rc =
@@ -252,6 +256,9 @@ OnnxsimStatus SimplifyToBuffer(
                              model_size)) {
       SetError(out_error, "failed to parse ONNX ModelProto from input bytes");
       return ONNXSIM_ERROR;
+    }
+    if (executor == nullptr && constant_folding != 0) {
+      EnsureBuiltinModelExecutor();
     }
     onnx::ModelProto result = Simplify(
         executor != nullptr ? *executor : *GetBuiltinModelExecutor(), model,
@@ -414,6 +421,7 @@ OnnxsimStatus onnxsim_run_pass(
       host_executor.emplace(execute_fn, execute_free_fn, execute_user_data);
       executor = &host_executor.value();
     } else if (info != nullptr && info->needs_executor) {
+      EnsureBuiltinModelExecutor();
       executor = GetBuiltinModelExecutor().get();
     }
     onnxsim::PassResult result = onnxsim::RunPass(
@@ -579,6 +587,7 @@ OnnxsimStatus onnxsim_simplify_path(
     const GraphRewriter* rewriter_ptr =
         rewriter.has_value() ? &rewriter.value() : nullptr;
 
+    if (constant_folding != 0) EnsureBuiltinModelExecutor();
     SimplifyPath(*GetBuiltinModelExecutor(), in_path, out_path,
                  BuildSkipOptimizers(skip_optimizers, num_skip_optimizers,
                                      skip_optimizers_is_null),

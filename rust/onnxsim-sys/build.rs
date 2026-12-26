@@ -31,6 +31,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ONNXSIM_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=ONNXSIM_SKIP_ORT_DOWNLOAD");
     println!("cargo:rerun-if-env-changed=ONNXSIM_PREBUILT_ORT");
+    println!("cargo:rerun-if-env-changed=ONNXSIM_RUNTIME_ORT");
     println!("cargo:rerun-if-env-changed=ONNXSIM_ORT_HOME");
     println!("cargo:rerun-if-env-changed=ONNXSIM_ORT_VERSION");
     println!("cargo:rerun-if-env-changed=ONNXSIM_ORT_URL");
@@ -69,7 +70,13 @@ fn main() {
         .map(|v| is_truthy(&v))
         .unwrap_or(false);
 
-    if !prebuilt_ort {
+    // ONNXSIM_RUNTIME_ORT needs no ONNX Runtime at build time at all: the
+    // library opens one when it first folds constants (onnxsim/runtime_ort.h).
+    let runtime_ort = env::var_os("ONNXSIM_RUNTIME_ORT")
+        .map(|v| is_truthy(&v))
+        .unwrap_or(false);
+
+    if !prebuilt_ort && !runtime_ort {
         // onnxsim vendors ONNX Runtime by downloading a source tarball (see
         // build_wasm.sh) rather than as a git submodule, so `submodules: recursive`
         // does not provide it. Fetch it here if the builtin-ORT build needs it.
@@ -87,6 +94,9 @@ fn main() {
         .build_target("onnxsim_c")
         .very_verbose(false);
 
+    if runtime_ort {
+        config.define("ONNXSIM_RUNTIME_ORT", "ON");
+    }
     if prebuilt_ort {
         config.define("ONNXSIM_PREBUILT_ORT", "ON");
         // Forward the optional knobs so callers can pin a version, point at an

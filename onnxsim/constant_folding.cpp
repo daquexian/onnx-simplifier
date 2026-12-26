@@ -5,6 +5,9 @@
 
 #ifdef ONNXSIM_HAS_ORT
 #include "onnxruntime_cxx_api.h"
+#ifdef ONNXSIM_RUNTIME_ORT
+#include "runtime_ort.h"
+#endif
 #endif
 #include <algorithm>
 #include <cstring>
@@ -172,6 +175,9 @@ auto FindValueInfoProtoByName(const onnx::ModelProto& model,
 //     into the returned tensor -- no copy out (and no per-element add_*_data).
 
 std::shared_ptr<Ort::Env> GetEnv() {
+#ifdef ONNXSIM_RUNTIME_ORT
+  onnxsim::LoadRuntimeOrt();
+#endif
   static std::shared_ptr<Ort::Env> env = std::make_shared<Ort::Env>();
   return env;
 }
@@ -231,6 +237,8 @@ struct CppModelExecutor : public ModelExecutor {
         model.graph().output().begin(), model.graph().output().end(),
         std::back_inserter(output_name_ptrs),
         [](const onnx::ValueInfoProto& x) { return x.name().c_str(); });
+    // First: with ONNXSIM_RUNTIME_ORT this is what loads the Ort:: API.
+    const std::shared_ptr<Ort::Env> env = GetEnv();
     Ort::SessionOptions sess_opts;
     sess_opts.SetLogSeverityLevel(3);
     sess_opts.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
@@ -254,8 +262,8 @@ struct CppModelExecutor : public ModelExecutor {
     Ort::Session session{nullptr};
     {
       onnxsim::ProfiledScope init_scope("OrtSessionInit");
-      session = Ort::Session(*GetEnv(), model_str.data(), model_str.size(),
-                             sess_opts);
+      session =
+          Ort::Session(*env, model_str.data(), model_str.size(), sess_opts);
     }
     Ort::RunOptions run_opts;
     run_opts.SetRunLogSeverityLevel(3);
@@ -307,7 +315,15 @@ std::shared_ptr<const ModelExecutor> GetBuiltinModelExecutor() {
   return executor;
 }
 
+void EnsureBuiltinModelExecutor() { GetEnv(); }
+
+#ifdef ONNXSIM_RUNTIME_ORT
+void InitEnv() {
+  // Not here: a caller that needs no executor needs no ONNX Runtime either.
+}
+#else
 void InitEnv() { GetEnv(); }
+#endif
 #else
 void InitEnv() {
   // do nothing

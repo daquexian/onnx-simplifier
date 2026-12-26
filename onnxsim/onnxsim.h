@@ -145,6 +145,11 @@ void InitEnv();
 // Returns the built-in model executor backed by ONNX Runtime. Only available
 // when onnxsim is built with the built-in ONNX Runtime.
 std::shared_ptr<const ModelExecutor> GetBuiltinModelExecutor();
+// Throws std::runtime_error when that executor cannot run, which happens only
+// in an ONNXSIM_RUNTIME_ORT build that finds no ONNX Runtime to load. Call it
+// before folding with it: folding reports a failing executor as one warning per
+// node and keeps the nodes.
+void EnsureBuiltinModelExecutor();
 #endif
 
 #ifdef ONNXSIM_HAS_XNNPACK

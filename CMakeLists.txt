@@ -36,6 +36,7 @@ set(CMAKE_CXX_STANDARD 20)
 option(ONNXSIM_PYTHON "" OFF)
 option(ONNXSIM_BUILTIN_ORT "" ON)
 option(ONNXSIM_PREBUILT_ORT "Link a prebuilt ONNX Runtime release instead of building it from source" OFF)
+option(ONNXSIM_RUNTIME_ORT "Load an ONNX Runtime shared library at run time instead of building or linking one" OFF)
 option(ONNXSIM_WASM_NODE "For node (enable NODERAWFS etc.)" OFF)
 option(ONNXSIM_C_API "Build the C ABI shared library used by the Rust wrapper and other FFI consumers" OFF)
 option(ONNXSIM_COVERAGE "Instrument onnxsim's own C++ targets for gcov/llvm-cov coverage" OFF)
@@ -119,13 +120,24 @@ if (ONNXSIM_PREBUILT_ORT AND EMSCRIPTEN)
   message(FATAL_ERROR "ONNXSIM_PREBUILT_ORT is not supported for Emscripten; the "
                       "WebAssembly build must compile ONNX Runtime from source")
 endif()
+if (ONNXSIM_RUNTIME_ORT AND
+    (NOT ONNXSIM_BUILTIN_ORT OR ONNXSIM_PREBUILT_ORT OR EMSCRIPTEN))
+  message(FATAL_ERROR "ONNXSIM_RUNTIME_ORT requires ONNXSIM_BUILTIN_ORT=ON and "
+                      "excludes ONNXSIM_PREBUILT_ORT and Emscripten")
+endif()
 if (ONNXSIM_WASM_ORT_WEB AND NOT EMSCRIPTEN)
   message(FATAL_ERROR "ONNXSIM_WASM_ORT_WEB only applies to the Emscripten/"
                       "WebAssembly build (it routes folding through onnxruntime-web)")
 endif()
 
 if (ONNXSIM_BUILTIN_ORT)
-  if (ONNXSIM_PREBUILT_ORT)
+  if (ONNXSIM_RUNTIME_ORT)
+    # Compile against the vendored public headers and open the shared library
+    # when the executor is first used (onnxsim/runtime_ort.cpp): nothing to
+    # build, download or link.
+    set(ONNXRUNTIME_INCLUDE_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime_c_api")
+  elseif (ONNXSIM_PREBUILT_ORT)
     # Link an official ONNX Runtime release (headers + libonnxruntime) and skip
     # the from-source ORT build entirely. This defines an imported `onnxruntime`
     # target and sets ONNXRUNTIME_INCLUDE_DIR, mirroring build_ort.cmake's
@@ -141,7 +153,11 @@ if (ONNXSIM_BUILTIN_ORT)
     endif()
     include(cmake/build_ort.cmake)
   endif()
-  set(ORT_NAME onnxruntime)
+  if (ONNXSIM_RUNTIME_ORT)
+    set(ORT_NAME ${CMAKE_DL_LIBS})
+  else()
+    set(ORT_NAME onnxruntime)
+  endif()
 endif()
 
 if (ONNXSIM_BUILTIN_XNNPACK)
@@ -396,6 +412,12 @@ if (ONNXSIM_BUILTIN_ORT)
   # since onnxsim's optimizer/shape-inference pipeline itself no longer forks
   # on this (see onnxsim.cpp).
   target_compile_definitions(onnxsim PUBLIC ONNXSIM_HAS_ORT)
+  if (ONNXSIM_RUNTIME_ORT)
+    target_sources(onnxsim PRIVATE onnxsim/runtime_ort.cpp)
+    # Without ORT_API_MANUAL_INIT the C++ header itself calls OrtGetApiBase.
+    target_compile_definitions(onnxsim PUBLIC ONNXSIM_RUNTIME_ORT
+                                              ORT_API_MANUAL_INIT)
+  endif()
 endif()
 if (EMSCRIPTEN)
   target_link_libraries(onnxsim onnx_optimizer onnx)
@@ -425,7 +447,8 @@ endif()
 # it into each such consumer individually via this helper rather than
 # requiring LD_LIBRARY_PATH/DYLD_LIBRARY_PATH to be set by hand.
 function(onnxsim_add_ort_rpath target)
-  if (ONNXSIM_BUILTIN_ORT AND NOT WIN32 AND NOT EMSCRIPTEN)
+  if (ONNXSIM_BUILTIN_ORT AND NOT ONNXSIM_RUNTIME_ORT AND NOT WIN32 AND NOT
+      EMSCRIPTEN)
     set_target_properties(${target} PROPERTIES
       INSTALL_RPATH "${ONNXRUNTIME_LIB_DIR}"
       BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")

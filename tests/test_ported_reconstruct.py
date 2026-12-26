@@ -203,6 +203,13 @@ def test_hf_errors(tmp_path):
         )
 
 
+def test_hf_implausible_head_dim(tmp_path):
+    """Refused before a RoPE table of that size is allocated."""
+    config = _hf_config(head_dim=2**60)
+    with pytest.raises(UnsupportedArchitectureError, match="implausible rotary"):
+        reconstruct_hf_graph(_hf_dir(tmp_path, config, _hf_arrays(_hf_config())))
+
+
 def test_hf_undecodable_dtype_only_fails_when_used(tmp_path):
     config = _hf_config(num_hidden_layers=1)
     arrays = _hf_arrays(config)

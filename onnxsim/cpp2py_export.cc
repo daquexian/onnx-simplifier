@@ -48,6 +48,23 @@
 namespace py = nanobind;
 using namespace nanobind::literals;
 
+// protobuf reports a message over its 2 GiB limit only through a return value
+// (and by leaving the bytes empty, which parse as an empty model).
+// onnx_simplifier.py's external-data fallback relies on this being a
+// ValueError.
+template <typename Proto>
+static std::string Serialize(const Proto& proto) {
+  std::string bytes;
+  if (!proto.SerializeToString(&bytes)) {
+    throw py::value_error(("failed to serialize the resulting " +
+                           std::string(proto.GetTypeName()) + " (" +
+                           std::to_string(proto.ByteSizeLong()) +
+                           " bytes; protobuf's limit is 2 GiB)")
+                              .c_str());
+  }
+  return bytes;
+}
+
 // nanobind type casters converting Python ``onnx`` protobuf messages (any
 // object exposing ``SerializeToString``) to/from the corresponding C++ proto
 // via the protobuf wire format. This mirrors ONNX's own
@@ -78,7 +95,7 @@ namespace detail {
     static handle from_cpp(const onnx::ProtoType& proto, rv_policy,            \
                            cleanup_list*) noexcept {                           \
       try {                                                                    \
-        const std::string serialized = proto.SerializeAsString();              \
+        const std::string serialized = Serialize(proto);                       \
         auto py_proto = nanobind::module_::import_("onnx").attr(#ProtoType)(); \
         py_proto.attr("ParseFromString")(                                      \
             nanobind::bytes(serialized.c_str(), serialized.size()));           \
@@ -273,10 +290,10 @@ struct PyModelExecutor : public ModelExecutor {
     inputs_bytes.reserve(inputs.size());
     for (const DLManagedTensor* in : inputs) {
       const std::string str =
-          onnxsim::dlpack::ToTensorProto(in->dl_tensor).SerializeAsString();
+          Serialize(onnxsim::dlpack::ToTensorProto(in->dl_tensor));
       inputs_bytes.emplace_back(str.data(), str.size());
     }
-    std::string model_str = model.SerializeAsString();
+    std::string model_str = Serialize(model);
     auto output_bytes =
         _PyRun(py::bytes(model_str.data(), model_str.size()), inputs_bytes);
     std::vector<DLManagedTensorPtr> outputs;
@@ -324,7 +341,7 @@ struct PyGraphRewriter : public GraphRewriter {
   using GraphRewriter::GraphRewriter;
 
   bool _Run(onnx::ModelProto& model) const override {
-    std::string model_str = model.SerializeAsString();
+    std::string model_str = Serialize(model);
     auto output_bytes = _PyRun(py::bytes(model_str.data(), model_str.size()));
     // An empty ``bytes`` is the "model unchanged" sentinel: the Python rewriter
     // reported that it rewrote nothing, so leave ``model`` alone instead of
@@ -407,7 +424,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         std::optional<py::bytes> out;
         if (result.model.has_value()) {
           std::string bytes;
-          result.model->SerializeToString(&bytes);
+          bytes = Serialize(*result.model);
           out = py::bytes(bytes.data(), bytes.size());
         }
         return {std::move(out), result.info.Dump()};
@@ -462,7 +479,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                sources.emplace_back(source.initializer, source.weight,
                                     static_cast<int>(source.part));
              }
-             const std::string bytes = model.SerializeAsString();
+             const std::string bytes = Serialize(model);
              return std::make_tuple(py::bytes(bytes.data(), bytes.size()),
                                     sources, left);
            });
@@ -510,7 +527,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         onnx::ParseProtoFromBytes(&model, model_bytes.c_str(),
                                   model_bytes.size());
         PropagateLoopShapes(model);
-        const std::string out = model.SerializeAsString();
+        const std::string out = Serialize(model);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -557,7 +574,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = CrossLayerEqualize(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -576,7 +593,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeDynamic(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -596,7 +613,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeDynamicMatMulIntegerToFloat(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -617,7 +634,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeAttentionDynamic(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -638,7 +655,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeTernary(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -658,7 +675,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnly(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -679,7 +696,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyInt4(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -699,7 +716,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyMatMulNBits(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -719,7 +736,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyInt16(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -741,7 +758,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyInt8Block(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -762,7 +779,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyMXFP4(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -782,7 +799,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyDoubleQuantization(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -809,7 +826,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             PruneMagnitude(model, sparsity, n, m, global_sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "sparsity"_a, "n"_a.none(), "m"_a.none(),
@@ -836,7 +853,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyStructuredPruning(
             model, sparsity, importance_norm, global_sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "sparsity"_a, "importance_norm"_a = "l2",
@@ -875,7 +892,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             model, *executor, calibration_data, sparsity, epsilon,
             importance_norm, global_sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a,
@@ -898,7 +915,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyAttentionHeadPruning(model, sparsity, importance_norm);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "sparsity"_a, "importance_norm"_a = "l2");
@@ -928,7 +945,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyAttentionHeadWandaPruning(model, *executor, calibration_data,
                                            sparsity, epsilon, importance_norm);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a,
@@ -969,7 +986,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplySparseGptPruning(model, *executor, calibration_data, sparsity,
                                   n, m, percdamp, proc_block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a,
@@ -1018,7 +1035,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyWandaPruning(model, *executor, calibration_data, sparsity, n,
                               m, epsilon, global_sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a,
@@ -1056,7 +1073,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             model, *executor, calibration_data, block_size,
             num_scale_candidates, scale_lo, scale_hi, skip_names_set);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 32,
@@ -1091,7 +1108,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyOutlierSuppression(
             model, *executor, calibration_data, alpha, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "alpha"_a = 0.5,
@@ -1123,7 +1140,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyLlmInt8(model, *executor, calibration_data,
                                          outlier_threshold, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -1152,7 +1169,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplySpqr(model, *executor, calibration_data,
                                       block_size, outlier_fraction);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 16,
@@ -1181,7 +1198,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyPbLlm(model, *executor, calibration_data, salient_ratio);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -1212,7 +1229,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplySqueezeLlm(model, *executor, calibration_data, block_size,
                             bits, outlier_fraction, num_kmeans_iterations);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 32,
@@ -1245,7 +1262,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyBillm(model, *executor, calibration_data, block_size, percdamp,
                        max_salient_search);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 128,
@@ -1277,7 +1294,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyKvCacheQuantization(
             model, *executor, calibration_data, value_output_names);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -1313,7 +1330,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyOwq(float_model, quantized_model, *executor, calibration_data,
                      outlier_fraction, percdamp);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1342,7 +1359,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyGear(model, *executor, calibration_data, rank,
                                       outlier_fraction);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "rank"_a = 4,
@@ -1370,7 +1387,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyRotateKv(model, *executor, calibration_data);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a);
@@ -1406,7 +1423,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyGptq(float_model, quantized_model, *executor, calibration_data,
                       percdamp, proc_block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1493,7 +1510,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyGptaq(float_model, quantized_model, *executor,
                        calibration_data, percdamp, proc_block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1531,7 +1548,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyQuantease(float_model, quantized_model, *executor,
                            calibration_data, num_epochs);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1563,7 +1580,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyLqer(float_model, quantized_model, *executor,
                                       calibration_data, rank, eps);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1596,7 +1613,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyNormTweaking(float_model, quantized_model,
                                               *executor, calibration_data, eps);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1631,7 +1648,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyDac(float_model, quantized_model, *executor, calibration_data,
                      min_expected_error_reduction, correction_threshold);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1667,7 +1684,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyAwq(float_model, quantized_model, *executor,
                                      calibration_data, num_alpha_steps);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1710,7 +1727,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                           calibration_data, num_iterations, learning_rate,
                           reg_param, warm_start, beta_start, beta_end);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1753,7 +1770,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             num_iterations, weight_learning_rate, activation_learning_rate,
             reg_param, warm_start, beta_start, beta_end);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1793,7 +1810,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             float_model, quantized_model, *executor, calibration_data,
             num_clip_steps, num_alpha_steps, min_clip_ratio);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1828,7 +1845,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             float_model, quantized_model, *executor, calibration_data,
             num_clip_steps, num_alpha_steps, min_clip_ratio, affine_block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1871,7 +1888,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                        calibration_data, num_iterations, learning_rate,
                        reg_param, warm_start, beta_start, beta_end, fisher_eps);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -1907,7 +1924,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             model, *executor, calibration_data, high_bits_fraction, block_size,
             sensitivity_metric);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -1938,7 +1955,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplySmoothAttention(model, *executor, calibration_data, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "epsilon"_a = 1e-5);
@@ -1966,7 +1983,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyPtq4Vit(model, *executor, calibration_data, n_levels);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "n_levels"_a = 256);
@@ -2011,7 +2028,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             num_iterations, learning_rate, clip_learning_rate, reg_param,
             warm_start, beta_start, beta_end, clip_ratio_min, clip_ratio_max);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -2054,7 +2071,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             float_model, quantized_model, *executor, calibration_data,
             num_iterations, learning_rate, log_clip);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -2093,7 +2110,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyFoem(float_model, quantized_model, *executor, calibration_data,
                       percdamp, proc_block_size, foem_beta);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -2128,7 +2145,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplySlimLlm(model, *executor, calibration_data, target_bits,
                          low_bits, high_bits, group_size, percdamp);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -2165,7 +2182,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyMoequant(model, *executor, calibration_data, quant_block_size,
                           percdamp, proc_block_size, ebss, seed);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -2205,7 +2222,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyQronos(float_model, quantized_model, *executor,
                         calibration_data, percdamp, proc_block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -2247,7 +2264,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             num_iterations, par_rounds, learning_rate, scale_learning_rate,
             reg_param, warm_start, beta_start, beta_end);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "float_model_bytes"_a, "quantized_model_bytes"_a,
@@ -2286,7 +2303,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyQuarotGptq(model, *executor, calibration_data, seed,
                             block_size, percdamp, proc_block_size, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "seed"_a = 0,
@@ -2331,7 +2348,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyGptvq(model, *executor, calibration_data, seed, vector_dim,
                        num_centroids, num_iterations, percdamp, skip_names_set);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "seed"_a = 0,
@@ -2364,7 +2381,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplySmoothQuant(model, *executor, calibration_data,
                                              alpha, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "alpha"_a = 0.5,
@@ -2398,7 +2415,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyFptq(model, *executor, calibration_data, alpha,
                                       outlier_ratio_threshold, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "alpha"_a = 0.5,
@@ -2436,7 +2453,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyEasyquant(model, *executor, calibration_data, num_iterations,
                            num_candidates, search_span);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -2476,7 +2493,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyRptqReorder(model, *executor, calibration_data,
                                              seed, num_clusters);
         std::string out;
-        result.model.SerializeToString(&out);
+        out = Serialize(result.model);
         std::vector<std::tuple<std::string, std::string, std::string,
                                std::vector<int64_t>,
                                std::vector<std::pair<int64_t, int64_t>>>>
@@ -2532,7 +2549,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         options.seed = static_cast<uint64_t>(seed);
         const auto result = InjectLora(model, options);
         std::string out;
-        result.model.SerializeToString(&out);
+        out = Serialize(result.model);
         std::vector<
             std::tuple<std::string, std::string, std::string, std::string,
                        std::string, int64_t, std::optional<double>>>
@@ -2576,7 +2593,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplySpinquant(model, *executor, calibration_data, block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 32);
@@ -2609,7 +2626,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyParoquant(model, *executor, calibration_data, block_size,
                            alpha, num_angle_steps, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "block_size"_a = 32,
@@ -2644,7 +2661,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyDuquant(model, *executor, calibration_data, seed, block_size,
                          outlier_fraction, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "seed"_a = 0,
@@ -2678,7 +2695,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyOutlierSuppressionPlus(
             model, *executor, calibration_data, alpha, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "alpha"_a = 0.5,
@@ -2700,7 +2717,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyMoeExpertChannelPruning(model, sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "sparsity"_a);
@@ -2720,7 +2737,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyQMoEExpertChannelPruning(model, sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "sparsity"_a);
@@ -2749,7 +2766,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyMoeWholeExpertPruning(
             model, *executor, calibration_data, sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a);
@@ -2777,7 +2794,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyQMoEWholeExpertPruning(
             model, *executor, calibration_data, sparsity);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a);
@@ -2812,7 +2829,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyTransformerBlockPruning(
             model, *executor, calibration_data, sparsity, num_blocks_to_drop);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "sparsity"_a,
@@ -2849,7 +2866,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyEmbeddingVocabPruning(
             model, keep_token_ids, drop_token_ids, input_name);
         std::string out;
-        result.model.SerializeToString(&out);
+        out = Serialize(result.model);
         return {py::bytes(out.data(), out.size()), result.matched,
                 result.kept_token_ids, result.lm_head_pruned};
       },
@@ -2874,7 +2891,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyEmbeddingVocabMagnitudePruning(
             model, sparsity, protect_token_ids, input_name);
         std::string out;
-        result.model.SerializeToString(&out);
+        out = Serialize(result.model);
         return {py::bytes(out.data(), out.size()), result.matched,
                 result.kept_token_ids, result.lm_head_pruned};
       },
@@ -2897,7 +2914,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyAnyPrecisionLlm(model, bits, max_bits, block_size);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "bits"_a = 4, "max_bits"_a = 8, "block_size"_a = 32);
@@ -2918,7 +2935,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyQuarot(model, seed, block_size, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "seed"_a, "block_size"_a = 32, "epsilon"_a = 1e-12f);
@@ -2937,7 +2954,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyIQ4NL(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -2956,7 +2973,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ4_0(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -2971,7 +2988,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ4_1(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -2991,7 +3008,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ5_0(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3006,7 +3023,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ5_1(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3025,7 +3042,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ8_0(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3045,7 +3062,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ2K(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3066,7 +3083,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ3K(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3086,7 +3103,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ4K(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3105,7 +3122,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ5K(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3125,7 +3142,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufTernaryQuant(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3143,7 +3160,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyFp6Llm(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3163,7 +3180,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyGgufQ6K(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3182,7 +3199,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyLeptoquant(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3201,7 +3218,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyNF4(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3220,7 +3237,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyIF4(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3239,7 +3256,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyNVFP4Quantization(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3259,7 +3276,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyDeepSeekFp8(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3279,7 +3296,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyKMeansQuantization(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3298,7 +3315,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyHQQ(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3317,7 +3334,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyIBertGelu(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3336,7 +3353,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyIBertSoftmax(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3355,7 +3372,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyADPQ(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3374,7 +3391,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyICQuant(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3392,7 +3409,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyOlive(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3410,7 +3427,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyAQLM(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3429,7 +3446,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyDropByDrop(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3448,7 +3465,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyLoBcq(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3467,7 +3484,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyQuipSharp(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3487,7 +3504,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyAttentionQuantization(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3509,7 +3526,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyZeroQuant(model, block_size, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "block_size"_a = 32, "epsilon"_a = 1e-12f);
@@ -3528,7 +3545,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyIntactKv(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3547,7 +3564,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyKbvqMoe(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3566,7 +3583,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeWeightOnlyLlmFp4(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3591,7 +3608,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyLlmFp4ActivationQuantization(model, epsilon);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "epsilon"_a = 1e-12);
@@ -3623,7 +3640,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyLlmFp4ActivationQuantizationPerTensor(
             model, *executor, calibration_data, clip_ratios);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a,
@@ -3652,7 +3669,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplyBwaPtq(model, *executor, calibration_data,
                                         group_size, max_em_iters);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "group_size"_a = 128,
@@ -3687,7 +3704,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
             ApplyPruningFinetune(original_model, pruned_model, *executor,
                                  calibration_data, reg_param);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "original_model_bytes"_a, "pruned_model_bytes"_a,
@@ -3706,7 +3723,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyQoq(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3726,7 +3743,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = ApplyDsq(model);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a);
@@ -3754,7 +3771,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyDaq(base_model, post_trained_model, metric, skip_names_set);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "base_model_bytes"_a, "post_trained_model_bytes"_a, "metric"_a = "cosine",
@@ -3789,7 +3806,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result = ApplySvdquant(model, *executor, calibration_data,
                                           rank, block_size, smooth_alpha);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "executor"_a, "model_bytes"_a, "calibration_data"_a, "rank"_a = 32,
@@ -3815,7 +3832,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyLowRankCompensation(float_model, quantized_model, rank);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "float_model_bytes"_a, "quantized_model_bytes"_a, "rank"_a = 8);
@@ -3838,7 +3855,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             ApplyEmbeddingQuantizationBinary(model, output_name);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "output_name"_a = "");
@@ -3875,7 +3892,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeStatic(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -3894,7 +3911,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeStaticInt16(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -3933,7 +3950,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperator(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -3974,7 +3991,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             QuantizeQOperatorElementwise(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4015,7 +4032,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         const auto result =
             QuantizeQOperatorActivation(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4055,7 +4072,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperatorConcat(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4095,7 +4112,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperatorSoftmax(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4136,7 +4153,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperatorPool(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4176,7 +4193,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperatorWhere(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4217,7 +4234,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeQOperatorGemm(model, activation_ranges);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "activation_ranges"_a);
@@ -4239,7 +4256,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeFp16(model, keep_io_types);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "keep_io_types"_a = true);
@@ -4260,7 +4277,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeBf16(model, keep_io_types);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "keep_io_types"_a = true);
@@ -4284,7 +4301,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
                             model_proto_bytes.size());
         const auto result = QuantizeFp8(model, format, keep_io_types);
         std::string out;
-        result.SerializeToString(&out);
+        out = Serialize(result);
         return py::bytes(out.data(), out.size());
       },
       "model_bytes"_a, "format"_a = "e4m3", "keep_io_types"_a = true);
@@ -4407,7 +4424,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
              overwrite_input_shapes, unused_output, extra_optimizers,
              include_subgraph);
          std::string out;
-         result.SerializeToString(&out);
+         out = Serialize(result);
          return py::bytes(out.data(), out.size());
        },
        "executor"_a, "model_bytes"_a, "skip_optimizers"_a.none(),
@@ -4773,7 +4790,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
               "safetensors file has no embedded onnxsim model (a plain "
               "weights-only archive is not importable as a graph)");
         }
-        const std::string out = model.SerializeAsString();
+        const std::string out = Serialize(model);
         return {py::bytes(out.data(), out.size()), std::move(pool)};
       },
       "in_path"_a);
@@ -4807,7 +4824,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
               "gguf file has no embedded onnxsim model (a plain weights-only "
               "archive is not importable as a graph)");
         }
-        const std::string out = model.SerializeAsString();
+        const std::string out = Serialize(model);
         return {py::bytes(out.data(), out.size()), std::move(pool)};
       },
       "in_path"_a);
@@ -4868,7 +4885,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
           onnxsim::tensor_pool::LoadModelWithTensorPool(path, &model, pool,
                                                         /*hydrate_all=*/false);
         }
-        const std::string out = model.SerializeAsString();
+        const std::string out = Serialize(model);
         return {py::bytes(out.data(), out.size()), std::move(pool)};
       },
       "path"_a);
@@ -4902,7 +4919,7 @@ NB_MODULE(onnxsim_cpp2py_export, m) {
         std::vector<std::string> skipped;
         onnxsim::tensor_pool::ImportModelWithGGUFToPool(model, gguf_path,
                                                         matched, &skipped);
-        const std::string out = model.SerializeAsString();
+        const std::string out = Serialize(model);
         return {py::bytes(out.data(), out.size()), std::move(matched),
                 std::move(skipped)};
       },

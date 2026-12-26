@@ -29,6 +29,20 @@ So: **building ONNX Runtime is not required to build, test, or ship the Python w
 If you see long ONNX Runtime C++ compilation, that's the `ONNXSIM_BUILTIN_ORT=ON` path
 (standalone C++/WASM), not the wheel path.
 
+### The C library does not need an ONNX Runtime build either
+
+`onnxsim_c` (`ONNXSIM_C_API=ON`) requires `ONNXSIM_BUILTIN_ORT=ON`, but that only
+means "has an ONNX Runtime executor". Two options avoid the source build:
+
+- `-DONNXSIM_PREBUILT_ORT=ON` downloads and links a release
+  (`cmake/prebuilt_ort.cmake`);
+- `-DONNXSIM_RUNTIME_ORT=ON` compiles against the headers in
+  `third_party/onnxruntime_c_api` and opens the shared library when the executor is
+  first used (`onnxsim/runtime_ort.cpp`; `ONNXSIM_ORT_LIBRARY` names it). In this
+  mode `InitEnv()` loads nothing, so call `EnsureBuiltinModelExecutor()` before
+  folding with `GetBuiltinModelExecutor()`; otherwise a missing library shows only as
+  a warning per node. `tests/test_c_api_runtime_ort.py` tests it.
+
 ## `ONNXSIM_NON_CORE_FEATURES` skips the LLM/PTQ quantization + pruning algorithm library
 
 `onnxsim/` ships ~50 self-contained, single-call quantization- and pruning-algorithm

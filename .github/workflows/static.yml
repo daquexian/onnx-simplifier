@@ -46,6 +46,7 @@ on:
       - "scripts/convertmodel/**"
       - "scripts/regression/models.json"
       - "npm/onnxsim/**"
+      - "tests/data/fitq_converter/**"
       - "scripts/build_npm_package.sh"
       - "scripts/stage_npm_package.sh"
       - ".gitmodules"
