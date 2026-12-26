@@ -1141,7 +1141,7 @@ def _heads(last, opset=16):
     # [N, 8, H, W] -> [N, 2, 4, H, W] -> [N, 2, 4, last], as exported by einops.
     return _model(
         f"""
-        g (float[N,8,H,W] X, int64[1] given) => (float[N,2,4,L] Y)
+        g (float[N,8,H,W] X, int64[1] given, float[1,1,P,Q] image) => (float[N,2,4,L] Y)
         <int64[1] two = {{2}}, int64[1] four = {{4}}, int64[1] zero = {{0}},
          int64 i2 = {{2}}, int64 i3 = {{3}}, int64[1] i0 = {{0}}>
         {{
@@ -1178,7 +1178,11 @@ def test_fuse_consecutive_reshapes_with_runtime_sizes():
     # image.
     for shape in [(3, 8, 2, 5), (1, 8, 7, 1), (0, 8, 2, 5)]:
         x = np.random.rand(*shape).astype(np.float32)
-        feeds = {"X": x, "given": np.array([shape[2] * shape[3]])}
+        feeds = {
+            "X": x,
+            "given": np.array([shape[2] * shape[3]]),
+            "image": np.zeros((1, 1, 2, 2), np.float32),
+        }
         (a,), (b,) = before.run(None, feeds), after.run(None, feeds)
         assert a.shape == (shape[0], 2, 4, shape[2] * shape[3])
         assert a.shape == b.shape
@@ -1189,7 +1193,10 @@ def test_fuse_consecutive_reshapes_with_runtime_sizes():
     "last, opset",
     [
         (_PRODUCT, 13),  # Reshape has no allowzero yet.
-        ("last = Identity(given)", 16),  # May be a 0 that means "copy".
+        # These may be 0, a copy of the first Reshape's size, while X is not
+        # empty.
+        ("last = Identity(given)", 16),
+        ("last = Shape<start = 3, end = 4>(image)", 16),
         ("hw = Sub(h0, w0) last = Unsqueeze(hw, zero)", 16),
         ("hw = Div(h0, w0) last = Unsqueeze(hw, zero)", 16),
     ],
