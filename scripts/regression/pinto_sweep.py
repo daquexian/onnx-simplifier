@@ -78,7 +78,8 @@ def _random_feeds(session, fill):
                 shape.append(fill)
         kind = i.type[len("tensor(") : -1]
         scale = 255 if kind == "uint8" else 1
-        feeds[i.name] = (rng.random(shape) * scale).astype(types.get(kind, kind))
+        value = np.asarray(rng.random(shape) * scale)
+        feeds[i.name] = value.astype(types.get(kind, kind))
     return feeds
 
 
