@@ -25,9 +25,9 @@ import collections
 
 import numpy as np
 import onnx
-import onnxruntime as ort
 import pytest
 from onnx import parser
+from onnx.reference import ReferenceEvaluator
 
 import onnxsim
 from onnxsim import backend, model_checking
@@ -540,9 +540,8 @@ def test_fuse_consecutive_reduce_keeps_the_output_shape(
         opset=13,
     )
     simplified, _ = onnxsim.simplify(model)
-    session = ort.InferenceSession(
-        simplified.SerializeToString(), providers=["CPUExecutionProvider"]
-    )
+    # Not ONNX Runtime, which CI's big endian job does not have.
+    session = ReferenceEvaluator(simplified)
     np.testing.assert_array_equal(session.run(None, {"X": x})[0], z)
     if first_keepdims == second_keepdims:
         assert [n.op_type for n in simplified.graph.node] == ["ReduceMax"]
