@@ -303,6 +303,33 @@ bool OptAndShapeOnGraph(onnx::Graph& g, bool optimize, bool shape_inference,
   return any_changed;
 }
 
+// Removing a no-op node gives its input the sizes known for its output, also
+// when that is an input of the model. Put back the names the caller gave the
+// open dimensions of the inputs. A size that became a number is kept.
+static void RestoreInputDimNames(
+    onnx::ModelProto& model,
+    const std::vector<onnx::ValueInfoProto>& declared_inputs) {
+  std::unordered_map<std::string, const onnx::TensorShapeProto*> declared;
+  for (const auto& input : declared_inputs) {
+    if (input.type().tensor_type().has_shape()) {
+      declared.emplace(input.name(), &input.type().tensor_type().shape());
+    }
+  }
+  for (auto& input : *model.mutable_graph()->mutable_input()) {
+    const auto it = declared.find(input.name());
+    if (it == declared.end() || !input.type().tensor_type().has_shape()) {
+      continue;
+    }
+    auto* shape = input.mutable_type()->mutable_tensor_type()->mutable_shape();
+    if (shape->dim_size() != it->second->dim_size()) continue;
+    for (int i = 0; i < shape->dim_size(); ++i) {
+      if (!shape->dim(i).has_dim_value()) {
+        *shape->mutable_dim(i) = it->second->dim(i);
+      }
+    }
+  }
+}
+
 // Shared body of Simplify()/SimplifyConsumeInput() below, differing only in
 // how ``sim_model`` -- the mutable working copy the fixed point runs on --
 // gets built from ``model``. ``mutable_model`` is null (and ``model`` is
@@ -723,6 +750,8 @@ static onnx::ModelProto SimplifyMainGraph(
   if (overwrite_input_shapes) {
     ApplyInputShapeOverwrite(sim_model, *overwrite_input_shapes);
   }
+  const std::vector<onnx::ValueInfoProto> declared_inputs(
+      sim_model.graph().input().begin(), sim_model.graph().input().end());
   // Drop the named graph outputs, if requested, before the fixed point so
   // dead-end elimination cleans up nodes that only fed them.
   if (unused_output) {
@@ -953,6 +982,7 @@ static onnx::ModelProto SimplifyMainGraph(
   const std::vector<std::string> assigned_node_names =
       AssignMissingNodeNames(sim_model);
   DropIncompleteValueInfo(sim_model);
+  RestoreInputDimNames(sim_model, declared_inputs);
   if (nested) return sim_model;
   RecordSimplifyOptionsMetadata(
       sim_model, skip_optimizers, constant_folding, shape_inference,

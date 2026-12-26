@@ -692,6 +692,54 @@ onnxsim::SymNode ToSymNode(onnx::Node* node) {
   return n;
 }
 
+static const onnx::Symbol kAllowZero("allowzero");
+
+// Whether Reshape can take the zeros of its target literally.
+static bool HasAllowZero(onnx::Graph& g) {
+  for (const onnx::OpSetID& opset : g.opset_versions_mutable()) {
+    if (opset.domain().empty() || opset.domain() == "ai.onnx") {
+      return opset.version() >= 14;
+    }
+  }
+  return false;
+}
+
+// Whether `node` is Reshape(Reshape(x, s1), s2) where only s2 matters, provided
+// that its zeros are taken literally.
+//
+// A 0 in s2 copies a size of the first Reshape's output, and would copy another
+// one of x. fuse_consecutive_reshapes handles the cases that cannot change.
+// Here each unknown entry of s2 divides the number of elements of x, as in [N,
+// C * D, H, W] -> [N, C, D, H, W] -> [N, C, D, H * W]. So it is 0 only if x is
+// empty, and then a literal 0 is what the exporter meant.
+static bool IsReshapeOfReshapeToSizes(
+    onnx::Node* node, const std::map<std::string, onnxsim::SymShape>& shapes,
+    const std::map<std::string, onnxsim::SymTensor>& values) {
+  if (node->kind() != onnx::kReshape || node->inputs().size() != 2 ||
+      node->outputs().size() != 1) {
+    return false;
+  }
+  onnx::Node* first = node->input(0)->node();
+  if (first->kind() != onnx::kReshape || first->inputs().size() != 2 ||
+      node->input(0)->uses().size() != 1) {
+    return false;
+  }
+  const auto shape = shapes.find(first->input(0)->uniqueName());
+  const auto target = values.find(node->input(1)->uniqueName());
+  if (shape == shapes.end() || target == values.end() ||
+      target->second.scalar) {
+    return false;
+  }
+  onnxsim::SymExpr elements(1);
+  for (const auto& size : shape->second) elements *= size;
+  return std::all_of(target->second.data.begin(), target->second.data.end(),
+                     [&](const onnxsim::SymExpr& e) {
+                       if (!e.is_symbolic()) return e.to_int() > 0;
+                       return onnxsim::NonNegativeForAnySize(e) &&
+                              onnxsim::TryExactDivide(elements, e).has_value();
+                     });
+}
+
 // Graph-native counterpart of EvaluateModelSymbolicValues.
 onnxsim::ShapesAndValues EvaluateGraphSymbolicValues(
     onnx::Graph& g, const std::vector<onnx::Node*>& node_ptrs) {
@@ -1430,6 +1478,8 @@ bool _EvalPartialShapeOnGraph(
 
   // Expands to the shape the input has already.
   std::unordered_set<onnx::Node*> nop_expands;
+  // Reshapes of a Reshape that can take the first one's input instead.
+  std::unordered_set<onnx::Node*> second_reshapes;
   // Native symbolic evaluation (issue #532), merged into the same two
   // rewrite maps exactly as _EvalPartialShape does.
   const auto symbolic = EvaluateGraphSymbolicValues(g, node_ptrs);
@@ -1553,6 +1603,12 @@ bool _EvalPartialShapeOnGraph(
         nop_expands.insert(node);
       }
     }
+    for (onnx::Node* node : node_ptrs) {
+      if (HasAllowZero(g) &&
+          IsReshapeOfReshapeToSizes(node, symbolic.shape, sym_values)) {
+        second_reshapes.insert(node);
+      }
+    }
   }
 
   // Restore the graph's shape/type state to what it was before this pass's
@@ -1585,7 +1641,8 @@ bool _EvalPartialShapeOnGraph(
     }
   }
 
-  if (folded_values.empty() && reshape_fixes.empty() && nop_expands.empty()) {
+  if (folded_values.empty() && reshape_fixes.empty() && nop_expands.empty() &&
+      second_reshapes.empty()) {
     return refined;
   }
 
@@ -1610,6 +1667,11 @@ bool _EvalPartialShapeOnGraph(
         onnx::optimization::tryReplacingAllUsesWith(out, node->input(0))) {
       node->destroy();
       continue;
+    }
+    if (second_reshapes.count(node) > 0 &&
+        reshape_fixes.count(out->uniqueName()) == 0) {
+      node->replaceInput(0, node->input(0)->node()->input(0));
+      node->i_(kAllowZero, 1);
     }
     auto iter = folded_values.find(out->uniqueName());
     if (iter != folded_values.end()) {
