@@ -145,6 +145,10 @@ std::optional<bool> TryEqual(const SymExpr& a, const SymExpr& b);
 // but N - M and N - 1 are undecidable). Sound, not complete.
 bool ProvablyNonNegative(const SymExpr& a);
 
+// The same assuming only that every symbol >= 0, which also holds for the size
+// of an empty tensor: nothing is subtracted.
+bool NonNegativeForAnySize(const SymExpr& a);
+
 // -1 if a <= b is provable, +1 if a >= b is provable, 0 if a == b, nullopt if
 // neither is, every symbol being >= 1.
 std::optional<int> TryCompare(const SymExpr& a, const SymExpr& b);

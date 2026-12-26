@@ -536,7 +536,16 @@ class Evaluator {
         *a, *b,
         [](const SymExpr& x, const SymExpr& y) -> std::optional<SymExpr> {
           auto eq = TryEqual(x, y);
-          if (!eq) return std::nullopt;  // undecidable comparison
+          if (!eq) {
+            // Different if one is larger for all sizes, such as any size and
+            // the -1 that an exported Expand compares it to.
+            const SymExpr diff = x - y;
+            if (NonNegativeForAnySize(diff - SymExpr(1)) ||
+                NonNegativeForAnySize(SymExpr(-1) - diff)) {
+              return SymExpr(0);
+            }
+            return std::nullopt;  // undecidable comparison
+          }
           return SymExpr(*eq ? 1 : 0);
         });
   }

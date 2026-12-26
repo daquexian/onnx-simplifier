@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <set>
 #include <string>
 #include <utility>
@@ -22,6 +23,12 @@ SymExpr FreshDims::operator()() {
   return SymExpr::Symbol("unk_" + std::to_string(next_++));
 }
 
+SymExpr FreshDims::For(const std::string& computation) {
+  const auto known = known_.find(computation);
+  if (known != known_.end()) return known->second;
+  return known_.emplace(computation, (*this)()).first->second;
+}
+
 // --- broadcasting ----------------------------------------------------------
 
 SymExpr BroadcastDim(const SymExpr& a, const SymExpr& b, FreshDims& fresh) {
@@ -30,9 +37,10 @@ SymExpr BroadcastDim(const SymExpr& a, const SymExpr& b, FreshDims& fresh) {
   if (ca && *ca == 1) return b;
   if (cb && *cb == 1) return a;
   auto eq = TryEqual(a, b);
-  if (eq && *eq) return a;            // provably the same dim
-  if (ca && cb) return SymExpr(*ca);  // both concrete, differing (invalid ONNX)
-  return fresh();                     // differing symbolic dims: keep distinct
+  if (eq && *eq) return a;      // provably the same dim
+  if (ca) return SymExpr(*ca);  // the other can only be this size, or 1
+  if (cb) return SymExpr(*cb);
+  return fresh();  // differing symbolic dims: keep distinct
 }
 
 Shape Broadcast(const std::vector<Shape>& shapes, FreshDims& fresh) {
@@ -68,10 +76,19 @@ Shape Expand(const Shape& input, const std::vector<std::int64_t>& target,
 
 Shape Reshape(const std::optional<Shape>& input,
               const std::vector<std::int64_t>& target, FreshDims& fresh) {
+  return ReshapeTo(input, Shape(target.begin(), target.end()), fresh);
+}
+
+Shape ReshapeTo(const std::optional<Shape>& input, const Shape& target,
+                FreshDims& fresh) {
   Shape out(target.size());
   int neg_one = -1;
   for (std::size_t i = 0; i < target.size(); ++i) {
-    const std::int64_t t = target[i];
+    if (target[i].is_symbolic()) {
+      out[i] = target[i];
+      continue;
+    }
+    const std::int64_t t = target[i].to_int();
     if (t == -1) {
       neg_one = static_cast<int>(i);
       continue;
@@ -226,8 +243,19 @@ std::optional<Shape> Slice(
     if (axis < 0 || axis >= rank) return std::nullopt;
     const std::int64_t step = (steps && j < steps->size()) ? (*steps)[j] : 1;
     auto dim = Concrete(input[static_cast<std::size_t>(axis)]);
-    if (!dim || step == 0) {
+    if (!dim && step == 1 && starts[j] == 0 &&
+        ends[j] >= std::numeric_limits<std::int32_t>::max()) {
+      continue;
+    }
+    if (step == 0) {
       out[static_cast<std::size_t>(axis)] = fresh();
+      continue;
+    }
+    if (!dim) {
+      out[static_cast<std::size_t>(axis)] =
+          fresh.For("slice " + input[static_cast<std::size_t>(axis)].str() +
+                    "," + std::to_string(starts[j]) + "," +
+                    std::to_string(ends[j]) + "," + std::to_string(step));
       continue;
     }
     const std::int64_t len = *dim;
@@ -340,14 +368,24 @@ std::optional<Shape> WindowedOutput(const Shape& x, SymExpr channels_out,
         spatial + i < static_cast<std::int64_t>(attrs.pads.size())
             ? attrs.pads[spatial + i]
             : 0;
-    // Exact only when the input spatial dim is a concrete int; a strided window
-    // over a symbolic length is not a polynomial, so it gets a fresh symbol.
-    if (!in) {
-      out.push_back(fresh());
-      continue;
-    }
     const std::int64_t k = kernel[static_cast<std::size_t>(i)];
     const std::int64_t eff = d * (k - 1) + 1;  // dilated kernel extent
+    // A strided window over a symbolic length is not a polynomial, so it gets a
+    // fresh symbol. So does one that shrinks it: a sum of sizes is known not to
+    // be negative, but a difference is not.
+    if (!in) {
+      const std::int64_t grows = pb + pe - eff + 1;
+      if (s == 1 && grows >= 0) {
+        out.push_back(in_dim + SymExpr(grows));
+        continue;
+      }
+      std::string window = "window " + in_dim.str();
+      for (std::int64_t v : {eff, s, pb, pe, std::int64_t{attrs.ceil_mode}}) {
+        window += "," + std::to_string(v);
+      }
+      out.push_back(fresh.For(window));
+      continue;
+    }
     const std::int64_t numer = *in + pb + pe - eff;
     if (numer < 0) {
       out.push_back(fresh());

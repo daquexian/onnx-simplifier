@@ -101,15 +101,22 @@ class ShapeInferer {
       : shapes_(shapes), value_of_(std::move(value_of)) {}
 
   void Visit(const SymNode& node) {
-    if (node.output.empty() || node.output[0].empty()) return;
-    std::optional<SymShape> shape;
+    if (node.output.empty()) return;
     try {
-      shape = Infer(node);
+      if (node.op_type == "Split") {
+        VisitSplit(node);
+      } else {
+        Record(node.output[0], Infer(node));
+      }
     } catch (const std::overflow_error&) {
       // A size that does not fit 64 bits: left unknown.
     }
-    if (!shape) return;
-    auto [known, inserted] = shapes_.try_emplace(node.output[0], *shape);
+  }
+
+ private:
+  void Record(const std::string& name, std::optional<SymShape> shape) {
+    if (!shape || name.empty()) return;
+    auto [known, inserted] = shapes_.try_emplace(name, *shape);
     if (inserted) return;
     // A size that was known already is worth more than a symbol for it.
     if (known->second.size() == shape->size()) {
@@ -121,7 +128,29 @@ class ShapeInferer {
     known->second = std::move(*shape);
   }
 
- private:
+  // Only the size along the axis differs from the input's, and only that is
+  // left to a symbol if the parts are not given.
+  void VisitSplit(const SymNode& node) {
+    if (node.input.empty()) return;
+    const auto x = Operand(node.input[0]);
+    if (!x) return;
+    int64_t axis = IntAttr(node, "axis", 0).value();
+    if (axis < 0) axis += static_cast<int64_t>(x->size());
+    if (axis < 0 || axis >= static_cast<int64_t>(x->size())) return;
+    const auto parts = IntListOperand(node, "split", 1);
+    for (std::size_t i = 0; i < node.output.size(); ++i) {
+      SymShape shape = *x;
+      if (parts && i < parts->size()) {
+        shape[axis] = SymExpr((*parts)[i]);
+      } else {
+        const SymShape* known = Shape(node.output[i]);
+        shape[axis] =
+            known && known->size() == x->size() ? (*known)[axis] : fresh_();
+      }
+      Record(node.output[i], std::move(shape));
+    }
+  }
+
   const SymShape* Shape(const std::string& name) const {
     if (name.empty()) return nullptr;
     auto it = shapes_.find(name);
@@ -195,6 +224,8 @@ class ShapeInferer {
     if (op == "ConvTranspose") return InferConvTranspose(node);
     if (op == "Resize") return InferResize(node);
     if (op == "Shape") return InferShape(node);
+    if (op == "ConstantOfShape") return InferConstantOfShape(node);
+    if (op == "Range") return InferRange(node);
     if (op == "MaxPool" || op == "AveragePool" || op == "LpPool")
       return InferConvPool(node, /*is_pool=*/true);
     if (op == "GlobalAveragePool" || op == "GlobalMaxPool" ||
@@ -311,6 +342,29 @@ class ShapeInferer {
     return SymShape{SymExpr(static_cast<int64_t>(x->size()))};
   }
 
+  std::optional<SymShape> InferConstantOfShape(const SymNode& node) {
+    if (node.input.empty()) return std::nullopt;
+    const SymTensor* target = value_of_(node.input[0]);
+    if (!target || !target->is_vector()) return std::nullopt;
+    return target->data;
+  }
+
+  // Counting up to a size, as index grids do.
+  std::optional<SymShape> InferRange(const SymNode& node) {
+    if (node.input.size() < 3) return std::nullopt;
+    const SymTensor* start = value_of_(node.input[0]);
+    const SymTensor* limit = value_of_(node.input[1]);
+    const SymTensor* delta = value_of_(node.input[2]);
+    if (!start || !limit || !delta || start->size() != 1 ||
+        limit->size() != 1 || delta->size() != 1 ||
+        ConcreteInt(start->data[0]) != 0 || ConcreteInt(delta->data[0]) != 1) {
+      return std::nullopt;
+    }
+    // A negative limit would give no elements.
+    if (!NonNegativeForAnySize(limit->data[0])) return std::nullopt;
+    return SymShape{limit->data[0]};
+  }
+
   std::optional<SymShape> InferGlobalPool(const SymNode& node) {
     if (node.input.empty()) return std::nullopt;
     auto x = Operand(node.input[0]);
@@ -346,14 +400,23 @@ class ShapeInferer {
 
   std::optional<SymShape> InferReshape(const SymNode& node) {
     if (node.input.size() < 2) return std::nullopt;
-    auto target = IntListOperand(node, "shape", 1);
-    if (!target) return std::nullopt;
-    // The rule reads a 0 as a copy of the input's dimension.
-    if (IntAttr(node, "allowzero", 0).value() != 0 &&
-        std::find(target->begin(), target->end(), 0) != target->end())
+    SymShape target;
+    if (const SymTensor* value = value_of_(node.input[1])) {
+      target = value->data;
+    } else {
       return std::nullopt;
+    }
+    const bool allowzero = IntAttr(node, "allowzero", 0).value() != 0;
+    for (const SymExpr& e : target) {
+      // Only a constant can be told to be a -1. The rule reads a 0 as a copy of
+      // the input's dimension.
+      if (e.is_symbolic() ? !NonNegativeForAnySize(e)
+                          : (allowzero && e.is_zero())) {
+        return std::nullopt;
+      }
+    }
     // The input shape may be unknown; the rule then makes fresh symbols.
-    return shaping::Reshape(Operand(node.input[0]), *target, fresh_);
+    return shaping::ReshapeTo(Operand(node.input[0]), target, fresh_);
   }
 
   std::optional<SymShape> InferSqueeze(const SymNode& node) {
@@ -376,9 +439,13 @@ class ShapeInferer {
   std::optional<SymShape> InferExpand(const SymNode& node) {
     if (node.input.size() < 2) return std::nullopt;
     auto x = Operand(node.input[0]);
-    auto target = IntListOperand(node, "shape", 1);
-    if (!x || !target) return std::nullopt;
-    return shaping::Expand(*x, *target, fresh_);
+    if (!x) return std::nullopt;
+    if (auto target = IntListOperand(node, "shape", 1)) {
+      return shaping::Expand(*x, *target, fresh_);
+    }
+    const SymTensor* target = value_of_(node.input[1]);
+    if (!target || !target->is_vector()) return std::nullopt;
+    return shaping::Broadcast({*x, target->data}, fresh_);
   }
 
   std::optional<SymShape> InferGather(const SymNode& node) {

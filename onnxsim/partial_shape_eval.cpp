@@ -4,7 +4,9 @@
 #include <onnx/onnx_pb.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -192,6 +194,146 @@ bool RefineReshapeShapesOnGraph(onnx::Graph& g) {
     }
   }
   return changed;
+}
+
+namespace {
+
+// The constant scales of a Resize or Upsample that has no sizes.
+std::optional<std::vector<float>> ConstantResizeScales(const onnx::Node* node) {
+  static const onnx::Symbol kResizeOp("Resize");
+  static const onnx::Symbol kUpsampleOp("Upsample");
+  if ((node->kind() != kResizeOp && node->kind() != kUpsampleOp) ||
+      (node->has_domain() && !node->domain().empty() &&
+       node->domain() != "ai.onnx")) {
+    return std::nullopt;
+  }
+  const size_t inputs = node->inputs().size();
+  if (inputs != 2 && inputs != 3) {
+    return std::nullopt;
+  }
+  std::vector<float> scales;
+  if (!onnx::optimization::GetValueFromInput(node->input(inputs - 1), scales) ||
+      scales.empty()) {
+    return std::nullopt;
+  }
+  return scales;
+}
+
+}  // namespace
+
+bool HasConstantResizeScales(const onnx::Graph& g) {
+  for (const onnx::Node* node : g.nodes()) {
+    if (ConstantResizeScales(node)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SettleResizeSizesOnGraph(onnx::Graph& g) {
+  static const onnx::Symbol kAxesAttr("axes");
+  static const onnx::Symbol kModeAttr("mode");
+  static const onnx::Symbol kCoordinateAttr("coordinate_transformation_mode");
+  static const onnx::Symbol kTransientAttr(kTransientConstantAttr);
+  int64_t opset = 0;
+  for (const onnx::OpSetID& id : g.opset_versions_mutable()) {
+    if (id.domain().empty() || id.domain() == "ai.onnx") {
+      opset = id.version();
+    }
+  }
+
+  // Everything computed from a size that was corrected.
+  std::unordered_set<const onnx::Value*> outdated;
+  const std::vector<onnx::Node*> nodes(g.nodes().begin(), g.nodes().end());
+  for (onnx::Node* node : nodes) {
+    const auto inputs = node->inputs();
+    if (std::any_of(inputs.begin(), inputs.end(), [&](const onnx::Value* v) {
+          return outdated.count(v) > 0;
+        })) {
+      for (onnx::Value* out : node->outputs()) {
+        outdated.insert(out);
+        if (out->has_sizes()) {
+          std::vector<onnx::Dimension> sizes = out->sizes();
+          for (onnx::Dimension& size : sizes) {
+            if (size.is_int) {
+              size = onnx::Dimension();
+            }
+          }
+          out->setSizes(std::move(sizes));
+        }
+      }
+      continue;
+    }
+
+    std::optional<std::vector<float>> scales = ConstantResizeScales(node);
+    if (!scales || node->hasAttribute(kAxesAttr) ||
+        !node->input(0)->has_sizes() ||
+        node->input(0)->sizes().size() != scales->size()) {
+      continue;
+    }
+    const std::vector<onnx::Dimension>& input = node->input(0)->sizes();
+    std::vector<onnx::Dimension> output;
+    std::vector<float> raised = *scales;
+    bool ambiguous = false;
+    bool raisable = true;
+    bool exact = true;
+    for (size_t i = 0; i < input.size() && input[i].is_int; ++i) {
+      const float in = static_cast<float>(input[i].dim);
+      const float scale = (*scales)[i];
+      const auto size = static_cast<int64_t>(in * scale);
+      output.emplace_back(size);
+      exact = exact && static_cast<float>(size) / in == scale;
+      if (static_cast<int64_t>(static_cast<double>(input[i].dim) * scale) !=
+          size) {
+        ambiguous = true;
+        raised[i] =
+            std::nextafter(scale, std::numeric_limits<float>::infinity());
+        raisable = raisable && static_cast<int64_t>(in * raised[i]) == size &&
+                   static_cast<int64_t>(static_cast<double>(input[i].dim) *
+                                        raised[i]) == size;
+      }
+    }
+    if (!ambiguous || output.size() != input.size()) {
+      continue;
+    }
+
+    const std::string mode =
+        node->hasAttribute(kModeAttr) ? node->s(kModeAttr) : "nearest";
+    onnx::Tensor value;
+    value.sizes() = {static_cast<int64_t>(input.size())};
+    if (exact && opset >= 13 && inputs.size() == 3 &&
+        !(node->hasAttribute(kCoordinateAttr) &&
+          node->s(kCoordinateAttr) == "tf_crop_and_resize")) {
+      value.elem_type() = onnx::TensorProto::INT64;
+      for (const onnx::Dimension& size : output) {
+        value.int64s().push_back(size.dim);
+      }
+    } else if (raisable && mode != "nearest") {
+      value.elem_type() = onnx::TensorProto::FLOAT;
+      value.floats() = std::move(raised);
+    } else {
+      continue;
+    }
+    const bool is_sizes = value.elem_type() == onnx::TensorProto::INT64;
+    onnx::Node* constant = g.create(onnx::kConstant, 1);
+    constant->output()->setElemType(value.elem_type());
+    constant->output()->setSizes({onnx::Dimension(value.sizes()[0])});
+    constant->t_(onnx::kvalue, std::move(value));
+    constant->i_(kTransientAttr, 1);
+    constant->insertBefore(node);
+    if (is_sizes) {
+      onnx::Node* no_scales = g.create(onnx::kUndefined, 1);
+      no_scales->insertBefore(node);
+      no_scales->output()->setUniqueName("");
+      node->replaceInput(2, no_scales->output());
+      node->addInput(constant->output());
+    } else {
+      node->replaceInput(inputs.size() - 1, constant->output());
+    }
+    node->output()->setSizes(std::move(output));
+    outdated.insert(node->output());
+  }
+  return !outdated.empty();
 }
 
 // Build a lookup from tensor name to its type, gathering shapes from every
@@ -500,7 +642,9 @@ std::optional<onnxsim::SymShape> ValueToSymShape(onnx::Value* v,
     if (d.is_int) {
       shape.push_back(onnxsim::SymExpr(d.dim));
     } else if (!d.is_unknown) {
-      shape.push_back(onnxsim::SymExpr::Symbol(d.param));
+      // The prefix keeps a model's own names from equalling those that are made
+      // up here and in shaping_rules.
+      shape.push_back(onnxsim::SymExpr::Symbol("dim:" + d.param));
     } else {
       shape.push_back(
           onnxsim::SymExpr::Symbol("seedunk_" + std::to_string(fresh++)));
@@ -1284,10 +1428,12 @@ bool _EvalPartialShapeOnGraph(
                           ReshapeShapeFix{std::move(t)});
   }
 
+  // Expands to the shape the input has already.
+  std::unordered_set<onnx::Node*> nop_expands;
   // Native symbolic evaluation (issue #532), merged into the same two
   // rewrite maps exactly as _EvalPartialShape does.
+  const auto symbolic = EvaluateGraphSymbolicValues(g, node_ptrs);
   {
-    const auto symbolic = EvaluateGraphSymbolicValues(g, node_ptrs);
     const auto& sym_values = symbolic.value;
     for (onnx::Node* node : node_ptrs) {
       if (node->outputs().size() != 1) continue;
@@ -1390,14 +1536,57 @@ bool _EvalPartialShapeOnGraph(
       for (int64_t v : shape) t.int64s().push_back(v);
       reshape_fixes.emplace(reshape_out, ReshapeShapeFix{std::move(t)});
     }
+    for (onnx::Node* node : node_ptrs) {
+      if (node->kind() != onnx::kExpand || node->inputs().size() != 2) continue;
+      const auto shape = symbolic.shape.find(node->inputs()[0]->uniqueName());
+      const auto target = sym_values.find(node->inputs()[1]->uniqueName());
+      if (shape == symbolic.shape.end() || target == sym_values.end() ||
+          target->second.scalar ||
+          shape->second.size() != target->second.data.size()) {
+        continue;
+      }
+      if (std::equal(shape->second.begin(), shape->second.end(),
+                     target->second.data.begin(),
+                     [](const auto& a, const auto& b) {
+                       return a.terms() == b.terms();
+                     })) {
+        nop_expands.insert(node);
+      }
+    }
   }
 
   // Restore the graph's shape/type state to what it was before this pass's
   // own data-propagation inference call -- see the snapshot comment above.
   restore();
 
-  if (folded_values.empty() && reshape_fixes.empty()) {
-    return false;
+  // Keep the sizes only the symbolic evaluation found: ONNX inference would
+  // stop at the same nodes again, and lose what follows from them.
+  bool refined = false;
+  for (onnx::Node* node : node_ptrs) {
+    for (onnx::Value* out : node->outputs()) {
+      const auto shape = symbolic.shape.find(out->uniqueName());
+      if (shape == symbolic.shape.end() || !out->has_sizes() ||
+          out->sizes().size() != shape->second.size()) {
+        continue;
+      }
+      std::vector<onnx::Dimension> sizes = out->sizes();
+      bool changed = false;
+      for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto& size = shape->second[i];
+        if (!sizes[i].is_int && !size.is_symbolic() && size.to_int() >= 0) {
+          sizes[i] = onnx::Dimension(size.to_int());
+          changed = true;
+        }
+      }
+      if (changed) {
+        out->setSizes(std::move(sizes));
+        refined = true;
+      }
+    }
+  }
+
+  if (folded_values.empty() && reshape_fixes.empty() && nop_expands.empty()) {
+    return refined;
   }
 
   // Apply the two rewrites directly on the Graph: a folded node is replaced
@@ -1417,6 +1606,11 @@ bool _EvalPartialShapeOnGraph(
   for (onnx::Node* node : node_ptrs) {
     if (node->outputs().size() != 1) continue;
     onnx::Value* out = node->outputs()[0];
+    if (nop_expands.count(node) > 0 &&
+        onnx::optimization::tryReplacingAllUsesWith(out, node->input(0))) {
+      node->destroy();
+      continue;
+    }
     auto iter = folded_values.find(out->uniqueName());
     if (iter != folded_values.end()) {
       onnx::Node* constant = g.create(onnx::kConstant, 1);

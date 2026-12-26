@@ -388,6 +388,40 @@ int main() {
     assert(r.value.at("s3").data[2].to_int() == 1);
   }
 
+  // === Split, and shapes that are given by a value =========================
+  {
+    onnxsim::SymGraph g;
+    const SymExpr h = SymExpr::Symbol("h");
+    g.shape["x"] = {SymExpr(2), h, SymExpr(7)};
+    g.initializer["parts"] = SymTensor::Vector({SymExpr(3), SymExpr(4)});
+    g.initializer["zero"] = SymTensor::Scalar(SymExpr(0));
+    g.initializer["one"] = SymTensor::Scalar(SymExpr(1));
+    g.initializer["minus"] = SymTensor::Vector({SymExpr(-1)});
+    g.node = {
+        N("Split", {"x", "parts"}, {"p", "q"}, {AInt("axis", -1)}),
+        N("Split", {"x"}, {"r", "t"}, {AInt("axis", 0)}),
+        N("Shape", {"x"}, {"s"}),
+        N("ConstantOfShape", {"s"}, {"c"}),
+        N("Equal", {"s", "minus"}, {"unset"}),
+        N("Gather", {"s", "one"}, {"n"}),
+        N("Range", {"zero", "n", "one"}, {"count"}),
+        N("Sub", {"n", "one"}, {"less"}),
+        N("Range", {"zero", "less", "one"}, {"maybe_none"}),
+        N("Expand", {"one", "s"}, {"e"}),
+        N("Reshape", {"unknown", "s"}, {"shaped"}),
+    };
+    const auto r = onnxsim::EvaluateShapesAndValues(g);
+    g_result = &r.shape;
+    assert(ShapeIs("p", {"2", "h", "3"}));
+    assert(ShapeIs("q", {"2", "h", "4"}));
+    assert(DimIsFresh("r", 0) && r.shape.at("r")[1].str() == "h");
+    assert(ShapeIs("c", {"2", "h", "7"}));
+    for (const SymExpr& e : r.value.at("unset").data) assert(e.is_zero());
+    assert(ShapeIs("count", {"h"}));
+    assert(r.shape.count("maybe_none") == 0);
+    assert(ShapeIs("shaped", {"2", "h", "7"}));
+  }
+
   std::cout << "sym_shape_infer_test: all assertions passed\n";
   return 0;
 }
