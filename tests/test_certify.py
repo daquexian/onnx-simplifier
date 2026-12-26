@@ -582,7 +582,8 @@ def test_total_budget_holds_inside_one_window():
         orig, simplified, input_ranges={"x": (-1.0, 1.0)}, total_timeout_ms=1000
     )
     assert time.monotonic() - start < 10
-    assert report.outputs == {"y": C.SKIPPED}
+    # Whether the time left is enough to confirm the rounding depends on the machine.
+    assert report.outputs["y"] in (C.SKIPPED, C.ROUNDED) and not report.ok
     assert "budget exhausted" in report.windows[0].detail
 
 

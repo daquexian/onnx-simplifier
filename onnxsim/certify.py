@@ -2139,8 +2139,14 @@ class _Rounding:
     def seconds(self, pairs: List[Tuple[int, int]]) -> float:
         """About how long it takes to confirm them."""
         layers = {k: v for a, b in pairs for k, v in self.layers(a, b).items()}
-        sizes = (_layer(self.space, a, v[0]) for (a, _), v in layers.items())
-        return sum(la.weights.size for la in sizes if la) * _SECONDS_PER_WEIGHT
+        found = (_layer(self.space, a, v[0]) for (a, _), v in layers.items())
+        # Each channel also has two biases and what comes after them.
+        sizes = (
+            la.weights.size + len(la.weights) * (2 + 2 * len(la.after))
+            for la in found
+            if la
+        )
+        return sum(sizes) * _SECONDS_PER_WEIGHT
 
     def confirm(self, a: int, b: int, deadline: Optional[float]) -> Optional[float]:
         """The greatest ratio, if the machine-checked code confirms that of every layer."""
