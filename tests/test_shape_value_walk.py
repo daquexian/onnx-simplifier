@@ -232,3 +232,34 @@ def test_range_to_a_size_that_may_be_negative():
     )
     for n in (0, 2, 5):
         _simplify(model, {"x": np.zeros(n, np.float32)})
+
+
+@pytest.mark.parametrize("known", ["unk__7", "?"])
+@pytest.mark.parametrize("node", ["Expand(t, size)", "Identity(t)"])
+def test_inputs_keep_their_dimension_names(node, known):
+    # Removing the no-op node must not rename the input after its output.
+    model = _model(
+        f"""
+        g (float[batch, c] x, float[batch] t) => (float[batch, c] y)
+        <float[{known}] same, int64[1] zero = {{0}}, int64[1] one = {{1}}>
+        {{
+            shape = Shape(x)
+            size = Gather(shape, zero)
+            same = {node}
+            column = Unsqueeze(same, one)
+            y = Add(x, column)
+        }}
+        """
+    )
+    x = np.random.rand(3, 4).astype(np.float32)
+    t = np.random.rand(3).astype(np.float32)
+    simplified = _simplify(model, {"x": x, "t": t})
+    assert [n.op_type for n in simplified.graph.node] == ["Unsqueeze", "Add"]
+    assert simplified.graph.input == model.graph.input
+
+
+def test_overwritten_input_shape_is_kept():
+    model = _model("g (float[batch, c] x) => (float[batch, c] y) { y = Abs(x) }")
+    simplified, _ = onnxsim.simplify(model, overwrite_input_shapes={"x": [2, 3]})
+    dims = simplified.graph.input[0].type.tensor_type.shape.dim
+    assert [d.dim_value for d in dims] == [2, 3]
