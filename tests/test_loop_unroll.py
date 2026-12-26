@@ -331,11 +331,14 @@ def test_nested_while_loops(limit_input):
 
 
 def _nested_for(outer_trips, inner_trips, inputs=""):
+    # The factors are powers of two, so folding their products is exact. With a
+    # 3, the outer Sin magnified the rounding by 64 and the comparison of the
+    # outputs failed for one random input in 240.
     return parser.parse_model(
         f"""
         <ir_version: 10, opset_import: ["": 17]>
         g (float[2,4] x{inputs}) => (float[2,4] y)
-          <int64 two = {{2}}, int64 three = {{3}}, float[4] s = {{1, 2, 3, 4}}>
+          <int64 two = {{2}}, int64 three = {{3}}, float[4] s = {{1, 2, 0.5, 4}}>
         {{
           y = Loop <body = b (int64 k, bool c, float[2,4] z)
                         => (bool c_out, float[2,4] z_out) {{
