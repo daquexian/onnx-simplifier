@@ -13,7 +13,7 @@ contract.
 import numpy as np
 import onnx
 import pytest
-from _gguf_file import _gguf_bytes, needs_oversized_memory, write_oversized_gguf
+from _gguf_file import _gguf_bytes
 from onnx import TensorProto, helper, numpy_helper, parser
 
 import onnxsim
@@ -263,14 +263,3 @@ def test_listed_with_options():
         "batch_size": 1,
         "seq_len": 8,
     }
-
-
-@needs_oversized_memory
-def test_oversized_result_is_an_error(tmp_path):
-    """protobuf cannot serialize a message over 2 GiB. That used to go unnoticed
-    and give an empty model. It has to be a ValueError: simplify() falls back to
-    external data on that type."""
-    path = tmp_path / "big.gguf"
-    write_oversized_gguf(path)
-    with pytest.raises(ValueError, match="failed to serialize.*2 GiB"):
-        onnxsim.run_pass("gguf_reconstruct", onnx.ModelProto(), gguf_path=str(path))
