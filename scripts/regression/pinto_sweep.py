@@ -4,9 +4,10 @@
     python pinto_sweep.py run zoo --max-mb 300 --out results.jsonl
     python pinto_sweep.py report results.jsonl
 
-For every folder of the zoo, this downloads its smallest archive, if that is no
-larger than ``--max-mb``, and keeps only the ONNX files. Of those it takes up to
+For every folder of the zoo, this downloads its smallest archive (with
+``--all-archives``, each of them), if that is no larger than ``--max-mb``, and keeps only the ONNX files. Of those it takes up to
 ``--models`` whose graphs differ, as most are one graph at many resolutions.
+``--sizes`` takes each graph twice, with its smallest and its largest inputs.
 Each must give the same outputs in ONNX Runtime before and after
 ``onnxsim.simplify()``; "rounding" stands for a difference no larger than what
 ONNX Runtime's own optimizer makes. With ``--slim``, onnxslim is run the same way.
@@ -14,7 +15,7 @@ ONNX Runtime's own optimizer makes. With ``--slim``, onnxslim is run the same wa
 For the largest archives, ``--read-mb`` takes the first graphs that differ and stops
 the download there, rather than picking from all of them.
 
-One line of JSON is written per folder, and the download is deleted. Folders
+One line of JSON is written per archive, and the download is deleted. Those
 that are in the output already are skipped, so an interrupted run goes on where
 it stopped. The archives are served at their author's expense: ask before
 running this on a schedule.
@@ -39,6 +40,8 @@ ARCHIVE = re.compile(
     r"https://s3[^\s\"']+?/pinto-model-zoo/([^/\s]+)/[^\s\"']+?\.tar\.gz"
 )
 MARK = "@@"
+# What the weights next to a model are called.
+DATA = (".onnx.data", ".onnx_data")
 
 # --- Run in a child process, as a model may crash it or use up the memory -----
 
@@ -98,6 +101,39 @@ def _graph(path):
     return json.dumps(sorted(Counter(n.op_type for n in model.graph.node).items()))
 
 
+def _input_size(path):
+    """How many elements the inputs have, counting a dynamic size as 1."""
+    import math
+
+    import onnx
+
+    try:
+        graph = onnx.load(path, load_external_data=False).graph
+    except Exception:  # noqa: BLE001 - reported when the model is run
+        return 0
+    weights = {i.name for i in graph.initializer}
+    return sum(
+        math.prod(max(d.dim_value, 1) for d in i.type.tensor_type.shape.dim)
+        for i in graph.input
+        if i.name not in weights
+    )
+
+
+def _missing_data(path):
+    """The files with weights of a model that are not there."""
+    import onnx
+    from onnx.external_data_helper import ExternalDataInfo, uses_external_data
+
+    try:
+        graph = onnx.load(path, load_external_data=False).graph
+    except Exception:  # noqa: BLE001 - reported when the model is run
+        return set()
+    names = {
+        ExternalDataInfo(t).location for t in graph.initializer if uses_external_data(t)
+    }
+    return {n for n in names if not Path(path).with_name(n).exists()}
+
+
 def _child_stream(folder, count, megabytes):
     """Unpack an archive from stdin until ``count`` distinct graphs are found."""
 
@@ -115,9 +151,16 @@ def _child_stream(folder, count, megabytes):
     try:
         with tarfile.open(fileobj=source, mode="r|gz") as archive:
             for member in archive:
-                if source.size > megabytes * 1e6 or len(seen) == count:
+                if source.size > megabytes * 1e6:
+                    break
+                if len(seen) == count and not any(map(_missing_data, result["picked"])):
                     break
                 name = Path(member.name).name
+                if name.endswith(DATA) and member.isfile():
+                    archive.extract(member, folder, filter="data")
+                    continue
+                if len(seen) == count:
+                    continue
                 if not name.endswith(".onnx") or name.startswith("._"):
                     continue
                 if not member.isfile():
@@ -140,23 +183,27 @@ def _child_stream(folder, count, megabytes):
     return result
 
 
-def _child_list(folder, count):
-    """The smallest file of each of the first ``count`` distinct graphs."""
+def _child_list(folder, count, sizes):
+    """The smallest file of each of the first ``count`` distinct graphs.
+
+    With ``sizes``, those with the smallest and the largest inputs. A ``count``
+    of 0 is no limit.
+    """
     files = [p for p in Path(folder).rglob("*.onnx") if not p.name.startswith("._")]
     files = [p for p in files if p.is_file() and not p.is_symlink()]
-    seen = set()
-    picked = []
+    graphs = {}
     for path in sorted(files, key=lambda p: (p.stat().st_size, str(p))):
-        graph = _graph(path)
-        if graph not in seen:
-            seen.add(graph)
-            picked.append(str(path))
+        graphs.setdefault(_graph(path), []).append(str(path))
+    picked = [paths[0] for paths in graphs.values()]
     # Spread over all sizes rather than only the smallest.
-    if len(picked) > count:
+    if count and len(picked) > count:
         step = (len(picked) - 1) / max(count - 1, 1)
         chosen = [picked[round(k * step)] for k in range(count)]
     else:
         chosen = picked
+    if sizes:
+        same = {paths[0]: sorted(paths, key=_input_size) for paths in graphs.values()}
+        chosen = [p for c in chosen for p in dict.fromkeys((same[c][0], same[c][-1]))]
     return {"files": len(files), "graphs": len(picked), "picked": chosen}
 
 
@@ -173,7 +220,7 @@ def _child_original(path, tmp):
         result["producer"] = f"{model.producer_name} {model.producer_version}"
         session = _session(path)
         error = None
-        for fill in (256, 64, 8, 1):
+        for fill in (256, 64, 8, 1, 128, 224, 320, 512, 640):
             feeds = _random_feeds(session, fill)
             try:
                 outputs = session.run(None, feeds)
@@ -234,7 +281,12 @@ def _child_simplify(path, tool, tmp):
         names = json.loads(Path(f"{tmp}.names").read_text())
         saved = np.load(f"{tmp}.in.npz")
         feeds = {n: saved[f"arr_{i}"] for i, n in enumerate(names)}
-        outputs = _session(simplified.SerializeToString()).run(None, feeds)
+        if simplified.ByteSize() < 2**31 - 2**20:
+            session = _session(simplified.SerializeToString())
+        else:
+            onnx.save(simplified, f"{tmp}.sim.onnx", save_as_external_data=True)
+            session = _session(f"{tmp}.sim.onnx")
+        outputs = session.run(None, feeds)
         saved = np.load(f"{tmp}.out.npz", allow_pickle=True)
         expected = [saved[k] for k in saved.files]
 
@@ -320,16 +372,23 @@ def _run_folder(folder, url, size, args, gate):
             if "error" in listing:
                 result["error"] = listing["error"]
         else:
-            fetch = 'curl -sSfL --retry 3 -m 3600 "$1" | tar xz -C "$2" --no-same-owner --wildcards "*.onnx"'
+            fetch = 'curl -sSfL --retry 3 -m 3600 "$1" | tar xz -C "$2" --no-same-owner --wildcards "*.onnx" "*.onnx?data"'
             done = subprocess.run(
                 ["bash", "-o", "pipefail", "-c", fetch, "_", url, tmp],
                 capture_output=True,
                 text=True,
             )
-            if done.returncode and "Not found in archive" not in done.stderr:
-                result["error"] = done.stderr[-300:]
+            # A pattern without a match is no error, but a broken download is.
+            harmless = ("Not found in archive", "previous errors")
+            errors = [
+                line
+                for line in done.stderr.splitlines()
+                if not any(text in line for text in harmless)
+            ]
+            if done.returncode and errors:
+                result["error"] = "\n".join(errors)[-300:]
             with gate:
-                listing = _call("list", tmp, args.models, timeout=600)
+                listing = _call("list", tmp, args.models, int(args.sizes), timeout=1800)
         result["files"] = listing.get("files")
         result["graphs"] = listing.get("graphs")
         for path in listing.get("picked", []):
@@ -338,7 +397,7 @@ def _run_folder(folder, url, size, args, gate):
                 "mb": round(Path(path).stat().st_size / 1e6, 1),
             }
             with gate:
-                model["original"] = _call("original", path, f"{tmp}/io", timeout=150)
+                model["original"] = _call("original", path, f"{tmp}/io", timeout=300)
             if model["original"].get("ok"):
                 for tool in ("onnxsim", "onnxslim") if args.slim else ("onnxsim",):
                     with gate:
@@ -351,27 +410,34 @@ def _run_folder(folder, url, size, args, gate):
 
 def run(args):
     skip = set(args.skip)
+    finished = set()
     if args.out.exists():
         for line in args.out.read_text().splitlines():
             record = json.loads(line)
             if "error" not in record:
-                skip.add(record["folder"])
+                finished.add(record["url" if args.all_archives else "folder"])
     folders = {
         folder: urls
         for folder, urls in _archives(args.zoo).items()
-        if folder not in skip and (not args.only or folder in args.only)
+        if folder not in skip | finished and (not args.only or folder in args.only)
     }
     with ThreadPoolExecutor(16) as pool:
-        urls = [(f, u) for f in folders for u in folders[f]]
+        urls = [(f, u) for f in folders for u in folders[f] if u not in finished]
         sizes = list(pool.map(lambda item: _size(item[1]), urls))
-    jobs = {}
-    for (folder, url), size in zip(urls, sizes):
-        if size and size <= args.max_mb * 1e6:
-            jobs[folder] = min(jobs.get(folder, (size, url)), (size, url))
-    order = sorted((size, folder, url) for folder, (size, url) in jobs.items())
+    order = sorted(
+        (size, folder, url)
+        for (folder, url), size in zip(urls, sizes)
+        if size and size <= args.max_mb * 1e6
+    )
+    if not args.all_archives:
+        smallest = {}
+        for job in order:
+            smallest.setdefault(job[1], job)
+        order = list(smallest.values())
     print(
-        f"{len(order)} folders, {sum(j[0] for j in order) / 1e9:.1f} GB "
-        f"({len(folders) - len(order)} have no archive up to {args.max_mb} MB)",
+        f"{len(order)} archives, {sum(j[0] for j in order) / 1e9:.1f} GB "
+        f"({len(folders) - len({j[1] for j in order})} folders have none "
+        f"up to {args.max_mb} MB)",
         flush=True,
     )
     if args.dry_run:
@@ -399,16 +465,17 @@ def report(args):
     records = {}
     for line in args.out.read_text().splitlines():
         record = json.loads(line)
-        records[record["folder"]] = record
-    models = [(f, m) for f, r in records.items() for m in r["models"]]
+        records[record["url"]] = record
+    models = [(r["folder"], m) for r in records.values() for m in r["models"]]
     ran = [(f, m) for f, m in models if m["original"].get("ok")]
     print(
-        f"{len(records)} folders, {sum(bool(r['models']) for r in records.values())} with ONNX"
+        f"{len(records)} archives of {len({r['folder'] for r in records.values()})} "
+        f"folders, {sum(bool(r['models']) for r in records.values())} with ONNX"
     )
     print(f"{len(models)} models, {len(ran)} run as published")
-    for folder, record in records.items():
+    for record in records.values():
         if "error" in record:
-            print("DOWNLOAD", folder, record["error"].strip()[-150:])
+            print("DOWNLOAD", record["url"], record["error"].strip()[-150:])
     failed = 0
     for tool in ("onnxsim", "onnxslim"):
         results = [(f, m, m[tool]) for f, m in ran if tool in m]
@@ -446,7 +513,8 @@ def main():
     if sys.argv[1:2] == ["child"]:
         function, *arguments = sys.argv[2:]
         if function == "list":
-            result = _child_list(arguments[0], int(arguments[1]))
+            folder, count, sizes = arguments
+            result = _child_list(folder, int(count), sizes == "1")
         elif function == "stream":
             folder, count, megabytes = arguments
             result = _child_stream(folder, int(count), float(megabytes))
@@ -465,7 +533,17 @@ def main():
     p.add_argument("zoo", type=Path, help="a clone of PINTO_model_zoo")
     p.add_argument("--out", type=Path, default=Path("pinto_sweep.jsonl"))
     p.add_argument("--max-mb", type=float, default=300, help="largest archive")
-    p.add_argument("--models", type=int, default=3, help="most models per folder")
+    p.add_argument(
+        "--all-archives", action="store_true", help="not only a folder's smallest"
+    )
+    p.add_argument(
+        "--models", type=int, default=3, help="most graphs per folder; 0 for all"
+    )
+    p.add_argument(
+        "--sizes",
+        action="store_true",
+        help="run each graph with its smallest and its largest inputs",
+    )
     p.add_argument("--jobs", type=int, default=2, help="models at a time")
     p.add_argument(
         "--read-mb",
@@ -482,6 +560,8 @@ def main():
     p.add_argument("out", type=Path)
     p.set_defaults(function=report)
     args = parser.parse_args()
+    if getattr(args, "sizes", False) and args.read_mb:
+        parser.error("--sizes needs whole archives, without --read-mb")
     return args.function(args)
 
 
