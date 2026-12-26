@@ -41,6 +41,7 @@ __all__ = [
     "accumulator_ranges",
     "dynamic_accumulator_ranges",
     "max_safe_depth",
+    "only_rounded",
     "padded_accumulator_ranges",
     "product_relative_error",
     "reach",
@@ -274,6 +275,10 @@ def reach_layer(fact: Fact, first: Layer, second: Layer) -> Optional[Fact]:
     """The fact about the outputs of two layers ``sum_k w_k * x_k + b``, from the
     one about their inputs. In exact arithmetic over the numbers given, which
     must be finite."""
+    return _reach("layer", [fact.text, *_layer_lines(first, second)])
+
+
+def _layer_lines(first: Layer, second: Layer) -> List[str]:
     weights = [_dyads(np.stack([w, v], -1)) for w, v in zip(first[0], second[0])]
     biases = _dyads(np.stack([first[1], second[1]], -1))
     after = [
@@ -281,14 +286,30 @@ def reach_layer(fact: Fact, first: Layer, second: Layer) -> Optional[Fact]:
         for side in (first, second)
     ]
     channels = len(weights)
-    lines = [fact.text]
+    lines = []
     for c in range(channels):
         lines.append(" ".join(biases[2 * c : 2 * c + 2]))
         for numbers in after:
             each = len(numbers) // channels
             lines.append(" ".join(numbers[each * c : each * (c + 1)]))
         lines.append(" ".join(weights[c]))
-    return _reach("layer", lines)
+    return lines
+
+
+def only_rounded(first: Layer, second: Layer, ratio: float) -> bool:
+    """Whether the proved code confirms that no constant of the second layer is
+    further from that of the first than ``ratio`` times what it is made of.
+
+    Then, on the same input, an output of the second is off by at most ``ratio``
+    times the sum of the magnitudes of all terms that the first adds up."""
+    if len(first[0]) == 0:
+        raise ValueError("a layer without outputs")
+    lines = [f"arith rounded {_dyads(np.array([ratio]))[0]}"]
+    request = "\n".join(lines + _layer_lines(first, second))
+    answer = _call_library(None)(request.encode()).decode().split("\n")
+    if answer[0] != "ok":
+        raise ValueError(f"proved arithmetic: {answer[0]}")
+    return answer[1] == "true"
 
 
 def within(fact: Fact, tolerance: float) -> bool:

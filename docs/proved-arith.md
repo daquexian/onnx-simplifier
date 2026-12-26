@@ -94,6 +94,21 @@ which elements a window reads, and `scale / sqrt(var + eps)`, which is computed 
 `tests/test_certify.py` runs random networks with every operator above and compares. The bound is about real numbers,
 like the rest of `certify`: the rounding of the runtime comes on top. `atol="certified"` adds that, and uses this bound.
 
+### Rounding alone, at any depth
+
+`Rounded.lean` compares one layer of each model on the **same input**, whatever it is. For a ratio `r`, `rounded` checks
+that no weight, with the scales after it, is further from the original's than `r` times its magnitude, and the constant
+added no further than `r` times the magnitudes of the numbers it is made of. Then (`rounded_holds`) the two outputs
+differ by at most `r` times the sum of the magnitudes of all terms the original layer adds up.
+
+`certify` gives the verdict `rounded` when an output is not proved, every operator on the way to it is the same in both
+models, and this holds for each float32 layer whose constants differ, for an `r` of at most 16 roundings (`16 * 2^-24`).
+A folded BatchNormalization gives about 3. No range is needed, and the depth does not matter, because nothing is carried
+from layer to layer. For the same reason it does not bound the difference of the outputs, and is not counted as proved.
+
+Not proved is that the operators are the same (`_Rounding` in `certify.py` walks both models), besides what is listed
+above.
+
 ## Loops
 
 `LoopTrips` (`onnxsim/counted_loop.h`) tells how many passes a `Loop` makes, for the pass that unrolls loops and for the
