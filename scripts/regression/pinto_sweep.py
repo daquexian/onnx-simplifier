@@ -11,6 +11,9 @@ Each must give the same outputs in ONNX Runtime before and after
 ``onnxsim.simplify()``; "rounding" stands for a difference no larger than what
 ONNX Runtime's own optimizer makes. With ``--slim``, onnxslim is run the same way.
 
+For the largest archives, ``--read-mb`` takes the first graphs that differ and stops
+the download there, rather than picking from all of them.
+
 One line of JSON is written per folder, and the download is deleted. Folders
 that are in the output already are skipped, so an interrupted run goes on where
 it stopped. The archives are served at their author's expense: ask before
@@ -22,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -83,23 +87,67 @@ def _random_feeds(session, fill):
     return feeds
 
 
-def _child_list(folder, count):
-    """The smallest file of each of the first ``count`` distinct graphs."""
+def _graph(path):
+    """What tells graphs apart: how often each operator occurs."""
     import onnx
 
+    try:
+        model = onnx.load(path, load_external_data=False)
+    except Exception:  # noqa: BLE001 - reported when the model is run
+        return str(path)
+    return json.dumps(sorted(Counter(n.op_type for n in model.graph.node).items()))
+
+
+def _child_stream(folder, count, megabytes):
+    """Unpack an archive from stdin until ``count`` distinct graphs are found."""
+
+    class Input:
+        size = 0
+
+        def read(self, n=-1):
+            data = sys.stdin.buffer.read(n)
+            self.size += len(data)
+            return data
+
+    source = Input()
+    result = {"files": 0, "picked": [], "complete": False}
+    seen = set()
+    try:
+        with tarfile.open(fileobj=source, mode="r|gz") as archive:
+            for member in archive:
+                if source.size > megabytes * 1e6 or len(seen) == count:
+                    break
+                name = Path(member.name).name
+                if not name.endswith(".onnx") or name.startswith("._"):
+                    continue
+                if not member.isfile():
+                    continue
+                result["files"] += 1
+                archive.extract(member, folder, filter="data")
+                path = Path(folder, member.name)
+                graph = _graph(path)
+                if graph in seen:
+                    path.unlink()
+                else:
+                    seen.add(graph)
+                    result["picked"].append(str(path))
+            else:
+                result["complete"] = True
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"{type(e).__name__}: {e}"[:300]
+    result["graphs"] = len(seen)
+    result["read_mb"] = round(source.size / 1e6)
+    return result
+
+
+def _child_list(folder, count):
+    """The smallest file of each of the first ``count`` distinct graphs."""
     files = [p for p in Path(folder).rglob("*.onnx") if not p.name.startswith("._")]
     files = [p for p in files if p.is_file() and not p.is_symlink()]
     seen = set()
     picked = []
     for path in sorted(files, key=lambda p: (p.stat().st_size, str(p))):
-        try:
-            model = onnx.load(path, load_external_data=False)
-        except Exception:  # noqa: BLE001 - reported when the model is run
-            graph = str(path)
-        else:
-            graph = json.dumps(
-                sorted(Counter(n.op_type for n in model.graph.node).items())
-            )
+        graph = _graph(path)
         if graph not in seen:
             seen.add(graph)
             picked.append(str(path))
@@ -208,11 +256,13 @@ def _child_simplify(path, tool, tmp):
     return result
 
 
-def _call(function, *args, timeout):
+def _call(function, *args, timeout, stdin=None):
     """Run one of the ``_child_*`` functions, returning its result as a dict."""
     command = [sys.executable, "-I", __file__, "child", function, *map(str, args)]
     try:
-        run = subprocess.run(command, capture_output=True, timeout=timeout, cwd="/")
+        run = subprocess.run(
+            command, capture_output=True, timeout=timeout, cwd="/", stdin=stdin
+        )
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "error": f"over {timeout} s"}
     for line in reversed(run.stdout.decode(errors="replace").splitlines()):
@@ -249,16 +299,37 @@ def _size(url):
 def _run_folder(folder, url, size, args, gate):
     result = {"folder": folder, "url": url, "mb": round(size / 1e6), "models": []}
     with tempfile.TemporaryDirectory(dir=args.work) as tmp:
-        fetch = 'curl -sSfL --retry 3 -m 3600 "$1" | tar xz -C "$2" --no-same-owner --wildcards "*.onnx"'
-        done = subprocess.run(
-            ["bash", "-o", "pipefail", "-c", fetch, "_", url, tmp],
-            capture_output=True,
-            text=True,
-        )
-        if done.returncode and "Not found in archive" not in done.stderr:
-            result["error"] = done.stderr[-300:]
-        with gate:
-            listing = _call("list", tmp, args.models, timeout=600)
+        if args.read_mb:
+            curl = subprocess.Popen(
+                ["curl", "-sSfL", "--retry", "3", "-m", "7200", url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            listing = _call(
+                "stream",
+                tmp,
+                args.models,
+                args.read_mb,
+                timeout=7200,
+                stdin=curl.stdout,
+            )
+            curl.kill()
+            curl.wait()
+            result["complete"] = listing.get("complete")
+            result["read_mb"] = listing.get("read_mb")
+            if "error" in listing:
+                result["error"] = listing["error"]
+        else:
+            fetch = 'curl -sSfL --retry 3 -m 3600 "$1" | tar xz -C "$2" --no-same-owner --wildcards "*.onnx"'
+            done = subprocess.run(
+                ["bash", "-o", "pipefail", "-c", fetch, "_", url, tmp],
+                capture_output=True,
+                text=True,
+            )
+            if done.returncode and "Not found in archive" not in done.stderr:
+                result["error"] = done.stderr[-300:]
+            with gate:
+                listing = _call("list", tmp, args.models, timeout=600)
         result["files"] = listing.get("files")
         result["graphs"] = listing.get("graphs")
         for path in listing.get("picked", []):
@@ -376,6 +447,9 @@ def main():
         function, *arguments = sys.argv[2:]
         if function == "list":
             result = _child_list(arguments[0], int(arguments[1]))
+        elif function == "stream":
+            folder, count, megabytes = arguments
+            result = _child_stream(folder, int(count), float(megabytes))
         elif function == "original":
             result = _child_original(*arguments)
         else:
@@ -393,6 +467,11 @@ def main():
     p.add_argument("--max-mb", type=float, default=300, help="largest archive")
     p.add_argument("--models", type=int, default=3, help="most models per folder")
     p.add_argument("--jobs", type=int, default=2, help="models at a time")
+    p.add_argument(
+        "--read-mb",
+        type=float,
+        help="stop reading an archive after this much, or once it gave --models graphs",
+    )
     p.add_argument("--only", nargs="*", default=[], help="folders to run")
     p.add_argument("--skip", nargs="*", default=[], help="folders to leave out")
     p.add_argument("--slim", action="store_true", help="run onnxslim as well")
