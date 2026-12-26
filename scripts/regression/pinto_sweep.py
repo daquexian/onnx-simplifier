@@ -1,0 +1,410 @@
+"""Run onnxsim over the models that PINTO_model_zoo publishes.
+
+    git clone --depth 1 https://github.com/PINTO0309/PINTO_model_zoo zoo
+    python pinto_sweep.py run zoo --max-mb 300 --out results.jsonl
+    python pinto_sweep.py report results.jsonl
+
+For every folder of the zoo, this downloads its smallest archive, if that is no
+larger than ``--max-mb``, and keeps only the ONNX files. Of those it takes up to
+``--models`` whose graphs differ, as most are one graph at many resolutions.
+Each must give the same outputs in ONNX Runtime before and after
+``onnxsim.simplify()``; "rounding" stands for a difference no larger than what
+ONNX Runtime's own optimizer makes. With ``--slim``, onnxslim is run the same way.
+
+One line of JSON is written per folder, and the download is deleted. Folders
+that are in the output already are skipped, so an interrupted run goes on where
+it stopped. The archives are served at their author's expense: ask before
+running this on a schedule.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ARCHIVE = re.compile(
+    r"https://s3[^\s\"']+?/pinto-model-zoo/([^/\s]+)/[^\s\"']+?\.tar\.gz"
+)
+MARK = "@@"
+
+# --- Run in a child process, as a model may crash it or use up the memory -----
+
+
+def _limit_memory(gigabytes):
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (gigabytes << 30, gigabytes << 30))
+
+
+def _session(model, optimize=True):
+    import onnxruntime as ort
+
+    ort.set_default_logger_severity(4)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.log_severity_level = 4
+    if not optimize:
+        level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        options.graph_optimization_level = level
+    return ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+
+
+def _random_feeds(session, fill):
+    """Inputs with ``fill`` for each dynamic size that has no better guess."""
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    types = {"float": "f4", "double": "f8", "float16": "f2", "bool": "?"}
+    feeds = {}
+    for i in session.get_inputs():
+        shape = []
+        for axis, dim in enumerate(i.shape):
+            if isinstance(dim, int) and dim > 0:
+                shape.append(dim)
+            elif axis == 0 and len(i.shape) > 1:
+                shape.append(1)
+            elif axis == 1 and len(i.shape) == 4:
+                shape.append(3)
+            else:
+                shape.append(fill)
+        kind = i.type[len("tensor(") : -1]
+        scale = 255 if kind == "uint8" else 1
+        value = np.asarray(rng.random(shape) * scale)
+        feeds[i.name] = value.astype(types.get(kind, kind))
+    return feeds
+
+
+def _child_list(folder, count):
+    """The smallest file of each of the first ``count`` distinct graphs."""
+    import onnx
+
+    files = [p for p in Path(folder).rglob("*.onnx") if not p.name.startswith("._")]
+    files = [p for p in files if p.is_file() and not p.is_symlink()]
+    seen = set()
+    picked = []
+    for path in sorted(files, key=lambda p: (p.stat().st_size, str(p))):
+        try:
+            model = onnx.load(path, load_external_data=False)
+        except Exception:  # noqa: BLE001 - reported when the model is run
+            graph = str(path)
+        else:
+            graph = json.dumps(
+                sorted(Counter(n.op_type for n in model.graph.node).items())
+            )
+        if graph not in seen:
+            seen.add(graph)
+            picked.append(str(path))
+    # Spread over all sizes rather than only the smallest.
+    if len(picked) > count:
+        step = (len(picked) - 1) / max(count - 1, 1)
+        chosen = [picked[round(k * step)] for k in range(count)]
+    else:
+        chosen = picked
+    return {"files": len(files), "graphs": len(picked), "picked": chosen}
+
+
+def _child_original(path, tmp):
+    import numpy as np
+    import onnx
+
+    _limit_memory(9)
+    result = {"ok": False}
+    try:
+        model = onnx.load(path)
+        result["nodes"] = len(model.graph.node)
+        result["ops"] = sum(n.op_type != "Constant" for n in model.graph.node)
+        result["producer"] = f"{model.producer_name} {model.producer_version}"
+        session = _session(path)
+        error = None
+        for fill in (256, 64, 8, 1):
+            feeds = _random_feeds(session, fill)
+            try:
+                outputs = session.run(None, feeds)
+                break
+            except Exception as e:  # noqa: BLE001
+                error = error or e
+        else:
+            raise error
+        np.savez(f"{tmp}.in.npz", *feeds.values())
+        np.savez(f"{tmp}.out.npz", *[np.asarray(o) for o in outputs])
+        Path(f"{tmp}.names").write_text(json.dumps(list(feeds)))
+        result["ok"] = True
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"{type(e).__name__}: {e}"[:400]
+    return result
+
+
+def _difference(a, b):
+    """The share of the elements that differ, or 2 if the type or shape does."""
+    import numpy as np
+
+    a = np.asarray(a)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return 2
+    if a.dtype.kind not in "fiub" or a.size == 0:
+        return 0
+    return float(1 - np.isclose(a, b, rtol=1e-2, atol=1e-3, equal_nan=True).mean())
+
+
+def _child_simplify(path, tool, tmp):
+    import resource
+
+    import numpy as np
+    import onnx
+
+    _limit_memory(11)
+    result = {"status": "error"}
+    try:
+        model = onnx.load(path)
+        if tool == "onnxslim":
+            import onnxslim
+
+            start = time.time()
+            simplified = onnxslim.slim(model)
+        else:
+            import onnxsim
+
+            start = time.time()
+            simplified, _ = onnxsim.simplify(model)
+        result["seconds"] = round(time.time() - start, 2)
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        result["peak_mb"] = round(peak / 1000)
+        ops = Counter(n.op_type for n in simplified.graph.node)
+        ops.pop("Constant", None)
+        result["ops"] = sum(ops.values())
+        result["histogram"] = dict(ops)
+
+        names = json.loads(Path(f"{tmp}.names").read_text())
+        saved = np.load(f"{tmp}.in.npz")
+        feeds = {n: saved[f"arr_{i}"] for i, n in enumerate(names)}
+        outputs = _session(simplified.SerializeToString()).run(None, feeds)
+        saved = np.load(f"{tmp}.out.npz", allow_pickle=True)
+        expected = [saved[k] for k in saved.files]
+
+        difference = [_difference(a, b) for a, b in zip(outputs, expected)]
+        if len(outputs) != len(expected) or max(difference, default=0) > 1:
+            result["status"] = "mismatch"
+        elif max(difference, default=0) == 0:
+            result["status"] = "ok"
+        else:
+            # Rounding alone can pick another of two equal scores. That is so if
+            # turning ONNX Runtime's own optimizer off changes as much.
+            outputs = _session(path, optimize=False).run(None, feeds)
+            usual = [_difference(a, b) for a, b in zip(outputs, expected)]
+            result["difference"], result["usual"] = difference, usual
+            harmless = all(a <= 2 * b for a, b in zip(difference, usual))
+            result["status"] = "rounding" if harmless else "mismatch"
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"{type(e).__name__}: {e}"[:400]
+    return result
+
+
+def _call(function, *args, timeout):
+    """Run one of the ``_child_*`` functions, returning its result as a dict."""
+    command = [sys.executable, "-I", __file__, "child", function, *map(str, args)]
+    try:
+        run = subprocess.run(command, capture_output=True, timeout=timeout, cwd="/")
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "error": f"over {timeout} s"}
+    for line in reversed(run.stdout.decode(errors="replace").splitlines()):
+        if line.startswith(MARK):
+            return json.loads(line[len(MARK) :])
+    return {"status": "crash", "error": f"exit code {run.returncode}"}
+
+
+# --- Choosing and running archives --------------------------------------------
+
+
+def _archives(zoo):
+    """The URLs of the archives of each folder."""
+    folders = {}
+    for script in sorted(Path(zoo).rglob("*.sh")):
+        for match in ARCHIVE.finditer(script.read_text(errors="replace")):
+            folders.setdefault(match.group(1), set()).add(match.group(0))
+    return folders
+
+
+def _size(url):
+    request = urllib.request.Request(url, method="HEAD")
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return int(response.headers["Content-Length"])
+        except urllib.error.HTTPError:
+            return None
+        except OSError:
+            time.sleep(2)
+    return None
+
+
+def _run_folder(folder, url, size, args, gate):
+    result = {"folder": folder, "url": url, "mb": round(size / 1e6), "models": []}
+    with tempfile.TemporaryDirectory(dir=args.work) as tmp:
+        fetch = 'curl -sSfL --retry 3 -m 3600 "$1" | tar xz -C "$2" --no-same-owner --wildcards "*.onnx"'
+        done = subprocess.run(
+            ["bash", "-o", "pipefail", "-c", fetch, "_", url, tmp],
+            capture_output=True,
+            text=True,
+        )
+        if done.returncode and "Not found in archive" not in done.stderr:
+            result["error"] = done.stderr[-300:]
+        with gate:
+            listing = _call("list", tmp, args.models, timeout=600)
+        result["files"] = listing.get("files")
+        result["graphs"] = listing.get("graphs")
+        for path in listing.get("picked", []):
+            model = {
+                "file": str(Path(path).relative_to(tmp)),
+                "mb": round(Path(path).stat().st_size / 1e6, 1),
+            }
+            with gate:
+                model["original"] = _call("original", path, f"{tmp}/io", timeout=150)
+            if model["original"].get("ok"):
+                for tool in ("onnxsim", "onnxslim") if args.slim else ("onnxsim",):
+                    with gate:
+                        model[tool] = _call(
+                            "simplify", path, tool, f"{tmp}/io", timeout=200
+                        )
+            result["models"].append(model)
+    return result
+
+
+def run(args):
+    skip = set(args.skip)
+    if args.out.exists():
+        for line in args.out.read_text().splitlines():
+            record = json.loads(line)
+            if "error" not in record:
+                skip.add(record["folder"])
+    folders = {
+        folder: urls
+        for folder, urls in _archives(args.zoo).items()
+        if folder not in skip and (not args.only or folder in args.only)
+    }
+    with ThreadPoolExecutor(16) as pool:
+        urls = [(f, u) for f in folders for u in folders[f]]
+        sizes = list(pool.map(lambda item: _size(item[1]), urls))
+    jobs = {}
+    for (folder, url), size in zip(urls, sizes):
+        if size and size <= args.max_mb * 1e6:
+            jobs[folder] = min(jobs.get(folder, (size, url)), (size, url))
+    order = sorted((size, folder, url) for folder, (size, url) in jobs.items())
+    print(
+        f"{len(order)} folders, {sum(j[0] for j in order) / 1e9:.1f} GB "
+        f"({len(folders) - len(order)} have no archive up to {args.max_mb} MB)",
+        flush=True,
+    )
+    if args.dry_run:
+        return 0
+    if args.work:
+        args.work.mkdir(parents=True, exist_ok=True)
+    gate = threading.Semaphore(args.jobs)
+    lock = threading.Lock()
+
+    def job(item):
+        size, folder, url = item
+        try:
+            result = _run_folder(folder, url, size, args, gate)
+        except Exception as e:  # noqa: BLE001 - one folder must not stop the rest
+            result = {"folder": folder, "url": url, "models": [], "error": repr(e)}
+        with lock, args.out.open("a") as out:
+            out.write(json.dumps(result) + "\n")
+
+    with ThreadPoolExecutor(args.jobs + 1) as pool:
+        list(pool.map(job, order))
+    return report(args)
+
+
+def report(args):
+    records = {}
+    for line in args.out.read_text().splitlines():
+        record = json.loads(line)
+        records[record["folder"]] = record
+    models = [(f, m) for f, r in records.items() for m in r["models"]]
+    ran = [(f, m) for f, m in models if m["original"].get("ok")]
+    print(
+        f"{len(records)} folders, {sum(bool(r['models']) for r in records.values())} with ONNX"
+    )
+    print(f"{len(models)} models, {len(ran)} run as published")
+    for folder, record in records.items():
+        if "error" in record:
+            print("DOWNLOAD", folder, record["error"].strip()[-150:])
+    failed = 0
+    for tool in ("onnxsim", "onnxslim"):
+        results = [(f, m, m[tool]) for f, m in ran if tool in m]
+        if not results:
+            continue
+        status = Counter(r["status"] for _, _, r in results)
+        seconds = sum(r.get("seconds", 0) for _, _, r in results)
+        print(f"{tool}: {dict(status)}, {seconds:.0f} s")
+        for folder, model, result in results:
+            if result["status"] not in ("ok", "rounding"):
+                failed += tool == "onnxsim"
+                print(
+                    "  ",
+                    result["status"],
+                    folder,
+                    model["file"],
+                    result.get("error", "")[:200],
+                )
+    for folder, model in ran:
+        a, b = model.get("onnxsim", {}), model.get("onnxslim", {})
+        if a.get("status") == b.get("status") == "ok" and a["ops"] > b["ops"]:
+            x, y = Counter(a["histogram"]), Counter(b["histogram"])
+            difference = {k: x[k] - y[k] for k in x | y if x[k] != y[k]}
+            print(
+                "LARGER THAN ONNXSLIM",
+                a["ops"] - b["ops"],
+                folder,
+                model["file"],
+                difference,
+            )
+    return 1 if failed else 0
+
+
+def main():
+    if sys.argv[1:2] == ["child"]:
+        function, *arguments = sys.argv[2:]
+        if function == "list":
+            result = _child_list(arguments[0], int(arguments[1]))
+        elif function == "original":
+            result = _child_original(*arguments)
+        else:
+            result = _child_simplify(*arguments)
+        print("\n" + MARK + json.dumps(result), flush=True)
+        return 0
+
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(required=True)
+    p = commands.add_parser("run", help="test the models, then report")
+    p.add_argument("zoo", type=Path, help="a clone of PINTO_model_zoo")
+    p.add_argument("--out", type=Path, default=Path("pinto_sweep.jsonl"))
+    p.add_argument("--max-mb", type=float, default=300, help="largest archive")
+    p.add_argument("--models", type=int, default=3, help="most models per folder")
+    p.add_argument("--jobs", type=int, default=2, help="models at a time")
+    p.add_argument("--only", nargs="*", default=[], help="folders to run")
+    p.add_argument("--skip", nargs="*", default=[], help="folders to leave out")
+    p.add_argument("--slim", action="store_true", help="run onnxslim as well")
+    p.add_argument("--work", type=Path, help="where to put the downloads")
+    p.add_argument("--dry-run", action="store_true", help="only say what would run")
+    p.set_defaults(function=run)
+    p = commands.add_parser("report", help="summarize the results")
+    p.add_argument("out", type=Path)
+    p.set_defaults(function=report)
+    args = parser.parse_args()
+    return args.function(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

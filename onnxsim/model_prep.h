@@ -186,6 +186,13 @@ void DropIncompleteValueInfo(onnx::ModelProto& model);
 // the type is valid in the newer IR, so bump rather than fail.
 void RaiseIrVersionForDataTypes(onnx::ModelProto& model);
 
+// The model with its main graph's nodes put in topological order, or nullopt if
+// they are already, which is nearly always. The ONNX spec requires the order
+// and the checker enforces it, but ONNX Runtime does not, and hand-edited
+// models exist that rely on that. Also nullopt if there is no such order, or if
+// a name is defined twice; the checker then says what is wrong.
+std::optional<onnx::ModelProto> SortedIfUnsorted(const onnx::ModelProto& model);
+
 void Check(const onnx::ModelProto& model);
 
 // Check() for the model handed to Simplify(): tolerates an ir_version older

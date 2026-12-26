@@ -979,11 +979,13 @@ static onnx::ModelProto SimplifyImpl(
     const std::optional<std::vector<std::string>>& unused_output,
     const std::optional<std::vector<std::string>>& extra_optimizers,
     bool include_subgraph) {
+  std::optional<onnx::ModelProto> sorted = SortedIfUnsorted(model);
   onnx::ModelProto result = SimplifyMainGraph(
-      executor, model, mutable_model, skip_optimizers, constant_folding,
-      shape_inference, tensor_size_threshold, target_opset_version, rewriter,
-      initializers_as_constants, include_inline_functions, mutable_initializer,
-      overwrite_input_shapes, unused_output, extra_optimizers);
+      executor, sorted ? *sorted : model, sorted ? &*sorted : mutable_model,
+      skip_optimizers, constant_folding, shape_inference, tensor_size_threshold,
+      target_opset_version, rewriter, initializers_as_constants,
+      include_inline_functions, mutable_initializer, overwrite_input_shapes,
+      unused_output, extra_optimizers);
   if (!include_subgraph) return result;
   // What only applies to the whole model has been done by now: the opset, input
   // shapes, unused outputs, and the metadata, which PrepareOutput carries over.

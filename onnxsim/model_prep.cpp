@@ -7,7 +7,9 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "bev_custom_op_schemas.h"
 #include "constant_folding.h"
@@ -383,6 +385,77 @@ void RaiseIrVersionForDataTypes(onnx::ModelProto& model) {
   if (required > model.ir_version()) {
     model.set_ir_version(required);
   }
+}
+
+namespace {
+
+// Calls `f` with every name `node` reads, including what its subgraphs read.
+// Those may be the subgraphs' own values, which the main graph does not define.
+template <typename F>
+void ForEachRead(const onnx::NodeProto& node, const F& f) {
+  for (const std::string& name : node.input()) {
+    if (!name.empty()) f(name);
+  }
+  const auto visit = [&f](const onnx::GraphProto& graph) {
+    for (const auto& inner : graph.node()) ForEachRead(inner, f);
+    for (const auto& output : graph.output()) f(output.name());
+  };
+  for (const auto& attribute : node.attribute()) {
+    if (attribute.has_g()) visit(attribute.g());
+    for (const auto& graph : attribute.graphs()) visit(graph);
+  }
+}
+
+}  // namespace
+
+std::optional<onnx::ModelProto> SortedIfUnsorted(
+    const onnx::ModelProto& model) {
+  const auto& nodes = model.graph().node();
+  std::unordered_map<std::string, int> producer;
+  for (int i = 0; i < nodes.size(); ++i) {
+    for (const std::string& name : nodes[i].output()) {
+      if (!name.empty() && !producer.emplace(name, i).second) {
+        return std::nullopt;
+      }
+    }
+  }
+  bool sorted = true;
+  std::vector<int> pending(nodes.size());
+  std::vector<std::vector<int>> readers(nodes.size());
+  for (int i = 0; i < nodes.size(); ++i) {
+    ForEachRead(nodes[i], [&](const std::string& name) {
+      const auto it = producer.find(name);
+      if (it == producer.end()) return;
+      sorted = sorted && it->second < i;
+      ++pending[i];
+      readers[it->second].push_back(i);
+    });
+  }
+  if (sorted) return std::nullopt;
+
+  // The first node that is ready goes next, to stay close to the given order.
+  std::set<int> ready;
+  for (int i = 0; i < nodes.size(); ++i) {
+    if (pending[i] == 0) ready.insert(i);
+  }
+  std::vector<int> order;
+  while (!ready.empty()) {
+    const int i = *ready.begin();
+    ready.erase(ready.begin());
+    order.push_back(i);
+    for (int reader : readers[i]) {
+      if (--pending[reader] == 0) ready.insert(reader);
+    }
+  }
+  if (order.size() != static_cast<size_t>(nodes.size())) return std::nullopt;
+
+  onnx::ModelProto result = model;
+  auto* target = result.mutable_graph()->mutable_node();
+  google::protobuf::RepeatedPtrField<onnx::NodeProto> unordered;
+  unordered.Swap(target);
+  target->Reserve(unordered.size());
+  for (int i : order) *target->Add() = std::move(*unordered.Mutable(i));
+  return result;
 }
 
 void Check(const onnx::ModelProto& model) { onnx::checker::check_model(model); }

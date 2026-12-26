@@ -1494,17 +1494,19 @@ def test_simplify_path_peak_memory_stays_near_model_size():
         )
         total_mib = total_bytes / 1024 / 1024
 
-        # Measured in a fresh child process: resource.getrusage(RUSAGE_SELF)'s
-        # ru_maxrss is a process-lifetime high-water mark, so it must be read from
-        # a process that only ever does this one simplify() call.
+        # Measured in a fresh child process: the peak is a process-lifetime
+        # high-water mark, so it must be read from a process that only ever does
+        # this one simplify() call. Linux's ru_maxrss would not do, since a child
+        # inherits its parent's (gigabytes, after this file's other large tests).
         child_script = os.path.join(tmpdir, "child.py")
         with open(child_script, "w") as f:
             f.write(
-                "import resource, sys\n"
+                "import sys\n"
                 "import onnx, onnxsim\n"
                 "model_opt, ok = onnxsim.simplify(sys.argv[1], check_n=0)\n"
                 "assert ok\n"
-                "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
+                "status = open('/proc/self/status').read()\n"
+                "print(status.split('VmHWM:')[1].split()[0])\n"
             )
         proc = subprocess.run(
             [sys.executable, child_script, model_path],

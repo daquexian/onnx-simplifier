@@ -40,6 +40,7 @@
 #include "passes/eliminate_sequence_length_construct.h"
 #include "passes/eliminate_shape_op.h"
 #include "passes/eliminate_slice_after_shape.h"
+#include "passes/eliminate_unit_transpose_after_reshape.h"
 #include "passes/eliminate_unit_transpose_before_reshape.h"
 #include "passes/eliminate_where_shape_is_minus_one.h"
 #include "passes/explicit_auto_pad.h"
@@ -231,6 +232,7 @@ void RegisterCustomOptimizerPasses() {
     RegisterOrReplace<p::FuseGQA>(registry);
     RegisterOrReplace<p::EliminateNopSlice>(registry);
     RegisterOrReplace<p::EliminateUnitTransposeBeforeReshape>(registry);
+    RegisterOrReplace<p::EliminateUnitTransposeAfterReshape>(registry);
     RegisterOrReplace<p::EliminateWhereShapeIsMinusOne>(registry);
     RegisterOrReplace<p::FuseAddIntoConvBias>(registry);
     RegisterOrReplace<p::FuseInputShapeIntoReshape>(registry);

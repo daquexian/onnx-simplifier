@@ -27,6 +27,7 @@ import numpy as np
 import onnx
 import pytest
 from onnx import parser
+from onnx.reference import ReferenceEvaluator
 
 import onnxsim
 from onnxsim import backend, model_checking
@@ -512,6 +513,38 @@ def test_fuse_consecutive_reduce():
     )
     _, ops = _simplify(model)
     assert ops["ReduceSum"] == 1
+
+
+@pytest.mark.parametrize("second_axis", [0, 1, 2])
+@pytest.mark.parametrize("first_axis", [0, 1, 2])
+@pytest.mark.parametrize("second_keepdims", [0, 1])
+@pytest.mark.parametrize("first_keepdims", [0, 1])
+def test_fuse_consecutive_reduce_keeps_the_output_shape(
+    first_keepdims, second_keepdims, first_axis, second_axis
+):
+    # Fusing two reductions of which only one keeps its dimension once changed
+    # the rank of the output (seen in the FAN face alignment models).
+    if second_axis == 2 and not first_keepdims:
+        pytest.skip("only two dimensions are left")
+    x = np.random.default_rng(0).random((2, 3, 4), np.float32)
+    y = x.max(axis=first_axis, keepdims=bool(first_keepdims))
+    z = y.max(axis=second_axis, keepdims=bool(second_keepdims))
+    model = _model(
+        f"""
+        g (float[2, 3, 4] X) => (float[{", ".join(map(str, z.shape))}] Z)
+        {{
+          y = ReduceMax<axes = [{first_axis}], keepdims = {first_keepdims}>(X)
+          Z = ReduceMax<axes = [{second_axis}], keepdims = {second_keepdims}>(y)
+        }}
+        """,
+        opset=13,
+    )
+    simplified, _ = onnxsim.simplify(model)
+    # Not ONNX Runtime, which CI's big endian job does not have.
+    session = ReferenceEvaluator(simplified)
+    np.testing.assert_array_equal(session.run(None, {"X": x})[0], z)
+    if first_keepdims == second_keepdims:
+        assert [n.op_type for n in simplified.graph.node] == ["ReduceMax"]
 
 
 def test_fuse_consecutive_reduce_through_reshape():

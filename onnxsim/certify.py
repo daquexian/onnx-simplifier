@@ -387,6 +387,35 @@ def _inlined(model: onnx.ModelProto) -> onnx.ModelProto:
         return model
 
 
+def _sorted(model: onnx.ModelProto) -> onnx.ModelProto:
+    """``model`` with its nodes in topological order, which not every model has."""
+    reads = []
+    for node in model.graph.node:
+        inner = [_captured(g) for g in _subgraphs(node)]
+        reads.append({x for x in node.input if x}.union(*inner))
+    pending = {x for node in model.graph.node for x in node.output if x}
+    order: List[int] = []
+    left = list(range(len(reads)))
+    while left:
+        later = []
+        for i in left:
+            if reads[i].isdisjoint(pending):
+                order.append(i)
+                pending.difference_update(model.graph.node[i].output)
+            else:
+                later.append(i)
+        if len(later) == len(left):  # a cycle
+            return model
+        left = later
+    if order == list(range(len(reads))):
+        return model
+    result = onnx.ModelProto()
+    result.CopyFrom(model)
+    del result.graph.node[:]
+    result.graph.node.extend(model.graph.node[i] for i in order)
+    return result
+
+
 def _nodes_inside(node: onnx.NodeProto) -> List[onnx.NodeProto]:
     """``node`` and every node of its If/Loop/Scan bodies."""
     out = [node]
@@ -2173,7 +2202,7 @@ def certify(
         if total_timeout_ms is None
         else time.monotonic() + total_timeout_ms / 1000.0
     )
-    orig, simplified = _inlined(orig), _inlined(simplified)
+    orig, simplified = _sorted(_inlined(orig)), _sorted(_inlined(simplified))
     in_a, in_b = _input_types(orig.graph), _input_types(simplified.graph)
     if set(in_a) != set(in_b):
         raise ValueError(f"graph inputs differ: {sorted(in_a)} vs {sorted(in_b)}")
