@@ -104,6 +104,8 @@ the greatest and the least of some elements, for an `rtol` of at most 1 (`greate
 move elements. For any other operator the inputs must be exactly equal.
 
 Before, `certify` took close inputs as enough for every operator, and could call a wrong model proved.
+`scripts/certify_fuzz.py` searches for such wrong proofs: it runs `certify` on random networks and slightly wrong copies of
+them, and evaluates the two wherever the answer is `proved`. It finds the old rule wrong within 100 cases.
 
 ### Rounding alone, at any depth
 
